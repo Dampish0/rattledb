@@ -93,14 +93,12 @@ struct Edit {
     under: Option<Row>,
 }
 
-/// How to find the target rows that a source row may match: by an index on
-/// one column, in each table that holds such rows.
+/// How to find the target rows that a source row may match: by an index in
+/// each table that holds such rows.
 struct Lookup {
-    /// The source's column, and the type of the target's.
-    slot: usize,
-    ty: Type,
-    /// The table and the index, as OIDs and as EXPLAIN names them.
-    parts: Vec<(u32,u32,String)>,
+    /// The table and the index, as OIDs and as EXPLAIN names them, and what
+    /// the index's first columns have to be.
+    parts: Vec<(u32,u32,String,Vec<access::Asked>)>,
 }
 
 /// The mutable state of one MERGE's decision pass.
@@ -273,31 +271,33 @@ impl Engine {
         let width = plan.table.columns.len();
         let source = plan.names.get(width..).unwrap_or_default();
         let probe = self.merge_probe(&plan,alias,s.table.only);
-        // The term that the index answers; the others are tested on the pairs.
+        // The terms that the index answers; the others are tested on the pairs.
         let sought = |t: &Bound| match (&probe,&t.kind) {
             (Some(p),Kind::Cmp(bind::CmpOp::Eq,a,b)) => match (access::column(a),access::column(b)) {
-                (Some(x),Some(y)) if x.max(y) == width.saturating_add(p.slot) => Some((x.min(y),x.max(y))),
-                _ => None,
+                (Some(x),Some(y)) => p.parts.iter().all(|(_,_,_,asked)|
+                    asked.iter().any(|k| x.min(y) == k.column && k.slot().is_some_and(|slot| x.max(y) == width.saturating_add(slot)))),
+                _ => false,
             },
-            _ => None,
+            _ => false,
         };
-        let mut found = None;
         let mut tested = Vec::new();
-        for t in access::terms(Some(&plan.on)) {
-            match sought(t).filter(|_| found.is_none()) { Some(f) => found = Some(f), None => tested.push(join::shown::text(self,&plan.names,t)) }
-        }
+        for t in access::terms(Some(&plan.on)) { if !sought(t) { tested.push(join::shown::text(self,&plan.names,t)); } }
         if let Some(line) = join::shown::all_of("        Join Filter",tested) { lines.push(line); }
         let name = |n: usize| plan.names.get(n).cloned().unwrap_or_default();
-        let cond = found.map(|(key,slot)| format!("  Index Cond: ({} = {}.{})",name(key).1,name(slot).0,name(slot).1));
-        let how = join::shown::How { stream: false,share: false,free: false,locked: false };
+        let how = join::shown::How { stream: false,share: false,free: None,locked: false,lead: None };
         join::shown::place(lines,12,join::shown::drawn(&Execution::planning(self),&plan.inputs,None,source,how)?);
         match &probe {
             Some(p) => {
                 let many = p.parts.len() > 1;
                 if many { explain::node(lines,12,"Append"); }
                 let depth = if many { 18 } else { 12 };
-                for (_,_,label) in &p.parts {
+                for (_,_,label,asked) in &p.parts {
                     explain::node(lines,depth,label);
+                    let equal = asked.iter().map(|k| {
+                        let from = name(width.saturating_add(k.slot().unwrap_or(usize::MAX)));
+                        format!("({} = {}.{})",name(k.column).1,from.0,from.1)
+                    }).collect();
+                    let cond = join::shown::all_of("  Index Cond",equal);
                     if let Some(cond) = &cond { lines.push(format!("{}{}"," ".repeat(depth),cond)); }
                 }
             }
@@ -315,20 +315,17 @@ impl Engine {
     fn merge_probe(&self, plan: &MergePlan, alias: &str, only: bool) -> Option<Lookup> {
         if plan.table.view.is_some() || plan.has_source_clause() { return None; }
         let width = plan.table.columns.len();
+        let mut asked = Vec::new();
         for term in access::terms(Some(&plan.on)) {
             let Kind::Cmp(bind::CmpOp::Eq,a,b) = &term.kind else { continue; };
             let (Some(x),Some(y)) = (access::column(a),access::column(b)) else { continue; };
-            let (key,other) = (x.min(y),x.max(y));
-            if key >= width { continue; }
-            let Some(slot) = other.checked_sub(width) else { continue; };
-            if let (Some(led),Some(c)) = (access::led(self,&plan.table,key,only),plan.table.columns.get(key)) {
-                let many = led.len() > 1;
-                let parts = led.into_iter().enumerate().map(|(n,(t,x))| (t.oid,x.oid,
-                    format!("Index Scan using {} on {}",x.spec.name,explain::part(&plan.table,alias,t,n,many)))).collect();
-                return Some(Lookup { slot,ty:c.ty,parts });
-            }
+            let (column,Some(slot)) = (x.min(y),x.max(y).checked_sub(width)) else { continue; };
+            if let Some(c) = plan.table.columns.get(column) { asked.push(access::Asked { column,ty: c.ty,operand: access::Operand::Slot(slot) }); }
         }
-        None
+        let led = access::led(self,&plan.table,&asked,&[],only)?;
+        let many = led.len() > 1;
+        Some(Lookup { parts: led.into_iter().enumerate().map(|(n,(t,x,asked))| (t.oid,x.oid,
+            format!("Index Scan using {} on {}",x.spec.name,explain::part(&plan.table,alias,t,n,many)),asked)).collect() })
     }
 
     /// The first clause of this kind whose condition holds.
@@ -560,12 +557,10 @@ impl Engine {
                 Some(p) => {
                     let mut ids = Vec::new();
                     let tx = self.tx()?;
-                    if let Some(v) = source.get(p.slot).filter(|v|!v.is_null()).and_then(|v|access::compatible(v.clone(),p.ty)) {
-                        let values = [v];
+                    for (table,index,_,asked) in &p.parts {
+                        let Some(values) = access::wanted_key(asked,source) else { continue; };
                         let key = btree::Bound::Included(&values);
-                        for (table,index,_) in &p.parts {
-                            tx.range(*index,key,key,btree::Direction::Forward,|_,tid| { ids.push((*table,tid)); Ok(true) })?;
-                        }
+                        tx.range(*index,key,key,btree::Direction::Forward,|_,tid| { ids.push((*table,tid)); Ok(true) })?;
                     }
                     drop(tx);
                     let mut list = Vec::new();

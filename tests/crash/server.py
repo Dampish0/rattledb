@@ -29,8 +29,9 @@ CMD = [str(ROOT / "bazel-bin/crates/rattled/rattled"), "--listen", ADDR,
        "--buffers", "2", "--data"]
 
 
-def connect(timeout=30):
-    return pgclient.connect("127.0.0.1", PORT, timeout=timeout)
+def connect(timeout=30, packs=False):
+    """With `packs`, the session logs whole pages packed."""
+    return pgclient.connect("127.0.0.1", PORT, timeout=timeout, **({"wal_compression": "on"} if packs else {}))
 
 
 @contextmanager
@@ -717,7 +718,7 @@ def crash(root, n, audit=False):
               ",".join(f"({i},repeat('x',800))" for i in range(96)))
     with (root / "acks").open("w") as log:
         for i in range(1, n + 1):
-            with server(root) as proc, connect() as c:
+            with server(root) as proc, connect(packs=i % 2 == 0) as c:
                 verify(c, committed, pending, audit, copied)
                 pending = None
                 # Both the ledger and its independent checksum must survive.
@@ -1095,6 +1096,55 @@ def first_images(root, rounds=8):
     print("first images beside commits, definitions, stops and kills passed,", len(held), "rows changed")
 
 
+def first_statements(root):
+    """Statements that change many rows wait for the first image right after a start. Without it they take 10 to 20
+    times as long, and all others wait for them. Where no image can be made, nobody waits for one."""
+    import threading
+    root.mkdir()
+    n = 600000
+    with server(root, buffers="16000"), connect(120) as c:
+        query(c, "create table t(id int primary key, k int, v text); "
+                 f"insert into t select g, g % 1000, 'value ' || g from generate_series(1,{n}) g; create index on t(k); "
+                 "create table s(id int primary key, v int); insert into s values(1,0)")
+
+    def took(c, sql):
+        began = time.monotonic()
+        query(c, sql)
+        return time.monotonic() - began
+
+    def beside(sql, ready):
+        """How long it takes after a start, with the image or at once, and what a session with small changes waits at most."""
+        with server(root, buffers="16000"), connect(120) as c, connect(120) as other:
+            if ready:
+                query(c, "begin; select 1 from t limit 1; commit")  # waits for the image
+            worst, done, wrong = [0.0], threading.Event(), []
+
+            def work():
+                try:
+                    while not done.wait(.01):
+                        worst[0] = max(worst[0], took(other, "update s set v = v + 1 where id = 1"))
+                except BaseException as e:
+                    wrong.append(repr(e))
+            thread = threading.Thread(target=work)
+            thread.start()
+            seconds = took(c, sql)
+            done.set()
+            thread.join(120)
+            assert not wrong, wrong
+            return seconds, worst[0]
+
+    upsert = "insert into t select id, k, 'new' from t on conflict (id) do update set v = excluded.v"
+    for sql, again in [("update t set k = k + 1", None), (upsert, None), ("delete from t where k < 300", "delete from t where k < 600")]:
+        later, first = beside(sql, True), beside(again or sql, False)
+        print(f"right after the start {first[0]:.2f} s, others waited {first[1]:.2f} s at most, later {later[0]:.2f} s and {later[1]:.2f} s: {sql[:30]}")
+        assert max(first) < 1 + 4 * later[0], sql
+    none = {"RATTLEDB_SNAPSHOT_BYTES": "0", "RATTLEDB_SNAPSHOT_SCRATCH_BYTES": "0"}
+    with server(root, buffers="16000", env=none), connect(120) as c:
+        first = took(c, "delete from t where k < 601")
+        assert first < 4, first
+    print("statements over many rows right after a start passed")
+
+
 def copy_rows(conn, table, data):
     """COPY FROM inside a block."""
     conn._send(b"Q", f"copy {table} from stdin\0".encode())
@@ -1374,6 +1424,205 @@ def prepared_copies(root):
     print("long COPYs in prepared transactions passed")
 
 
+def killed_deletes(root, rounds=10):
+    """Kill during a DELETE of most rows and at its commit, on both paths, and after
+    PREPARE TRANSACTION for it, which goes on keeping others from the rows."""
+    rows = 150000
+    whole = [[str(rows), str(rows * (rows + 1) // 2)]]
+    tens = [[str(rows // 10), str(10 * (rows // 10) * (rows // 10 + 1) // 2)]]
+    small = {"RATTLEDB_SNAPSHOT_BYTES": "64000000", "RATTLEDB_SNAPSHOT_CHECK": "1"}
+    settings = {"buffers": "3000", "options": ("--max-prepared-transactions", "4")}
+    remove, count = "delete from {} where a % 10 <> 0", "select count(*), sum(a) from {}"
+    root.mkdir()
+
+    def verify(c, expected):
+        assert query(c, count.format("t")).rows == expected
+        query(c, "set enable_seqscan = off")
+        assert query(c, count.format("t") + " where b >= 0").rows == expected
+        assert query(c, count.format("t") + " where a >= 0").rows == expected
+        assert query(c, "select b from t where a = 77770").rows == [[str(77770 * 7919 % 150001)]]
+        assert query(c, "select a from t where b = %d" % (77777 * 7919 % 150001)).rows == ([["77777"]] if expected == whole else [])
+
+    keeps = 0
+    for r in range(rounds):
+        at, prepared = root / f"r{r}", r % 5 == 4
+        env = small if r % 2 else {}
+        at.mkdir()
+        with server(at, env=env, **settings) as proc, connect(120) as c:
+            for name in ("u", "t"):
+                query(c, f"create table {name}(a int primary key, b int, c text)")
+                query(c, f"insert into {name} select g, g * 7919::bigint % 150001, repeat('x', g % 90) from generate_series(1, {rows}) g")
+                query(c, f"create index on {name}(b)")
+            started = time.monotonic()
+            query(c, remove.format("u"))
+            wait = time.monotonic() - started
+            if prepared:
+                query(c, "begin", "T")
+                query(c, remove.format("t"), "T")
+                query(c, "prepare transaction 'long'")
+            else:
+                c._send(b"Q", remove.format("t").encode() + b"\0")
+                time.sleep(random.uniform(0, wait) if r % 3 else wait * random.uniform(.7, 1.5))
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+            done = not prepared and bool(received_tag(c))
+        with server(at, env=env, **settings), connect(120) as c:
+            assert query(c, count.format("u")).rows == tens
+            if prepared:
+                verify(c, whole)
+                query(c, "set lock_timeout = 200")
+                error(c, "update t set b = 1 where a = 77777", "55P03")
+                query(c, "update t set b = b where a = 77770")
+                query(c, ("commit" if r % 2 else "rollback") + " prepared 'long'")
+                verify(c, tens if r % 2 else whole)
+                continue
+            seen = query(c, count.format("t")).rows
+            assert seen in (whole, tens) and (seen == tens or not done), seen
+            keeps += seen == tens
+            verify(c, seen)
+            query(c, remove.format("t"))
+            verify(c, tens)
+        shutil.rmtree(at)
+    print(f"{rounds} kills during long DELETEs passed, {keeps} were kept")
+
+
+def killed_updates(root, rounds=15):
+    """Kill during an UPDATE that gives all rows, a tenth of them or a few other keys, and at its
+    commit, on both paths, and after PREPARE TRANSACTION for it. `b` has an index, `a` a unique one."""
+    rows = 120000
+    small = {"RATTLEDB_SNAPSHOT_BYTES": "100000000", "RATTLEDB_SNAPSHOT_CHECK": "1"}
+    settings = {"buffers": "3000", "options": ("--max-prepared-transactions", "4")}
+    change = "update {} set a = a + 1000000, b = b + 7, c = c || '{}' where a %% %d = 1 %% %d"
+    look = "select count(*), sum(a), sum(b), sum(length(c)) from {}"
+    root.mkdir()
+
+    def verify(c, expected):
+        assert query(c, look.format("t")).rows == expected
+        query(c, "set enable_seqscan = off")
+        for column in "ab":
+            assert query(c, look.format("t") + f" where {column} >= 0").rows == expected
+        moved = query(c, "select count(*) from t where a in (77761, 1077761)").rows
+        assert moved == [["1"]], moved
+        query(c, "reset enable_seqscan")
+
+    keeps = 0
+    for r in range(rounds):
+        at, prepared, share = root / f"r{r}", r % 5 == 4, (1, 10, 40)[r % 3]
+        env, more = small if r % 2 else {}, "y" * 120 if r % 4 > 1 else ""
+        update = (change % (share, share)).format("{}", more)
+        at.mkdir()
+        with server(at, env=env, **settings) as proc, connect(120) as c:
+            for name in ("u", "t"):
+                query(c, f"create table {name}(a int primary key, b int, c text)")
+                query(c, f"insert into {name} select g, g * 7919::bigint % 120011, repeat('x', g % 90) from generate_series(1, {rows}) g")
+                query(c, f"create index on {name}(b)")
+            before = query(c, look.format("t")).rows
+            started = time.monotonic()
+            query(c, update.format("u"))
+            wait = time.monotonic() - started
+            after = query(c, look.format("u")).rows
+            if prepared:
+                query(c, "begin", "T")
+                query(c, update.format("t"), "T")
+                query(c, "prepare transaction 'long'")
+            else:
+                c._send(b"Q", update.format("t").encode() + b"\0")
+                time.sleep(random.uniform(0, wait) if r % 3 else wait * random.uniform(.7, 1.5))
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+            done = not prepared and bool(received_tag(c))
+        with server(at, env=env, **settings), connect(120) as c:
+            assert query(c, look.format("u")).rows == after
+            if prepared:
+                verify(c, before)
+                query(c, "set lock_timeout = 200")
+                error(c, "delete from t where a = 77761", "55P03")
+                error(c, "insert into t values (1077761, 1)", "55P03")
+                query(c, ("commit" if r % 2 else "rollback") + " prepared 'long'")
+                verify(c, after if r % 2 else before)
+                continue
+            seen = query(c, look.format("t")).rows
+            assert seen in (before, after) and (seen == after or not done), seen
+            keeps += seen == after
+            verify(c, seen)
+            query(c, "update t set b = b - 1")
+            verify(c, query(c, look.format("t")).rows)
+        shutil.rmtree(at)
+    print(f"{rounds} kills during long UPDATEs passed, {keeps} were kept")
+
+
+def killed_inserts(root, rounds=10):
+    """Kill during an INSERT ... SELECT of many rows into a table with indexes and at its
+    commit, on both paths, into an empty table and behind rows that are there, and after
+    PREPARE TRANSACTION for it, which goes on keeping others from the keys."""
+    rows, more = 100000, 30000
+    small = {"RATTLEDB_SNAPSHOT_BYTES": "64000000", "RATTLEDB_SNAPSHOT_CHECK": "1"}
+    settings = {"buffers": "3000", "options": ("--max-prepared-transactions", "4")}
+    load, count = "insert into {} select a + {}, b + {}, c from s", "select count(*), sum(a), sum(length(c)) from t"
+    root.mkdir()
+
+    def verify(c, expected, first, there):
+        assert query(c, count).rows == expected
+        query(c, "set enable_seqscan = off")
+        for column in "ab":
+            assert query(c, count + f" where {column} > 0").rows == expected
+        for a in (1, 77777 % rows, rows):
+            assert query(c, f"select a, b from t where b = {a * 7919 % 100003 + first}").rows == ([[str(a + first), str(a * 7919 % 100003 + first)]] if there else [])
+
+    keeps = 0
+    for r in range(rounds):
+        at, prepared, first = root / f"r{r}", r % 5 == 4, more * 10 if r % 4 > 1 else 0
+        env = small if r % 2 else {}
+        at.mkdir()
+        with server(at, env=env, **settings) as proc, connect(120) as c:
+            query(c, "create table s(a int, b int, c text)")
+            query(c, f"insert into s select g, (g * 7919::bigint % 100003)::int, repeat('x', g % 90) from generate_series(1, {rows}) g")
+            for name in ("u", "t"):
+                query(c, f"create table {name}(a int primary key, b int, c text)")
+                query(c, f"create unique index on {name}(b)")
+                if first:
+                    query(c, load.format(name, 0, 0) + f" where a <= {more}")
+            old = query(c, count).rows
+            started = time.monotonic()
+            query(c, load.format("u", first, first))
+            wait = time.monotonic() - started
+            whole = query(c, count.replace("from t", "from u")).rows
+            if prepared:
+                query(c, "begin", "T")
+                query(c, load.format("t", first, first), "T")
+                query(c, "prepare transaction 'long'")
+            else:
+                c._send(b"Q", load.format("t", first, first).encode() + b"\0")
+                time.sleep(random.uniform(0, wait) if r % 3 else wait * random.uniform(.7, 1.5))
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+            done = not prepared and bool(received_tag(c))
+        with server(at, env=env, **settings), connect(120) as c:
+            assert query(c, count.replace("from t", "from u")).rows == whole
+            if prepared:
+                verify(c, old, first, False)
+                query(c, "set lock_timeout = 200")
+                error(c, f"insert into t values ({first + 777}, -1)", "55P03")
+                if not env:
+                    # What is too large for a set of its own keeps the others waiting.
+                    query(c, "insert into t values (-1, -1)")
+                    query(c, "delete from t where a = -1")
+                query(c, ("commit" if r % 2 else "rollback") + " prepared 'long'")
+                verify(c, whole if r % 2 else old, first, r % 2)
+                continue
+            seen = query(c, count).rows
+            assert seen in (old, whole) and (seen == whole or not done), seen
+            keeps += seen == whole
+            verify(c, seen, first, seen == whole)
+            if seen == whole:
+                error(c, load.format("t", first, first), "23505")
+            else:
+                query(c, load.format("t", first, first))
+            verify(c, whole, first, True)
+        shutil.rmtree(at)
+    print(f"{rounds} kills during long INSERTs passed, {keeps} were kept")
+
+
 def long_loads(root):
     """The scenarios of tests/isolation/long_loads.py on a server as it comes, and on one
     where each load is larger than its private set may be and the image is compared
@@ -1643,6 +1892,73 @@ def hot_upserts(root, seconds=10):
         total = int(query(c, "select coalesce(sum(n),0) from hot").rows[0][0])
         assert total == counts["rc"] + counts["rr"], (counts, total)
     print(clients, "sessions,", total, "upserts on", keys, "moving rows,", counts["rr40001"], "RR 40001")
+
+
+def long_upserts(root, rounds=4):
+    """Upserts of many rows, on both paths, while others commit changes of the same rows, of
+    rows around them and of keys that the upsert adds. Nothing is lost or counted twice, the
+    indexes agree with the table, and the same is there after a kill."""
+    import threading
+    rows = 60000
+    small = {"RATTLEDB_SNAPSHOT_BYTES": "64000000"}
+    upsert = ("insert into t select g, g % 1009, 1 from generate_series({}, {}) g on conflict (id) do update set n = t.n + excluded.n, a = excluded.a")
+    commits = 0
+    root.mkdir()
+    for r in range(rounds):
+        at, env = root / f"r{r}", small if r % 2 else {}
+        at.mkdir()
+        added, failures, stop, guard = [], [], threading.Event(), threading.Lock()
+
+        def worker(i):
+            rng = random.Random(r * 100 + i)
+            try:
+                with connect(120) as c:
+                    while not stop.is_set():
+                        key = rng.randrange(1, rows * 2)
+                        if i % 2:
+                            tag = query(c, f"update t set n = n + 1, a = a + 1 where id = {key}").tag
+                            done = tag == "UPDATE 1"
+                        else:
+                            query(c, f"insert into t values ({key}, 5, 1) on conflict (id) do update set n = t.n + 1")
+                            done = True
+                        with guard:
+                            added.append(done)
+            except BaseException as exc:
+                with guard:
+                    failures.append(repr(exc))
+
+        def verify(c, total):
+            assert int(query(c, "select sum(n) from t").rows[0][0]) == total
+            whole = query(c, "select count(*), sum(id), sum(a) from t").rows
+            query(c, "set enable_seqscan = off")
+            for column in ("id", "a"):
+                assert query(c, f"select count(*), sum(id), sum(a) from t where {column} >= 0").rows == whole
+            query(c, "reset enable_seqscan")
+
+        with server(at, env=env) as proc, connect(300) as c:
+            query(c, "create table t(id int primary key, a int, n int)")
+            query(c, "create index on t(a)")
+            query(c, f"insert into t select g, g % 997, 0 from generate_series(1, {rows}) g")
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+            for th in threads:
+                th.start()
+            for first in (rows // 2, rows // 4):
+                assert query(c, upsert.format(first, first + rows - 1)).tag == f"INSERT 0 {rows}"
+                # Rows with other keys, whose changes don't count here.
+                for share in (1, 10):
+                    query(c, f"update t set a = a + 1009 where id % {share} = 0")
+            stop.set()
+            for th in threads:
+                th.join(120)
+            assert not failures, failures[:3]
+            total = rows * 2 + sum(added)
+            commits += sum(added)
+            verify(c, total)
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+        with server(at, env=env), connect(120) as c:
+            verify(c, total)
+    print(rounds * 2, "upserts of", rows, "rows beside", commits, "small ones: nothing lost")
 
 
 def connect_to(database):
@@ -1966,6 +2282,7 @@ if __name__ == "__main__":
             restart(root)
             search_names(root / "names")
             first_images(root / "first")
+            first_statements(root / "many")
         elif mode == "dml":
             dml(root, int(sys.argv[2]) if len(sys.argv) > 2 else 30)
         elif mode == "analyze":
@@ -1981,11 +2298,15 @@ if __name__ == "__main__":
             killed_loads(root / "loads")
             killed_copies(root / "copies")
             prepared_copies(root / "prepared")
+            killed_deletes(root / "deletes")
+            killed_inserts(root / "inserts")
+            killed_updates(root / "updates")
             long_loads(root / "long")
         elif mode == "serial":
             serials(root, int(sys.argv[2]) if len(sys.argv) > 2 else 5)
         elif mode == "upserts":
             hot_upserts(root, float(sys.argv[2]) if len(sys.argv) > 2 else 10)
+            long_upserts(root / "long")
         elif mode == "upgrade":
             upgrade(root)
         elif mode == "busy":

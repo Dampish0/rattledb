@@ -52,6 +52,7 @@ pub(super) type RowGrant = (Resource,u8,usize);
 pub(super) struct Gone {
     pub(super) noted: Vec<Noted>,
     pub(super) rows: Vec<RowGrant>,
+    pub(super) spans: Vec<(Arc<Span>,usize)>,
     /// Whether the common table may have others.
     pub(super) common: bool,
 }
@@ -61,6 +62,8 @@ pub(super) struct Held {
     pub(super) noted: Vec<Noted>,
     /// Apart from the others, because there can be very many.
     pub(super) rows: Vec<RowGrant>,
+    /// Locks on many rows or keys at once, each with its place among the grants.
+    pub(super) spans: Vec<(Arc<Span>,usize)>,
     /// How many grants the transaction has had, as savepoints count them.
     pub(super) count: usize,
     /// Whether the common table has anything else of the transaction, but for
@@ -200,6 +203,21 @@ impl Light {
         })
     }
 
+    /// List a new lock on many rows or keys.
+    pub(super) fn spanned(&self,pid:u32,span:Arc<Span>) {
+        self.part(pid,|all| {
+            let held = all.entry(pid).or_default();
+            held.spans.push((span,held.count));
+            held.count = held.count.saturating_add(1);
+        })
+    }
+
+    /// The locks of `pid` on many rows or keys at once.
+    pub(super) fn spans_of(&self,pid:u32) -> Vec<(Arc<Span>,usize)> { self.part(pid,|all| all.get(&pid).map_or_else(Vec::new,|held| held.spans.clone())) }
+
+    /// It has those one by one now.
+    pub(super) fn unspanned(&self,pid:u32) { self.part(pid,|all| if let Some(held) = all.get_mut(&pid) { held.spans.clear(); }) }
+
     pub(super) fn count(&self,pid:u32) -> usize { self.part(pid,|all| all.get(&pid).map_or(0,|held| held.count)) }
 
     /// Whether the common table has anything of `pid` that isn't listed.
@@ -216,6 +234,9 @@ impl Light {
             }
             while held.rows.last().map_or(false,|n| n.2 >= count) {
                 if let Some(n) = held.rows.pop() { gone.rows.push(n); }
+            }
+            while held.spans.last().map_or(false,|n| n.1 >= count) {
+                if let Some(n) = held.spans.pop() { gone.spans.push(n); }
             }
             held.count = held.count.min(count);
             gone

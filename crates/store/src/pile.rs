@@ -532,7 +532,7 @@ mod tests {
 
     fn spec(columns: &[(Type, bool, bool)]) -> Spec {
         Spec { name: "i".to_string(), unique: false,
-            columns: columns.iter().map(|&(ty, desc, nulls_first)| Column { ty, desc, nulls_first }).collect() }
+            columns: columns.iter().map(|&(ty, desc, nulls_first)| Column { ty, desc, nulls_first, short: Column::shortens(ty) }).collect() }
     }
 
     #[test]
@@ -595,6 +595,31 @@ mod tests {
         let mut back = tids(50_000);
         back.reverse();
         same(&spec(&[(Type::Int4, false, false)]), &rows, &back);
+    }
+
+    /// Short keys of dates and timestamps, alone and beside others.
+    #[test]
+    fn times() {
+        let mut dice = Dice(5);
+        let mut moment = |date: bool| {
+            let n = dice.below(20);
+            if n == 0 { return Value::Null; }
+            let near = dice.below(4000) as i64 - 2000;
+            let (kind, bytes) = if date {
+                let n = match n { 1 => i32::MIN, 2 => i32::MAX, _ => near as i32 };
+                (types::TimeKind::Date, n.to_be_bytes().to_vec())
+            } else {
+                let n = match n { 1 => i64::MIN, 2 => i64::MAX, 3..=9 => near, _ => near * 86_400_000_123 };
+                (types::TimeKind::Timestamptz, n.to_be_bytes().to_vec())
+            };
+            match types::Temporal::recv(kind, &bytes) { Ok(t) => Value::Temporal(t), Err(e) => panic!("{:?}", e) }
+        };
+        let rows: Vec<Vec<Value>> = (0..40_000).map(|_| vec![moment(false), moment(true)]).collect();
+        for (desc, first) in [(false, false), (true, true), (true, false)] {
+            same(&spec(&[(Type::Timestamptz, desc, first), (Type::Date, false, first)]), &rows, &tids(40_000));
+        }
+        let one: Vec<Vec<Value>> = rows.iter().map(|r| r.get(1..).unwrap_or(&[]).to_vec()).collect();
+        same(&spec(&[(Type::Date, false, false)]), &one, &tids(40_000));
     }
 
     /// Keys that begin alike for one word or for many, and some that end

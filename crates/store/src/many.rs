@@ -20,7 +20,8 @@ impl Txn {
     pub fn insert_many(&mut self, rel: u32, rows: &[&[Value]]) -> Result<Vec<Tid>, SqlError> {
         let xmin = self.row_xid()?;
         let mut encoded = Vec::with_capacity(rows.len());
-        for row in rows { encoded.push(Arc::new(codec::encode_stamped(row, xmin)?)); }
+        for row in rows { encoded.push(Arc::new(codec::encode_stamped(row, xmin, self.plain_columns(rel))?)); }
+        self.declare()?;
         self.insert_bytes(rel, encoded)
     }
 
@@ -122,7 +123,7 @@ impl Txn {
     }
 
     /// Whether an index has none of these encoded keys, which are in order.
-    pub fn lacks_keys(&self, index: u32, keys: &[&Vec<u8>]) -> Result<bool, SqlError> {
+    pub fn lacks_keys(&self, index: u32, keys: &[&[u8]]) -> Result<bool, SqlError> {
         if let Some(view) = self.sight(index)? { return view.lacks(index, keys); }
         self.tree(index)?.1.lacks(keys)
     }

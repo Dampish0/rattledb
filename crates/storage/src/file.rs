@@ -4,10 +4,13 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use types::SqlError;
+use crate::changes::{Changes, Noted};
+use crate::kept::Kept;
 use crate::{internal, ops, page, Page, PAGE_SIZE};
 
 const EXTENT: u64 = 1024 * 1024;
@@ -165,6 +168,12 @@ pub struct DataFiles {
     end: AtomicU64,
     /// Whether the server's messages say already that this was too early.
     told: AtomicBool,
+    /// Pages in memory that are the same as in their files.
+    kept: Kept,
+    changes: Changes,
+    /// The files are larger than the system's cache can be, so it needn't have
+    /// what this process keeps itself.
+    alone: AtomicBool,
     _lock: File,
 }
 
@@ -203,6 +212,35 @@ fn read(file: &mut File, rel: u32, n: u32, p: &mut [u8]) -> Result<(), SqlError>
 /// How PostgreSQL writes a position in the log.
 fn position(lsn: u64) -> String { format!("{:X}/{:X}", lsn >> 32, lsn & 0xffff_ffff) }
 
+/// These blocks are read next. Else the system asks the disk for a small part
+/// of a long read at a time and waits for each: a cloud disk gave six threads
+/// 147 MB/s that way and 264 with this.
+const WILL_NEED: u32 = 3;
+/// The system needn't have them in its cache any more. If it won't hear of
+/// that, they take memory twice.
+const DONT_NEED: u32 = 4;
+/// So many blocks are a long read.
+const LONG: u32 = 32;
+
+fn advise(file: &File, first: u32, count: u32, what: u32) {
+    let (from, len) = (offset(first), offset(count));
+    if let (Ok(from), Ok(len)) = (usize::try_from(from), usize::try_from(len)) {
+        let _ = std::os::linux::fadvise64(file.as_raw_fd().cast_unsigned(), from, len, what);
+    }
+}
+
+/// Lasts as long as a write to these blocks.
+struct Writing<'a> {
+    changes: &'a Changes,
+    rel: u32,
+    first: u32,
+    last: u32,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) { self.changes.end(self.rel, self.first, self.last); }
+}
+
 /// Whether a page as it was read can be used.
 fn sound(rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
     if !page::checksum_ok(p) || ops::validate(p).is_err() { return Err(invalid(rel, n)); }
@@ -227,7 +265,8 @@ impl DataFiles {
         })?;
         let readers = fs::read_to_string("/proc/self/limits").map_or(0, |limits| withheld(&limits));
         Ok(DataFiles { base, relations: Mutex::new(BTreeMap::new()), spares: Arc::new(AtomicUsize::new(0)), readers: Arc::new(AtomicUsize::new(readers)),
-            end: AtomicU64::new(u64::MAX), told: AtomicBool::new(false), _lock: lock })
+            end: AtomicU64::new(u64::MAX), told: AtomicBool::new(false),
+            kept: Kept::new(), changes: Changes::new(), alone: AtomicBool::new(false), _lock: lock })
     }
 
     fn files(&self) -> Result<MutexGuard<'_, BTreeMap<u32, Relation>>, SqlError> {
@@ -267,6 +306,7 @@ impl DataFiles {
         let path = format!("{}/{}", self.base, rel);
         let file = OpenOptions::new().read(true).write(true).create_new(true)
             .open(path.as_str()).map_err(io_error)?;
+        self.other_file(rel);
         files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares, &self.readers), pages: 0, allocated: 0, written: Written { all: true, blocks: Vec::new() } });
         Ok(())
     }
@@ -311,6 +351,7 @@ impl DataFiles {
         let path = format!("{}/{}", self.base, rel);
         fs::remove_file(path.as_str()).map_err(io_error)?;
         files.remove(&rel);
+        self.other_file(rel);
         Ok(())
     }
 
@@ -349,30 +390,75 @@ impl DataFiles {
         Ok(r.handle.clone())
     }
 
+    /// The number stands for another file from now on, or for none.
+    fn other_file(&self, rel: u32) {
+        self.changes.file();
+        self.kept.forget(rel);
+    }
+
     /// The same for a caller that is about to write the blocks from `first` to
-    /// `last`.
-    fn writing(&self, rel: u32, first: u32, last: u32) -> Result<Arc<Mutex<Handle>>, SqlError> {
+    /// `last`. **Every write comes through here**: from now until the second
+    /// value is dropped, nothing that was read from these blocks may be kept.
+    fn writing(&self, rel: u32, first: u32, last: u32) -> Result<(Arc<Mutex<Handle>>, Writing<'_>), SqlError> {
         let mut files = self.files()?;
         let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
         if last >= r.pages { return Err(invalid(rel, last)); }
         for n in first..=last { r.written.add(n); }
-        Ok(r.handle.clone())
+        let handle = r.handle.clone();
+        drop(files);
+        // In this order: whoever reads them now asks for the numbers before it
+        // keeps something, and what was kept before goes now.
+        self.changes.begin(rel, first, last);
+        let writing = Writing { changes: &self.changes, rel, first, last };
+        self.kept.take_out(rel, first, last);
+        Ok((handle, writing))
+    }
+
+    pub(crate) fn kept(&self) -> &Kept { &self.kept }
+
+    pub(crate) fn note(&self, rel: u32, first: u32, count: u32) -> Noted { self.changes.note(rel, first, count) }
+
+    /// Whether the file still has what was read from block `n` after `noted`.
+    pub(crate) fn unchanged(&self, noted: &Noted, rel: u32, n: u32) -> bool { self.changes.same(noted, rel, n) }
+
+    /// Whether the system's cache should give up what is read to be kept here.
+    pub(crate) fn set_alone(&self, alone: bool) { self.alone.store(alone, Ordering::Relaxed); }
+
+    /// How many bytes all files have.
+    pub fn total(&self) -> u64 {
+        self.files().map_or(0, |files| files.values().fold(0u64, |n, r| n.saturating_add(offset(r.pages))))
     }
 
     /// Reject bad CRCs, malformed layouts and pages that are newer than the log
     /// before admission to the cache.
     pub fn read_page(&self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
         let mut p = Box::new([0; PAGE_SIZE]);
-        self.fetch(rel, n, 1, &mut *p)?;
+        self.fetch(rel, n, 1, &mut *p, false)?;
         // Checking takes longer than reading, so nobody waits for the file
         // meanwhile.
         self.check(rel, n, &p)?;
         Ok(p)
     }
 
+    /// The same for a page that stays in this process.
+    pub(crate) fn read_to_keep(&self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
+        let mut p = Box::new([0; PAGE_SIZE]);
+        self.fetch(rel, n, 1, &mut *p, true)?;
+        self.check(rel, n, &p)?;
+        Ok(p)
+    }
+
     /// Read `count` blocks from `first` on into `bytes`, which has that size,
-    /// beside others that read or write the file.
-    fn fetch(&self, rel: u32, first: u32, count: u32, bytes: &mut [u8]) -> Result<(), SqlError> {
+    /// beside others that read or write the file. With `keep` they stay in this
+    /// process.
+    fn fetch(&self, rel: u32, first: u32, count: u32, bytes: &mut [u8], keep: bool) -> Result<(), SqlError> {
+        let alone = keep && self.alone.load(Ordering::Relaxed);
+        let read = |file: &mut File, bytes: &mut [u8]| {
+            if count >= LONG { advise(file, first, count, WILL_NEED); }
+            read(file, rel, first, bytes)?;
+            if alone { advise(file, first, count, DONT_NEED); }
+            Ok(())
+        };
         let (handle, spares) = {
             let files = self.files()?;
             let r = files.get(&rel).ok_or_else(|| missing(rel))?;
@@ -383,32 +469,44 @@ impl DataFiles {
         let mut without = false;
         if let Ok(mut usual) = spares.usual.try_lock() {
             spares.ready(&mut usual, &path);
-            if let Some(file) = usual.as_mut() { return read(file, rel, first, bytes); }
+            if let Some(file) = usual.as_mut() { return read(file, bytes); }
             without = true;
         }
         // A relation that can't have one for reading takes the other if that
         // is free.
         if without {
-            if let Ok(mut h) = handle.try_lock() { return read(&mut h.file, rel, first, bytes); }
+            if let Ok(mut h) = handle.try_lock() { return read(&mut h.file, bytes); }
         }
         match spares.take(&path) {
             Some(mut file) => {
-                let done = read(&mut file, rel, first, bytes);
+                let done = read(&mut file, bytes);
                 spares.give(file);
                 done
             }
-            None => read(&mut open(&handle)?.file, rel, first, bytes),
+            None => read(&mut open(&handle)?.file, bytes),
+        }
+    }
+
+    /// Have the system begin to read these pages, which `read_run` asks for
+    /// soon. Nothing depends on it, and it waits for nobody.
+    pub(crate) fn announce(&self, rel: u32, first: u32, count: u32) {
+        let some = self.files().ok().and_then(|files| files.get(&rel).map(|r| (r.handle.clone(), r.spares.clone())));
+        let Some((handle, spares)) = some else { return; };
+        if let Ok(h) = handle.try_lock() { advise(&h.file, first, count, WILL_NEED); return; }
+        if let Some(file) = spares.take(&format!("{}/{}", self.base, rel)) {
+            advise(&file, first, count, WILL_NEED);
+            spares.give(file);
         }
     }
 
     /// The bytes of `count` pages from `first` on, as the file has them. The
-    /// caller checks each page.
-    pub(crate) fn read_run(&self, rel: u32, first: u32, count: u32) -> Result<Vec<u8>, SqlError> {
+    /// caller checks each page. With `keep` they stay in this process.
+    pub(crate) fn read_run(&self, rel: u32, first: u32, count: u32, keep: bool) -> Result<Vec<u8>, SqlError> {
         // Before the memory is asked for.
         let pages = self.num_pages(rel)?;
         if first.checked_add(count).map_or(true, |end| end > pages) { return Err(invalid(rel, first)); }
         let mut bytes = vec![0; usize::try_from(offset(count)).map_err(|_| too_large())?];
-        self.fetch(rel, first, count, &mut bytes)?;
+        self.fetch(rel, first, count, &mut bytes, keep)?;
         Ok(bytes)
     }
 
@@ -416,7 +514,7 @@ impl DataFiles {
     pub fn write_page(&self, rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
         let mut image = *p;
         page::set_checksum(&mut image);
-        let handle = self.writing(rel, n, n)?;
+        let (handle, _writing) = self.writing(rel, n, n)?;
         let mut h = open(&handle)?;
         h.unsynced = true;
         h.file.seek(SeekFrom::Start(offset(n))).map_err(io_error)?;
@@ -558,7 +656,8 @@ impl Lane {
         let count = u32::try_from(pages.len() / PAGE_SIZE).map_err(|_| too_large())?;
         let last = first.checked_add(count).and_then(|n| n.checked_sub(1)).ok_or_else(too_large)?;
         if !self.has(rel, last)? { return Err(invalid(rel, last)); }
-        let handle = self.files.writing(rel, first, last)?;
+        let files = self.files.clone();
+        let (handle, _writing) = files.writing(rel, first, last)?;
         let file = &mut self.own(rel)?.file;
         let written = file.seek(SeekFrom::Start(offset(first))).and_then(|_| file.write_all(pages));
         // Said afterwards: a sync in between may not have covered all of it.
@@ -694,7 +793,7 @@ mod tests {
         let held = handle.lock().unwrap();
         for n in 0..3 { assert!(files.read_page(5, n).is_ok()); }
         assert!(files.read_page(5, 3).err() == Some(invalid(5, 3)));
-        assert!(files.read_run(5, 1, 2).unwrap().len() == 2 * PAGE_SIZE && files.read_run(5, 1, 3).is_err());
+        assert!(files.read_run(5, 1, 2, false).unwrap().len() == 2 * PAGE_SIZE && files.read_run(5, 1, 3, false).is_err());
         assert!(open() == 0);
         drop(held);
         // Neither a write nor another read waits for a read.
@@ -702,7 +801,7 @@ mod tests {
         files.write_page(5, 1, &p).unwrap();
         files.sync(5).unwrap();
         for n in 0..3 { assert!(files.read_page(5, n).is_ok()); }
-        assert!(files.read_run(5, 0, 3).is_ok() && open() == 1);
+        assert!(files.read_run(5, 0, 3, false).is_ok() && open() == 1);
         drop(held);
         // They go with the relation.
         drop(spares);
@@ -714,7 +813,7 @@ mod tests {
         files.create(6).unwrap();
         for n in 0..3 { files.extend(6).unwrap(); files.write_page(6, n, &p).unwrap(); }
         for n in 0..3 { assert!(files.read_page(6, n).is_ok()); }
-        assert!(files.read_run(6, 0, 3).is_ok() && open() == SPARES && readers() == READERS);
+        assert!(files.read_run(6, 0, 3, false).is_ok() && open() == SPARES && readers() == READERS);
         let limit = |n: &str| withheld(&format!("Max processes  9  9  processes\nMax open files            {}   524288   files\n", n));
         assert!(limit("1024") == 128 && limit("4096") == 0 && limit("10") == 255 && limit("unlimited") == 0 && withheld("") == 0);
     }

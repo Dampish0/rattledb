@@ -17,6 +17,7 @@ Share one pool per directory and one `Arc<Heap>` per live relation.
 | `pool.pin_read(rel, n)`, `pool.pin_write(rel, n)` | ReadGuard, WriteGuard |
 | `guard.page()`, `write_guard.page_mut()` | &Page, &mut Page |
 | `pool.warm(rel, n)` | () |
+| `pool.ahead()` | `Option<Ahead>`: the right to use one frame ahead of need |
 | `pool.unlogged(rel, n)` | Option<Box<Page>> |
 | `pool.flush_all()`, `pool.sync_files(&chosen)`, `pool.discard_relation(rel)` | () |
 
@@ -39,6 +40,72 @@ cache offline. Under exclusive DDL access, retire the heap, call
 `pool.discard_relation(rel)` to forget even dirty frames, then unlink via
 `files.drop_relation(rel)`. The engine owns transactional DDL and file
 creation/deletion durability.
+
+## Pages that have left the pool
+
+`pool.tend(room)` is for a thread of its own. From its first call on, a page
+that leaves the pool goes to `kept.rs`, packed by `pack.rs`, as far as `room`
+allows, and a miss looks there before it reads the file. Only one pool of the
+same files may be tended.
+
+**What is kept is what the file has.** Every write goes through
+`DataFiles::writing`, which raises a number in `changes.rs` and takes the pages
+out before the first byte is written, and lowers the count of writes that go on
+after the last. Whoever keeps something that was read from the file, without the
+page's frame, asks for the number before the read, and again with the store's
+lock held. So forgetting a page is always right, and nothing has to be written
+when the limit shrinks. Pages from the file have their checksum checked before
+they are kept. Unpacking checks that the result is exactly one page.
+
+Pages in memory have one of two forms. The quick one, `pack::quick`, is also
+that of page images in the log, so it is durable. The dense one, `pack::dense`,
+**is for memory only**: it has no version and must never get into a file. It
+codes what the first one leaves with short codes for what is frequent, and takes
+about 0.55 to 0.8 of its room for tables and 0.35 for an index of numbers, for
+two to three times the time to pack and up to three times that to unpack, which
+stays far below a read from any disk. `kept.rs` uses the quick form while the
+data files seem to fit, that is while they have at most one and a half times the
+limit and pages, without what writes left behind, haven't used up the room.
+Otherwise it uses the dense one, and a page that still has the quick one is
+packed again when it leaves the pool the next time.
+
+With 256 of its pages in the store a file gets a `Model`, made from 16 of them,
+and another one with 4096: two pages that stand before each page, as if they had
+just been read, and codes for all. It is used only if it makes those samples a
+sixteenth smaller, which it does where rows of different pages share words, and
+not for indexes. A packed page says in its first byte which model it needs.
+Models count towards the limit, take at most a 64th of it, about 42 kB each, and
+go with the last page of their file. Pages that look random are found out in 3
+to 4 µs and kept as they are.
+
+Packed pages lie one after the other in segments of up to 1 MB, in regions of
+33 MB that the allocator maps by themselves and returns whole. The limit counts
+regions and the table of places. A full store empties its oldest
+segment; pages that were asked for since they came are moved, the others are forgotten.
+Pages of indexes (`page::of_index`) have segments of their own, and one of those has
+its turn once while those of tables have eight.
+From then on there is "room" again only when an eighth of the segments is empty.
+Otherwise the few bytes that writes make free would be filled with long reads.
+
+`loader.rs` fills free room in the background, with up to four threads, one for four processors, that
+take pieces from one line, and `pace.rs` decides how many pieces may be on their
+way. A miss in an index has all of that index loaded, before anything else, if it
+isn't larger than half of the limit. A miss in a table has the 1 MB around it loaded.
+Pieces of which seven eighths are here are left out.
+
+`pace.rs` compares what a miss and a sync take with loading and without. The time
+of a miss may grow by four fifths of what loading spares: a page that was loaded
+counts once, when it is first asked for, as it would be here from then on
+anyway. Until something is spared, 12 % is lent. If that doesn't come back in 48
+stretches, the loader pauses.
+
+`ahead.rs` reads and unpacks for `Heap::scan` with eight threads. Both show the
+disk one reader that goes from front to back and announces the next pieces with
+`fadvise`: that got the most out of a cloud disk. A scan sees a
+page as the pool would show it: one that is in the pool, or that was written
+since its bytes were read, comes from there. Scans keep pages
+only while there is free room, so they push nobody out. Whoever waits for a
+sync of the log holds `pool.waits().begin()` meanwhile.
 
 ## Heap and logging
 
@@ -104,6 +171,15 @@ changed (`pool.warm`), and waits for the disk before it asks for its turn, not
 during it. At most an eighth of the frames load pages at a time, and one
 commit loads at most a sixteenth of them, so the installer always finds a
 frame. A failure is ignored: the installer meets it again.
+
+`warm` does the same for the leaves that get or lose single index entries. A
+statement has read the leaf of a unique index, to look for the key, but not that
+of another index. (A database that has an image in memory is much smaller than
+the memory, so this is left out there.) `Btree::leaf_of` goes down to it without reading it, and
+`pool.warm` then loads it. If an index is larger than memory and its keys come in
+no order, nearly every entry needs a page from disk, and without this all other
+commits would wait for each of them. If the tree changes before the turn comes,
+the page may be the wrong one, and the installer loads the right one itself.
 
 The first change of a page after a checkpoint has to log all 8 KB of it, and
 the checksum of that takes longer than everything else that a short commit does
@@ -179,6 +255,7 @@ bytes with the CRC field zero. Cache edits invalidate the stored CRC.
 Each eight-byte heap pointer holds a little-endian u16 offset, length,
 state (0 unused, 1 live, 2 dead) and reserved word. Tuples grow downward.
 Compaction preserves live slots and packs in slot order.
+PageOp tag 9 is a [packed image](wal.md#packed-page-images), which the store unpacks before `decode`.
 PageOp tags 1 through 6 denote Init, Insert, Delete, Update, Compact and
 FullImage. Init carries a type byte. Row edits carry a little-endian u16
 slot and, except for Delete, a u16 length and bytes. Images are 8192 bytes.

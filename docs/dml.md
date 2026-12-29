@@ -150,6 +150,8 @@ expression has only built-in functions that may run in any order, `random()`,
 goes through the rows in their order ([store](store.md)).
 VACUUM FULL and CLUSTER keep the value with the column, where PostgreSQL puts
 it into the rows.
+An UPDATE that gives every row the same value in such a column puts that value
+with the column as well ([below](fills.md#the-same-value-in-a-new-column)).
 REINDEX allocates replacement tree OIDs. So does a type change for the indexes
 on the column, and in a table of less than about 1,000 rows for all.
 
@@ -179,7 +181,8 @@ a view or a composite type.
 are checked, kept and shown in the system tables and by pg_dump
 (`crates/engine/src/parameters.rs`). The storage engine has one page layout
 and no separate TOAST tables (a [long row](store.md) stays in its table's
-heap, uncompressed), so they change nothing about how rows are stored;
+heap), so most change nothing about how rows are stored. Only `SET STORAGE EXTERNAL` and
+`PLAIN` do: new long values of the column are not [packed](store.md#packed-values);
 `toast.` parameters are checked and then dropped. Of the view options,
 `security_invoker` and `check_option` take effect; `security_barrier` is only
 recorded. Parameters of GIN and GiST indexes can't be changed later.
@@ -229,7 +232,7 @@ A bare star includes joined inputs. Use target_alias.* for only the target.
 
 ### Many rows
 
-An UPDATE that changes no key, in a table of 64 rows or more, makes the new rows in
+An UPDATE in a table of 64 rows or more makes the new rows in
 several threads, by the rules for [parallel scans](parallel.md#when), locks them
 together and writes them as one block (`trigger/renewal.rs`). For a row that
 somebody else has, it waits, and computes that row anew from what it has become, as for a
@@ -240,11 +243,68 @@ single row. The statement goes row by row if
 - the table is temporary, partitioned, inherited or behind a view, or it has a
   row trigger, a row level security policy, a generated column, or a
   column of a domain or a user-defined type;
-- a SET column is in an index or a foreign key, or an index of the table is
-  partial, over an expression or not a B-tree;
+- a SET column is in a foreign key on either side, among the INCLUDE columns of an index or
+  in the key of a deferrable constraint, or an index of the table is partial, over an
+  expression or not a B-tree;
 - an unfinished statement around it, such as one that called a function with
   this UPDATE, may still come to the table's rows;
 - the transaction is SERIALIZABLE or has added rows before, to any table.
+
+If a SET column is in an index, the rows that get another key are one block with their
+old and new index entries if they are 200 or more, or one in 64 of the table's.
+Fewer are written one by one, which is as fast. An index gets a new file if one in 32
+of its entries changes; otherwise its leaves change in place. For a unique index
+the block must be one that would also succeed row by row: all new keys differ,
+and each is free or was given up by a row that comes earlier in the scan. Nothing
+of the block is written otherwise, and the rows go in one after the other. So `SET id = id + 1`
+raises `23505` at the first row that meets a key still in use, as in PostgreSQL, and
+an UPDATE that meets a key of an open transaction waits at the same row.
+
+A DELETE of 1,000 rows or more, and at least one in 64 of the table's, finds them in
+several threads, too. It locks the rows together, then their keys, and takes them away
+as one block that knows only their addresses (`trigger/erasing.rs`). It waits for rows
+that others have as an UPDATE does. The rows go one by one if
+
+- it has RETURNING, USING, a system column, a sub-query that is still to be run, or a
+  volatile or user-defined function;
+- the table is temporary, partitioned, inherited or behind a view, or it has a
+  row trigger, a trigger with a transition table, a row level security policy or a
+  foreign key on either side;
+- an index of the table is partial, over an expression or not a B-tree;
+- one of the last two points of the list above holds: an unfinished statement around it,
+  or a transaction that is SERIALIZABLE or has added rows.
+
+An `INSERT ... SELECT`, and an INSERT of many rows in VALUES, keep new rows that passed
+their checks and write them together, as COPY does (`trigger/gather.rs`): first 1,000 or
+1 MB of them, then eight times as many each time, up to 64 MB or a 32nd of
+`RATTLEDB_SNAPSHOT_BYTES`, whichever is more. From 1,000 rows on they are written as one
+block (`crates/store/src/bulk.rs`): several threads encode the rows, sort the keys of each
+index and compare them with each other and with what is there, and one lock holds for all
+the keys. If a key is taken or somebody else has it, nothing of the block is written, and the
+rows go in one after the other: so the error names the row that PostgreSQL's would, and the
+statement waits at the same row. Rows don't wait for each other at all, but are written
+one by one, if
+
+- the INSERT has RETURNING or ON CONFLICT, or an expression that calls a function that is
+  volatile or the user's own, but for the numbers of a sequence in a unique key;
+- the table is partitioned or behind a view, or it has a BEFORE ROW trigger, a row level
+  security policy, an exclusion constraint, a column of a domain, or a CHECK constraint
+  or an index that calls the user's functions;
+- the transaction is SERIALIZABLE, or the table is temporary.
+
+They wait, but aren't one block, if an index is partial, over an expression or not a
+B-tree, or belongs to a deferrable constraint. Foreign keys, AFTER triggers and transition tables
+see the rows after they are written, as usual.
+
+The query of an `INSERT ... SELECT` ends before the first row is written. So its own error,
+such as a division by zero in the 500th row, comes before a duplicate key in the 100th.
+PostgreSQL reports the duplicate.
+
+#### New values for a whole column
+
+An UPDATE that gives a column of all rows a new value may write no rows at all: [fills](fills.md).
+
+#### Joins and sub-queries
 
 A join with FROM is made by the session's thread. `WHERE id IN (SELECT ...)`, where
 the sub-query reads nothing of the row around it, runs that query first in a table of
@@ -274,9 +334,10 @@ constraints, triggers, row security, privileges and auto-updatable or
 INSTEAD OF views behave as for those statements. All rows are decided,
 and existing target rows locked, before any is written.
 
-The source drives a nested loop. An ON equality between the first key
-column of a plain index and a source column probes that index, unless a
-NOT MATCHED BY SOURCE clause needs every target row. There are no other
+The source drives a nested loop. ON equalities between the first key
+columns of a plain index and source columns probe that index, as in
+[joins](query.md#ctes-and-from), unless a NOT MATCHED BY SOURCE clause needs every
+target row. There are no other
 join strategies, so EXPLAIN shows a nested loop, with the `Index Cond` or
 `Join Filter`, where PostgreSQL may hash.
 
@@ -321,7 +382,8 @@ another type than its key if both are whole numbers, both are text, or the
 key is `numeric` and the column a whole number. They
 support composite keys, MATCH SIMPLE and FULL, NO ACTION, RESTRICT,
 CASCADE, SET NULL and SET DEFAULT. DELETE actions may name a subset
-of columns for SET NULL or SET DEFAULT. Checks run at statement end.
+of columns for SET NULL or SET DEFAULT. [Below](#the-order-of-checks-and-actions)
+is when each of them runs.
 PRIMARY KEY, UNIQUE, btree exclusion and foreign keys support DEFERRABLE
 and SET CONSTRAINTS. INITIALLY DEFERRED allows a transaction to repair a
 violation before COMMIT or SET CONSTRAINTS IMMEDIATE. A name there may have a
@@ -329,7 +391,8 @@ schema; without one, the first schema on the search path that has it decides. Ro
 procedures and triggers write are checked in the same way. Savepoints and
 exception blocks preserve the modes and pending checks. Deferrable unique and exclusion checks
 scan the affected table under the writer reservation. Deferred foreign
-keys recheck only keys touched by writes or parent removals. RESTRICT and cascading actions run immediately.
+keys recheck only keys touched by writes or parent removals, in the order in
+which the rows were written. RESTRICT and the actions can't be deferred.
 UNIQUE NULLS NOT DISTINCT compares NULLs as equal. EXCLUDE supports
 btree, hash and GiST (ranges, multiranges and btree_gist scalars); see
 [indexes](indexes.md) for concurrency and deferrable checks.
@@ -337,10 +400,32 @@ Key probes and direct referential actions see all rows even under FORCE
 ROW LEVEL SECURITY. Actions run as the child owner, including queued
 triggers. SQL inside a trigger gets ordinary policy checks. A trigger
 function declared SECURITY DEFINER still switches to its own owner.
-Actions share the routine stack budget. A parent lookup probes a unique tree. Add an index whose
+A parent lookup probes a unique tree. Add an index whose
 leading columns are the child key to avoid scanning the child table
 for every changed parent key. DROP TABLE CASCADE removes dependent keys.
 Drop dependent constraints before renaming or dropping their columns.
+
+### The order of checks and actions
+
+What a statement leaves to do when its rows are written is one queue, as in
+PostgreSQL (`engine/settle.rs`). For each written row, in the order of the
+rows, it has the AFTER ROW triggers and the foreign keys. PostgreSQL has
+triggers for the keys as well and fires all of a row's triggers by name. Those
+of the keys are called `RI_ConstraintTrigger_` and a number that grows, so
+triggers whose names sort before that come first, then the keys from the oldest
+to the newest, then the other triggers. The AFTER STATEMENT triggers come last.
+
+- **An action** such as ON DELETE CASCADE changes the child rows when its turn
+  comes. What these rows leave to do goes to the end of the queue. So long
+  chains of tables need no stack.
+- **NO ACTION and RESTRICT** look for child rows when their turn comes. So they
+  find a row that the action of a newer key would have removed, and the
+  statement fails. If two keys fail, the error names the older one. A child row
+  that an older key's action has removed is no obstacle.
+- **A child row's own check** finds what the statement and the actions so far
+  have left of the parents. It is left out if the row is gone by then.
+- **A BEFORE trigger** of the child table can keep an action from a row, which
+  then refers to a parent that is gone. Only SET DEFAULT is checked again.
 
 See [catalog formats](catalog.md#persistence-and-visibility) for table
 version 6, extended tag 160 and the legacy readers. Primary and unique index names must be

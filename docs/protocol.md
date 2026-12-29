@@ -317,7 +317,8 @@ A separate registry lets CancelRequest signal the executing session while
 it holds the engine lock. Requests get no reply. A matching request sets
 an atomic flag checked during heap decoding, row processing, writes and
 at sort completion. Queued requests check cancellation, disconnect and
-statement_timeout between timed waits. lock_timeout limits each logical
+statement_timeout between timed waits. Every message of the extended protocol
+has the whole time of statement_timeout. lock_timeout limits each logical
 lock acquisition. Blocking socket I/O can delay cancellation.
 
 After ReadyForQuery the session waits for the next message no longer than

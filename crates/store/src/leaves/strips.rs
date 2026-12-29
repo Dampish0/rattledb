@@ -289,6 +289,50 @@ impl<T: Entry> Strips<T> {
     }
 }
 
+/// The first row of every block of these leaves.
+pub(super) fn edges(leaves: &List<Leaf<RowEntry>>) -> Vec<usize> { starts(leaves).iter().take(leaves.len()).step_by(BLOCK).copied().collect() }
+
+/// The first row of each leaf, and the end of the last.
+fn starts(leaves: &List<Leaf<RowEntry>>) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(leaves.len().saturating_add(1));
+    let mut rows = 0usize;
+    let mut walk = Walk::of(leaves);
+    while let Some(leaf) = walk.part() {
+        starts.push(rows);
+        rows = rows.saturating_add(leaf.len);
+        walk.step();
+    }
+    starts.push(rows);
+    starts
+}
+
+impl Strips<RowEntry> {
+    /// For `leaves`, which are those of `old` after a fill of column `slot`
+    /// with `values`: the strips of the other columns are still right. None if
+    /// the values aren't about just these rows.
+    pub(super) fn after(old: &Twig<RowEntry>, leaves: &List<Leaf<RowEntry>>, slot: usize, values: &Arc<Packed>, newest: u64, home: &Home) -> Option<Arc<Strips<RowEntry>>> {
+        let cache = home.cache.as_ref().filter(|c| c.scratch.is_some() && leaves.len() >= SMALL)?;
+        let (starts,edges) = (starts(leaves),edges(leaves));
+        if starts.last() != Some(&values.len()) || !values.divided(&edges) { return None; }
+        let mut columns = vec![Strip::new(slot,Some(Kept::new(cache,Thing::Column(values.clone()),None)))];
+        if let Some(known) = old.strips.now().filter(|s| s.same(&old.leaves)) {
+            for s in known.columns.iter().filter(|s| s.slot != slot && !s.lost()) {
+                columns.push(Strip { slot: s.slot,kept: s.kept.clone(),asked: AtomicBool::new(s.asked.load(Ordering::Relaxed)) });
+            }
+        }
+        columns.sort_by_key(|s| s.slot);
+        let charged = charged(leaves.len(),columns.len());
+        cache.meter.add(charged);
+        Some(Arc::new(Strips { leaves: leaves.all().iter().map(Arc::downgrade).collect(),list: Arc::downgrade(&leaves.parts),fresh: leaves.fresh.iter().map(|f| f.0).collect(),
+            starts,columns,beside: AtomicUsize::new(0),newest,meter: cache.meter.clone(),charged }))
+    }
+}
+
+/// What strips take beside their columns.
+fn charged(leaves: usize, columns: usize) -> usize {
+    leaves.saturating_mul(16).saturating_add(columns.saturating_mul(std::mem::size_of::<Strip>())).saturating_add(std::mem::size_of::<Strips<RowEntry>>())
+}
+
 /// Where a twig and those that take over from it have their strips.
 pub(super) struct Slot<T: Entry> {
     held: Mutex<Option<Arc<Strips<T>>>>,
@@ -308,6 +352,10 @@ impl<T: Entry> Slot<T> {
     pub(super) fn with(strips: Option<Arc<Strips<T>>>) -> Arc<Slot<T>> { Arc::new(Slot { held: Mutex::new(strips),..Slot::default() }) }
 
     pub(super) fn now(&self) -> Option<Arc<Strips<T>>> { lock(&self.held).clone() }
+
+    pub(super) fn was_seen(&self) -> bool { self.seen.load(Ordering::Relaxed) }
+
+    pub(super) fn seen(&self, seen: bool) { self.seen.store(seen,Ordering::Relaxed); }
 
     /// Another twig takes over. Strips that nobody reads any more go, also
     /// because they keep the memory of the leaves that they were made from.
@@ -600,7 +648,8 @@ impl Twig<RowEntry> {
             if short || view.known { continue; }
             let mut missing = Vec::new();
             for (at,w) in wanted.iter().enumerate() { if view.place(n).is_none() || view.kept.get(at).map_or(true,|k| k.is_none()) { missing.push(*w); } }
-            if !missing.is_empty() && leaf.columns(&missing).iter().any(|c| c.is_none()) { return None; }
+            // One that waits for its rows can't keep columns.
+            if !missing.is_empty() && leaf.columns(&missing).iter().any(|c| c.is_none()) && !leaf.waits() { return None; }
         }
         let none = Vec::new();
         let old = view.strips.as_ref().map_or(&none,|s| &s.columns);
@@ -633,7 +682,7 @@ impl Twig<RowEntry> {
         }
         columns.sort_by_key(|s| s.slot);
         for leaf in &leaves { leaf.forget(&|slot| columns.iter().any(|s| s.slot == slot && s.kept.is_some())); }
-        let charged = leaves.len().saturating_mul(16).saturating_add(columns.len().saturating_mul(std::mem::size_of::<Strip>())).saturating_add(std::mem::size_of::<Strips<RowEntry>>());
+        let charged = charged(leaves.len(),columns.len());
         cache.meter.add(charged);
         let made = Arc::new(Strips { leaves: leaves.iter().map(Arc::downgrade).collect(),list: Arc::downgrade(&self.leaves.parts),
             fresh: self.leaves.fresh.iter().map(|f| f.0).collect(),starts,columns,beside: AtomicUsize::new(0),newest: self.newest,meter: cache.meter.clone(),charged });
@@ -659,7 +708,7 @@ impl Twig<RowEntry> {
             task.parts.push(known.map(Arc::new));
         }
         if missing.is_empty() { return Some(()); }
-        let mut made = crate::batch::gather(leaf.glimpse().ok()?.as_slice(),&missing).ok()?.into_iter();
+        let mut made = Leaf::gather(leaf,&missing,false).ok()?.into_iter();
         for task in tasks.iter_mut().filter(|t| missing.contains(&t.slot)) {
             if let (Some(part),Some(made)) = (task.parts.last_mut(),made.next()) { *part = made; }
         }
@@ -894,7 +943,7 @@ mod tests {
         let mut pages: Pages<RowEntry> = Pages::default();
         let mut now: BTreeMap<u32,RowEntry> = BTreeMap::new();
         for n in 0..20_000u32 { now.insert(n * 2,row(n * 2,1,["a","b","","long one"][n as usize % 4])); }
-        assert!(pages.merge(now.values().cloned().collect(),home).is_ok());
+        assert!(pages.merge(now.values().cloned().collect(),home,0).is_ok());
         pages.publish(&cache(home));
         (pages,now)
     }

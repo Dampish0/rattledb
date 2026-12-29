@@ -36,7 +36,8 @@ compares reads by a list of keys with those of the usual way, and
 statements read at a time and each has to get its own rows. `reload.py` ends with
 `local_socket.py`, which checks the Unix socket with servers of its own, and runs
 `shared_reads.py` on one that shares reads (`--shared-reads eager`), over the socket
-and over TCP. Both targets run stock pgbench at scale one,
+and over TCP. Last comes `stopping.py`: SIGTERM and SIGINT while sessions run or wait.
+Both targets run stock pgbench at scale one,
 with four clients and 200 transactions per client in simple, extended
 and prepared mode. Use the same environment with
 `sh tests/clients/run.sh reference` for PostgreSQL.

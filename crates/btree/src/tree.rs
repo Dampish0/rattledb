@@ -116,24 +116,23 @@ impl Btree {
     }
 
     /// The leaf of the first key >= probe, or of the last key < probe for
-    /// reverse scans. The structure latch keeps the root stable and makes
-    /// every child safe for non-splitting edits. Pin child before dropping
-    /// the parent.
+    /// reverse scans. Whoever has the structure, shared or not, may go down:
+    /// the pages above the leaves stay as they are meanwhile, and none becomes
+    /// free. So each is given back before the next one is wanted. That one may
+    /// have to come from the disk, and nobody else should wait for it.
     pub(crate) fn descend(&self, meta: &Meta, probe: Option<&[u8]>, reverse: bool)
         -> Result<(u32, WriteGuard<'_>), SqlError> {
         let mut n = meta.root;
-        let mut g = self.pool.pin_write(self.rel, n)?;
         for level in (1..meta.height).rev() {
-            let child = self.below(meta, n, g.page()?, level, probe, reverse)?;
+            let guard = self.pool.pin_read(self.rel, n)?;
+            let child = self.below(meta, n, guard.page()?, level, probe, reverse)?;
+            drop(guard);
             if child == 0 || child == n {
                 return Err(corrupt());
             }
-            let next = self.pool.pin_write(self.rel, child)?;
-            drop(g);
-            g = next;
             n = child;
         }
-        Ok((n, g))
+        Ok((n, self.pool.pin_write(self.rel, n)?))
     }
 
     /// `below` for the page `n`, which is kept for no longer than that.

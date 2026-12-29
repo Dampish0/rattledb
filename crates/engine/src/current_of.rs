@@ -6,7 +6,7 @@ use sql::{Expr, ExprKind, Select, TableRef};
 use std::sync::Arc;
 
 /// The table name that the parser gives the column of `CURRENT OF name`.
-const MARK: &str = "\0current of";
+pub(super) const MARK: &str = "\0current of";
 
 /// Where the rows of an updatable cursor came from.
 pub(super) struct Updatable {
@@ -21,18 +21,15 @@ pub(super) struct Updatable {
     pub rows: Vec<Vec<Option<(u32,store::Tid)>>>,
     /// What tells these rows from others that get their places later.
     pub view: Option<store::SnapshotGuard>,
+    /// Instead of that, for one that was opened after its transaction had
+    /// begun to write to the store itself: the step from which that knows
+    /// where the rows go (`store::Txn::watch`).
+    pub since: Option<usize>,
 }
 
-/// Where rows went when the transaction left its private write set, which
-/// gives them their places in the store.
-#[derive(Clone)]
-pub(super) struct Placed {
-    pub moved: Arc<store::Moved>,
-    /// How many savepoints are older than that.
-    pub depth: usize,
-    /// One of these was rolled back to, and some rows are where they were.
-    pub lost: bool,
-}
+/// Those rows of a cursor that weren't where it had read them any more, or
+/// were gone, when its transaction began to write to the store itself.
+pub(super) type Astray = BTreeMap<(u32,store::Tid),Option<store::Tid>>;
 
 /// Where a row is by the `tableoid` and `ctid` that a query read.
 pub(super) fn spot(system:&[Value]) -> Option<(u32,store::Tid)> {
@@ -48,7 +45,7 @@ pub(super) struct Place {
     pub held: bool,
     pub row: Option<usize>,
     pub updatable: Option<Arc<Updatable>>,
-    pub placed: Option<Placed>,
+    pub astray: Option<Arc<Astray>>,
     /// The transaction gave the store to others since the cursor read it.
     pub adrift: bool,
 }
@@ -57,17 +54,19 @@ fn changed() -> SqlError { SqlError::new("40001","could not serialize access due
 
 impl Place {
     /// The address that the row at `spot` has now. None if it is gone.
-    fn now(&self,tx:&store::Txn,view:Option<&store::SnapshotGuard>,(oid,tid):(u32,store::Tid)) -> Result<Option<store::Tid>,SqlError> {
+    fn now(&self,tx:&store::Txn,found:&Updatable,(oid,tid):(u32,store::Tid)) -> Result<Option<store::Tid>,SqlError> {
         if self.adrift { return Err(changed()); }
+        if tx.read_view() {
+            return found.view.as_ref().map_or(Ok(Some(tid)),|view| tx.whereabouts(view,oid,tid));
+        }
         // Others may have moved it first, and then this transaction did.
-        let tid = match view {
-            Some(view) => match tx.whereabouts(view,oid,tid)? { Some(tid) => tid, None => return Ok(None) },
-            None => tid,
-        };
-        let Some(p) = &self.placed else { return Ok(Some(tid)); };
-        match p.moved.find(oid,tid) {
-            Some(_) if p.lost => Err(changed()),
-            found => Ok(Some(found.unwrap_or(tid))),
+        match (&self.astray,found.since) {
+            (Some(astray),_) => match astray.get(&(oid,tid)).copied().unwrap_or(Some(tid)) {
+                Some(tid) => tx.whither(oid,tid,None),
+                None => Ok(None),
+            },
+            (None,Some(since)) => tx.whither(oid,tid,Some(since)),
+            (None,None) => Err(changed()),
         }
     }
 }
@@ -190,7 +189,7 @@ impl Engine {
         // An outer join's row may have none of this table.
         let spot = found.rows.get(row).and_then(|r| r.get(index)).copied().flatten();
         let now = match spot {
-            Some(spot) => place.now(&db,found.view.as_ref(),spot)?.map(|tid| (spot.0,tid)),
+            Some(spot) => place.now(&db,&found,spot)?.map(|tid| (spot.0,tid)),
             None => None,
         };
         let condition = match now {

@@ -24,7 +24,7 @@ impl Engine {
         let (tables, spaces, objects) = definition::load(&tx, None)?;
         let mut engine = Engine { temporary: Temporary::default(),returned: RefCell::default(),frames: Default::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
             defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals: RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),settings: Settings::new(""), tx_start: 0, stmt_start: 0,
-            patterns: std::sync::Mutex::new(regex::Cache::new(32)), zone_memo: std::sync::Mutex::new(None), replication, reserved, admin: false, changed_catalog:false, counters: counters::Counters::default(),
+            patterns: std::sync::Mutex::new(regex::Cache::new(32)), samples: Default::default(), zone_memo: std::sync::Mutex::new(None), replication, reserved, admin: false, changed_catalog:false, counters: counters::Counters::default(),
             tables: tables.into(), spaces: spaces.into(), virtuals: std::sync::Arc::new(system::definitions()), started: micros()?, objects: objects.into(), runtime: functions_user::Runtime::default(), stack: functions_user::CallStack::default(),
             locals: functions_user::Locals::default(), sql_arguments: false, plans: Plans::default(), store: Some(store), sequencer: None, manager: None, batch: RefCell::new(Some(tx)), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false, stale: false, dirty: false, params: None, cancel: None, memory: Default::default() };
         engine.counters.set_database(engine.store()?.space());
@@ -38,7 +38,7 @@ impl Engine {
         // specifies its backing tree, so normal startup reads no heap rows.
         let legacy: Vec<_> = engine.tables.values().filter(|t| !t.primary_key.is_empty() && t.indexes.is_empty()).cloned().collect();
         for mut table in legacy {
-            engine.primary(&mut table,None,&[])?;
+            engine.first_tree(&mut table)?;
             table.save(engine.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;
             engine.tables.insert(table.key(), table);
         }
@@ -110,7 +110,8 @@ impl Engine {
 
     pub(crate) fn writer(&self,name:&str) -> Result<(&Table,std::cell::RefMut<'_,Option<Txn>>),SqlError> {
         let table = self.tables.get(name).ok_or_else(no_transaction)?;
-        let slot = self.batch.try_borrow_mut().map_err(|_|no_transaction())?;
+        let mut slot = self.batch.try_borrow_mut().map_err(|_|no_transaction())?;
+        if let Some(tx) = slot.as_mut() { tx.keep_plain(table.oid,table.plain()); }
         Ok((table,slot))
     }
 
@@ -134,6 +135,7 @@ impl Engine {
             self.tx_start = micros()?;
             self.settings.begin(self.replication.as_ref().map_or(false, |node| node.standby()));
             let mut tx = store.begin()?;
+            tx.pack_images(store,snapshot::packs(&self.settings));
             tx.temp = std::mem::take(&mut self.temporary.data);
             *self.batch.get_mut() = Some(tx);
         }
@@ -246,7 +248,6 @@ impl Engine {
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.rollback_to(mark)?;
         self.savepoints.truncate(i.saturating_add(1));
         self.temporary.cursors.rewind(cursors);
-        self.temporary.cursors.unmoved(i);
         self.temporary.signals.rewind(signals);
         self.temporary.large.rewind(large);
         self.timing.rewind(&timing);

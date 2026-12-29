@@ -261,15 +261,27 @@ a.x = c.x AND c.y = b.y` thus never pairs all rows of `a` and `b`.
 
 Large tables may be joined in another order, also those of explicit JOINs
 (`join/order.rs`). That takes two to six stored tables without children, one of
-them with 20,000 rows or more, only inner joins with plain comparisons in ON,
-and a query that groups or sorts all the rows: groups and equal sort keys may
-then follow each other differently. The order is chosen when the query runs,
-from the size of the tables, their unique indexes and a guess of what each
-condition leaves. No statistics of ANALYZE are used. It replaces the written one
-only if it promises to save a quarter of the work, and [EXPLAIN](explain.md#joins)
-shows the order chosen.
+them with 20,000 rows or more, and only inner joins with plain comparisons in ON.
+The order is chosen when the query runs, from the size of the tables, their
+indexes and what each condition leaves. No statistics of ANALYZE are used:
+an index is asked how many entries a condition has, up to a 32nd of the table,
+and otherwise 64 rows spread over the table are tested (`join/samples.rs`). A few
+keys of an index tell how many rows a key has. The new order replaces the
+written one if it promises to save a quarter of the work in a query that groups
+or sorts all the rows, and four fifths in any other. Groups, equal sort keys, and
+rows without an `ORDER BY` may then follow each other differently.
+[EXPLAIN](explain.md#joins) shows the order chosen.
 
-An equality on an indexed column looks each left row up in the index. With at
+A condition on one table also holds for what is joined to it by an equality: with
+`a.site = 1 AND b.site = a.site`, `b` is read by `site = 1` too
+(`join/implied.rs`).
+
+Equalities on the first columns of an index, with columns of the other table or
+with constants, look each left row up in it, with all of those columns
+(`access::led`): a unique index with a value for each
+column is best, then the index with the most columns. If the lookups have given
+more rows than the table has, because the column has few values, the rest of the
+left rows go on with one read of the table (`Step::look_up`). With at
 least 1,000 left rows, and no more than four times as many in the table, the
 table is read once and its keys are hashed instead (`Step::hashes`). Both
 give the rows in the same order. EXPLAIN shows what follows from the size of the
@@ -291,6 +303,50 @@ looks its rows up, the joined rows are collected. A query that calls a
 user-defined function or writes large objects collects them before going on,
 because such a function may write while the tables are still being read.
 UPDATE … FROM, DELETE … USING and MERGE always collect.
+
+`UPDATE … FROM` and `DELETE … USING` join their other tables first
+(`join/target.rs`). If these give few rows beside the target's, each looks its
+rows of the target up in an index. Otherwise the target is read once.
+
+`ORDER BY … LIMIT` over a join, or over a table of 20,000 rows or more, follows an
+index that has the order or begins with it (`join/sooner.rs`). The first 32 rows or
+more go through the joins and conditions, then four times as many, until the rows
+that are found surely come before all others. If that takes more than a quarter of
+the work that the ordinary way is expected to be, that way is taken after all. So a
+condition that hardly any row passes costs a little more, and the others
+no longer read whole tables. Serializable transactions and partitioned tables sort
+all rows as before.
+
+`min(x)` and `max(x)` of a table, or of the rows with one value of the columns
+before `x` in an index, read the ends of that index (`query/ends.rs`).
+
+Conditions on a query in FROM, or on a WITH query that is read in one place and
+isn't `MATERIALIZED`, are tested in that query (`query/sift.rs`): in all arms of a
+`UNION`, below `GROUP BY` and `DISTINCT` for their columns, and below window
+functions for the columns that every `PARTITION BY` has. They are never moved
+below a `LIMIT`. If up to 10,000 rows are joined to a grouped query by such a
+column, it only makes the groups that these rows ask for (`Step::keys`).
+
+Of `$1 IS NULL OR k = $1`, by which applications make a filter optional, the
+alternatives that are false for this run are left out before a way is chosen
+(`given.rs` `left`), so an index on `k` is used. An index with a predicate on one
+column is used if the condition implies it: `status = 'open'` implies
+`status <> 'done'`, and `n > 10` implies `n > 5` (`index.rs` `follows`).
+`(a, b) IN ((1, 2), (3, 4))`, and the same with a sub-query that finds few
+rows, looks each row up in an index on both columns.
+
+An index isn't used for a value that more than a third of a table of 20,000 rows or
+more has, as 64 rows spread over it tell (`samples.rs` `common`), if all rows are
+needed: several threads read the table sooner. Partial indexes and whole unique keys
+aren't asked about.
+
+How large a table is decides about most of this. An image in memory knows it. A server
+that has just started has none yet, nor has one whose database is larger than
+`RATTLEDB_SNAPSHOT_BYTES`. There the size of the table's file and the rows on four of its
+pages tell, which a session keeps until the file is twice or half as large
+(`samples.rs` `size`). `SERIALIZABLE` transactions don't estimate it, and they don't follow
+an index for `ORDER BY ... LIMIT` over a join either, as each row that they look at
+would count as read.
 Terms of ON that read one side only leave out its rows before any are paired
 (`Step::one_sided`), on the right side only for inner and LEFT joins.
 
@@ -423,10 +479,13 @@ by its identity, wherever its new version is, as in PostgreSQL: under READ
 COMMITTED it changes the newest version, or nothing (`UPDATE 0`) if the row was
 deleted, whatever has its place now. Under REPEATABLE READ both give 40001.
 
-A row that the transaction itself wrote gets its place in the table when the
-transaction commits or goes to the [serialized path](locks.md#what-runs-privately).
-The cursor learns the new places then. After a ROLLBACK TO a savepoint from
-before that, `CURRENT OF` on such a row gives 40001.
+If the transaction itself has changed the row since, the statement changes the
+row's newest version, and nothing if it has deleted it. That holds however often
+it has changed, also if the row has moved to another page or another row has its
+old place, and after a ROLLBACK TO a savepoint. A transaction that goes to the
+[serialized path](locks.md#what-runs-privately) in the middle writes its rows
+into the table then. From there on the store notes where the rows of tables with
+such cursors go (`store/trail.rs`), and forgets it with the transaction.
 
 ## Memory
 

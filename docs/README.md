@@ -2,7 +2,7 @@
 
 New here? Start with the [quick start](../README.md#quick-start), then [Running a server](operations.md).
 
-These guides describe `main`. For a release, open the same folder at its tag, for example [v0.6.0-alpha](https://github.com/Dampish0/rattledb/tree/v0.6.0-alpha/docs).
+These guides describe `main`. For a release, open the same folder at its tag, for example [v0.7.0-alpha](https://github.com/Dampish0/rattledb/tree/v0.7.0-alpha/docs).
 
 ## Operate
 
@@ -53,6 +53,7 @@ These guides describe `main`. For a release, open the same folder at its tag, fo
 | [Design](DESIGN.md) | Goals, constraints and the architecture planned for 1.0 |
 | [Concurrent transactions](mvcc.md) | Snapshots, private changes and serializable isolation |
 | [Durable store](store.md) | Transactions on disk and recovery |
+| [Fills](fills.md) | New values for a whole column without writing its rows |
 | [Pages, heap files and the buffer pool](storage.md) | Page layout, free space, startup |
 | [Write-ahead log](wal.md) | Records, segments, checkpoints |
 | [B+tree indexes](btree.md) | Keys, splits, reuse of pages |

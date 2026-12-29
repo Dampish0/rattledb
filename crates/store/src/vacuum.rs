@@ -10,9 +10,8 @@ use std::sync::Arc;
 use btree::{Bound, Direction};
 use storage::{apply, heap_page, page, Page, PageOp};
 use types::SqlError;
-use wal::Record;
 use crate::txn::{heap, missing};
-use crate::{corrupt, recovery, spaces, spill, Edit, Shared, State, Store, Tid, Txn};
+use crate::{corrupt, spaces, spill, Edit, Shared, State, Store, Tid, Txn};
 
 /// Fills the pages of a new heap one after another, in memory. A page is
 /// logged once, whole and redo only: rollback drops the file.
@@ -49,7 +48,7 @@ impl Packer {
         while files.num_pages(self.rel)? <= self.n { files.extend(self.rel)?; }
         let mut pin = db.pool.pin_write(self.rel, self.n)?;
         let op = PageOp::FullImage(self.page.clone());
-        let end = db.wal.append(&Record::new(0, 0, recovery::page_record(self.rel, self.n, &op)))?;
+        let end = db.wal.append(&db.page_change(self.rel, self.n, &op))?;
         s.dirty.entry((self.rel, self.n)).or_insert(end);
         apply(pin.page_mut()?, &op, end)?;
         self.filled = false;
@@ -212,7 +211,11 @@ impl Txn {
         let mut s = db.lock()?;
         // Rows move in the order of their addresses and each takes a later
         // address than the one before, so index entries keep their order.
-        let old = heap(&s, self.resolve(&s, rel)?)?;
+        let phys = self.resolve(&s, rel)?;
+        let old = heap(&s, phys)?;
+        // They go with the old file, so the rows get what these have for them.
+        let fills = s.fills(phys);
+        let mut over = crate::fills::Over::new(&fills);
         let (_, target) = self.replace_file(&db, &mut s, rel)?;
         // The published image names rows by address. Dropping the relation
         // from it makes the commit read the new files.
@@ -221,6 +224,8 @@ impl Txn {
         let mut moved = BTreeMap::new();
         spill::scan(&old, |tid, row| {
             check()?;
+            let made = over.row(tid, row)?;
+            let row = made.as_deref().unwrap_or(row);
             let first = spill::pack(row, |part| packer.insert(&db, &mut s, part))?;
             moved.insert(tid, packer.insert(&db, &mut s, &first)?);
             Ok(())

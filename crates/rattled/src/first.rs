@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 use store::{Changes, Csn, First, Piece, Repeated};
 use types::SqlError;
 
+/// How many commits a database goes on without a snapshot when it could not
+/// get one that reads the store.
+const AGROUND: u64 = 64;
+
 /// A database with more bytes than this gets its image in the background.
 pub(super) const AT_ONCE: u64 = 32 << 20;
 /// Up to this size one thread reads it as fast as several.
@@ -42,7 +46,7 @@ const ROUNDS: u32 = 4;
 /// The last time it keeps the lease until it is done.
 const TURNS: u32 = 4;
 /// How long a transaction block waits for the image at most.
-const PATIENCE_MS: u32 = 60_000;
+pub(super) const PATIENCE_MS: u64 = 60_000;
 /// The most threads that make leaves.
 const HELPERS: usize = 8;
 
@@ -248,9 +252,11 @@ impl Shared {
     /// Without one it would keep everyone else out once it has written, until
     /// it ends, however long its client takes for that. So does a change of definitions that is private with an
     /// image: without one it locks them all, and behind it everybody would
-    /// wait for the blocks that have read by then. Other statements don't wait.
-    pub(super) fn await_first<F: Fn() -> Result<(), SqlError>>(&self, space: &Space, check: F) -> Result<(), SqlError> {
-        for _ in 0..PATIENCE_MS {
+    /// wait for the blocks that have read by then. A single statement that
+    /// changes many rows waits as well. Others don't (`Batch::patience`). It
+    /// takes `most` ms at most.
+    pub(super) fn await_first<F: Fn() -> Result<(), SqlError>>(&self, space: &Space, most: u64, check: F) -> Result<(), SqlError> {
+        for _ in 0..most {
             if !space.is_unready() { break; }
             check()?;
             self.making.check()?;
@@ -322,7 +328,8 @@ impl Shared {
     }
 
     /// Publish the image that `first` leads to, or one read from the store
-    /// without it, or none unless `attempt`. Runs under the lease.
+    /// without it if this is an `attempt`, or else a snapshot that reads the
+    /// store. Runs under the lease.
     fn reveal_first(&self, space: &Space, first: Option<First>, attempt: bool) -> Result<(), SqlError> {
         let (mut db, csn, version) = {
             let root = space.lock();
@@ -335,6 +342,11 @@ impl Shared {
             image = image_or_none(db.candidate(first.as_ref(), &space.budget, csn, version));
             db.end_batch(true)?;
         }
+        if image.is_none() {
+            // A database that is too large gets a snapshot that reads the
+            // store. Nobody has written privately without an image.
+            image = self.live(space, &mut db, csn, version)?;
+        }
         if let Some(view) = &mut image { view.seal(self.store.durable()?)?; }
         let mut root = space.lock();
         root.making = None;
@@ -343,6 +355,32 @@ impl Shared {
         space.locks.publish(root.image.clone());
         drop(root);
         self.take_notes()
+    }
+
+    fn live(&self, space: &Space, db: &mut engine::Engine, csn: Csn, version: u64) -> Result<Option<store::SnapshotGuard>, SqlError> {
+        db.begin_batch()?;
+        let image = image_or_none(db.candidate_live(&space.budget, csn, version));
+        db.end_batch(true)?;
+        Ok(image)
+    }
+
+    /// Publish a snapshot that reads the store in a database that has none at
+    /// all. Runs under the lease, after a drain, while no session has private
+    /// changes in the database and none can begin any.
+    pub(super) fn go_live(&self, space: &Space) -> Result<(), SqlError> {
+        let (mut db, csn, version) = {
+            let root = space.lock();
+            if root.offline || root.making.is_some() || !root.is_vacant() { return Ok(()); }
+            (root.schema.session(space.store.clone(), self.node.clone()), root.csn, root.version)
+        };
+        let mut image = self.live(space, &mut db, csn, version)?;
+        if let Some(view) = &mut image { view.seal(self.store.durable()?)?; }
+        let mut root = space.lock();
+        if image.is_none() { root.aground = csn.saturating_add(AGROUND); return Ok(()); }
+        root.attempted(&image, csn, true, space.budget.limit());
+        root.image = image;
+        space.locks.publish(root.image.clone());
+        Ok(())
     }
 }
 

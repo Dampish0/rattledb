@@ -16,7 +16,7 @@ pub(crate) struct Step {
     pub(crate) ddl: Option<Ddl>,
 }
 
-enum Undo {
+pub(crate) enum Undo {
     Heap(recovery::Before),
     Pair(Vec<u8>),
     /// A run of new pairs, and where their keys' values are.
@@ -74,12 +74,14 @@ struct Noting<'a> {
     previous: Option<Tid>,
     /// This one must start a row (crate::spill).
     start: Option<Tid>,
+    /// Who else reads the store meanwhile.
+    live: Option<Arc<crate::Space>>,
 }
 
 impl EditLog for Noting<'_> {
     fn image(&mut self, n: u32, lsn: u64) -> Result<Option<u64>, SqlError> {
-        let Some(i) = self.tx.images.iter().position(|r| r.rel == self.rel && r.n == n) else { return Ok(None); };
-        let ready = self.tx.images.swap_remove(i);
+        let Ok(i) = self.tx.images.binary_search_by_key(&(self.rel, n), |r| (r.rel, r.n)) else { return Ok(None); };
+        let ready = self.tx.images.remove(i);
         // Another commit was faster.
         if ready.lsn != lsn { return Ok(None); }
         let end = self.db.wal.append_page(&ready.frame)?;
@@ -90,7 +92,7 @@ impl EditLog for Noting<'_> {
     fn change(&mut self, tid: Tid, page: &Page, op: &PageOp) -> Result<u64, SqlError> {
         // An image is encoded without a copy in between.
         let logged = match op {
-            PageOp::FullImage(p) => Logged::Page(PageFrame::new(self.rel, tid.0, storage::IMAGE, p.as_slice())?),
+            PageOp::FullImage(p) => Logged::Page((crate::images::Target { file: self.rel, packs: self.db.packs() }).frame(tid.0, storage::IMAGE, p)?),
             _ => Logged::Change(Record::new(0, 0, recovery::page_record(self.rel, tid.0, op))),
         };
         let mut done = None;
@@ -112,6 +114,8 @@ impl EditLog for Noting<'_> {
             self.tx.last = end;
             self.tx.steps.push(Step { start, prev, before: Undo::Heap(before), ddl: None });
             self.previous = Some(tid);
+            self.tx.trace();
+            if let Some(live) = &self.live { self.tx.tell(live)?; }
         }
         let end = match (done, &logged) {
             (Some(end), _) => end,
@@ -176,12 +180,18 @@ pub struct Txn {
     pub(crate) part: Option<(usize,usize)>,
     /// How many other threads may help to put a private set into the store.
     pub helpers: usize,
+    /// See `pack_images`.
+    pub(crate) packs: bool,
     /// What was made of its private set before the installer lease.
     pub(crate) prebuilt: Option<crate::prebuilt::Prebuilt>,
     /// Records of whole pages for the same purpose.
     pub(crate) images: Vec<Ready>,
     /// Pairs of a load that wait to be sorted.
     pub(crate) held: Vec<crate::held::Held>,
+    /// See `keep_plain`.
+    plain: BTreeMap<u32, Vec<bool>>,
+    /// While it writes to the store: where the rows of open cursors are.
+    pub(crate) trail: std::cell::RefCell<Option<Box<crate::trail::Trail>>>,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -237,6 +247,19 @@ impl Getter<'_> {
         Ok(())
     }
 
+    /// The bytes of a row, for [`crate::Packed::splice`]. None if there is no
+    /// such row, or if it isn't in an image.
+    pub fn stored(&mut self, tid: Tid) -> Result<Option<&[u8]>, SqlError> {
+        let Some(finder) = &mut self.finder else { return Ok(None); };
+        Ok(finder.seek(&tid)?.map(|found| found.1.2.as_slice()))
+    }
+
+    /// The same for somebody who holds on to them.
+    pub(crate) fn held(&mut self, tid: Tid) -> Result<Option<crate::bytes::Bytes>, SqlError> {
+        let Some(finder) = &mut self.finder else { return Ok(None); };
+        Ok(finder.seek(&tid)?.map(|found| found.1.2.clone()))
+    }
+
     /// [`Txn::get_wanted`] into `row`, whatever that holds. False if there is
     /// no such row.
     pub fn read(&mut self, tid: Tid, keep: &[bool], row: &mut Vec<Value>) -> Result<bool, SqlError> {
@@ -263,19 +286,19 @@ impl Getter<'_> {
 
 impl Txn {
     pub(super) fn new(owner: Arc<Shared>, xid: u64, space: u32) -> Txn {
-        Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
+        Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), plain: BTreeMap::new(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
+            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, packs: false, prebuilt: None, images: Vec::new(), held: Vec::new(), trail: Default::default() }
     }
 
     /// Readers deliberately have no capability to access the live store.
     pub fn reader(root: crate::SnapshotGuard) -> Txn {
         let known = root.changes().csn;
-        Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
+        Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), plain: BTreeMap::new(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, packs: false, prebuilt: None, images: Vec::new(), held: Vec::new(), trail: Default::default() }
     }
 
     /// What this transaction reads from, its own changes included, for
@@ -339,9 +362,7 @@ impl Txn {
     }
     pub fn pending(&self) -> bool { !self.private.edits.is_empty() }
     /// How many edits that is. Each pair of a new index counts as one.
-    pub fn edit_count(&self) -> usize {
-        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(match e { Edit::Fill(_, _, keys) | Edit::Refill(_, keys) => keys.len(), Edit::Renew(_, new) => new.count(), Edit::Block(_, new) => new.count(), _ => 1 }))
-    }
+    pub fn edit_count(&self) -> usize { self.private.count }
 
     /// Whether a table got a new file, which `edit_count` doesn't show.
     pub fn renewed(&self) -> bool {
@@ -351,7 +372,12 @@ impl Txn {
     /// Record that a reader attempted a write. Only a writer clears it,
     /// by replacing this handle.
     pub fn deny(&self) { if self.snapshot.is_some() { self.denied.set(true); } }
-    pub fn denied(&self) -> bool { self.denied.get() }
+    pub fn denied(&self) -> bool { self.denied.get() || self.out_of_reach() }
+
+    /// Whether it has tried to read what can't be read any more (crate::live).
+    pub(crate) fn out_of_reach(&self) -> bool {
+        self.snapshot.as_ref().map_or(false, crate::SnapshotGuard::has_failed) || self.checks_failed()
+    }
     pub(crate) fn allow(&self) { self.denied.set(false); }
 
     /// Whether this writer logged or journaled anything. Redo-only sequence
@@ -403,6 +429,11 @@ impl Txn {
             };
             let first = self.steps.len();
             let tid = self.edit_noting(db, s, rel, target, long.as_deref().or(row), target)?;
+            if let Some(from) = target.filter(|from| *from != tid) {
+                let last = self.steps.len().saturating_sub(1);
+                if let Some(live) = s.live(self.space) { live.moved(self.xid, last, rel, from, tid); }
+                if let Some(trail) = self.trail.get_mut() { trail.moved(last, rel, from, tid); }
+            }
             // The first step is about the slot that the row was in.
             let old = match self.steps.get(first).map(|step| &step.before) {
                 Some(Undo::Heap(before)) if target == Some(before.tid) => match before.row() {
@@ -426,6 +457,7 @@ impl Txn {
         let db = self.shared()?;
         let mut s = db.lock()?;
         let phys = self.resolve(&s, rel)?;
+        let row = if s.fills.is_empty() { row } else { row.map(|r| codec::numbered(&r, s.last_fill(phys))).transpose()? };
         let tid = self.edit(&db, &mut s, phys, target, row.as_ref().map(|r| r.as_slice()))?;
         if phys != SYSTEM && self.journal.limit != 0 {
             self.journal.push(crate::Edit::Row(rel,target,row.map(|v| (tid,v))));
@@ -449,7 +481,8 @@ impl Txn {
     fn edit_noting(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, tuple: Option<&[u8]>, start: Option<Tid>)
         -> Result<Tid, SqlError> {
         let table = heap(s, rel)?;
-        let mut log = Noting { tx: self, db, dirty: &mut s.dirty, rel, previous: None, start };
+        let live = s.live(self.space);
+        let mut log = Noting { tx: self, db, dirty: &mut s.dirty, rel, previous: None, start, live };
         let result = table.edit(target, tuple, &mut log);
         let previous = log.previous;
         s.active = Some((self.xid, self.last));
@@ -462,16 +495,58 @@ impl Txn {
 
     /// The id that stamps rows this transaction writes.
     pub fn row_xid(&self) -> Result<u32, SqlError> {
+        self.declare()?;
         // A transaction id is 32 bits wide to SQL.
         Ok(self.assign_xid()? as u32)
+    }
+
+    /// Say in the directory that rows may have packed values, once one was
+    /// made. Every way in which a row gets into the log or a file comes by
+    /// here after the row was encoded, mostly with `row_xid`.
+    pub(crate) fn declare(&self) -> Result<(), SqlError> {
+        if !codec::folded() { return Ok(()); }
+        let db = self.owner.as_ref().or(self.sequencer.as_ref().map(|s| s.home()));
+        db.map_or(Ok(()), |db| db.need(crate::Feature::PackedValues))
+    }
+
+    /// Whether tables may have long values that new rows can get as they are
+    /// stored. Those that didn't pack don't count before one was tried.
+    pub fn has_long(&self) -> bool {
+        codec::failed() || self.owner.as_ref().or(self.sequencer.as_ref().map(|s| s.home())).map_or(false, |db| db.has(crate::Feature::PackedValues))
+    }
+
+    /// The columns of a table whose long values stay as they are when this
+    /// transaction writes a row: those with the storage EXTERNAL or PLAIN. The
+    /// caller says it before it writes. Rows can have such a value packed all
+    /// the same, for example from before.
+    pub fn keep_plain(&mut self, rel: u32, columns: Vec<bool>) {
+        if columns.is_empty() { self.plain.remove(&rel); } else { self.plain.insert(rel, columns); }
+    }
+
+    pub(crate) fn plain_columns(&self, rel: u32) -> &[bool] { self.plain.get(&rel).map_or(&[], |c| c) }
+
+    /// A row of a table for this transaction to write, in the place of `old`
+    /// if there is one.
+    pub(crate) fn stamped_row(&self, rel: u32, row: &[Value], old: Option<Tid>) -> Result<Vec<u8>, SqlError> {
+        let (xid,plain) = (self.row_xid()?,self.plain_columns(rel));
+        let old = match old {
+            Some(tid) if codec::lengthy(row) => match self.sight(rel)? { Some(view) => view.stored(rel,tid)?, None => None },
+            _ => None,
+        };
+        let bytes = match old {
+            Some(old) => codec::encode_over(row,xid,plain,old.as_slice())?,
+            None => codec::encode_stamped(row,xid,plain)?,
+        };
+        self.declare()?;
+        Ok(bytes)
     }
 
     /// Temporary rows are writable where no id can be assigned.
     fn temp_stamp(&self) -> u32 { self.row_xid().unwrap_or(codec::FROZEN_XID) }
 
     /// Catalog rows stay in version one, which holds no id.
-    fn row_bytes(&self, rel: u32, row: &[Value]) -> Result<Vec<u8>, SqlError> {
-        if rel == SYSTEM { encode_row(row) } else { codec::encode_stamped(row,self.row_xid()?) }
+    fn row_bytes(&self, rel: u32, row: &[Value], old: Option<Tid>) -> Result<Vec<u8>, SqlError> {
+        if rel == SYSTEM { encode_row(row) } else { self.stamped_row(rel,row,old) }
     }
 
     /// The `xmin` of the current version of a tuple.
@@ -480,17 +555,29 @@ impl Txn {
         if let Some(view) = self.sight(rel)? { return view.stamp(rel,tid); }
         let db = self.shared()?;
         let s = db.lock()?;
-        match heap(&s, self.resolve(&s, rel)?)?.get(tid)? {
-            Some(bytes) if !crate::spill::is_part(&bytes) => codec::stamp(&bytes),
+        let phys = self.resolve(&s, rel)?;
+        match crate::spill::get(&*heap(&s, phys)?, tid)? {
+            Some(bytes) => codec::stamp(&crate::filling::present(&s.fills(phys), tid, bytes)?),
             _ => Ok(codec::FROZEN_XID),
         }
+    }
+
+    /// How many bytes a packed value of a stored row takes. None if it isn't packed.
+    pub fn folded(&self, rel: u32, tid: Tid, column: usize) -> Result<Option<usize>, SqlError> {
+        if self.temp.contains(rel) { return Ok(None); }
+        if let Some(view) = self.sight(rel)? {
+            return Ok(view.stored(rel, tid)?.and_then(|bytes| codec::folded_size(bytes.as_slice(), column)));
+        }
+        let db = self.shared()?;
+        let s = db.lock()?;
+        Ok(crate::spill::get(&*heap(&s, self.resolve(&s, rel)?)?, tid)?.and_then(|bytes| codec::folded_size(&bytes, column)))
     }
 
     /// The TID may be reused after deletion.
     pub fn insert(&mut self, rel: u32, row: &[Value]) -> Result<Tid, SqlError> {
         if self.temp.contains(rel) { let xmin = self.temp_stamp(); return self.temp.edit(rel,None,Some(row.to_vec()),xmin); }
         if self.private.enabled { return self.stage(rel,None,Some(row)); }
-        let bytes = self.row_bytes(rel,row)?;
+        let bytes = self.row_bytes(rel,row,None)?;
         self.edit_row(rel, None, Some(Arc::new(bytes)))
     }
 
@@ -498,7 +585,7 @@ impl Txn {
     pub fn update(&mut self, rel: u32, tid: Tid, row: &[Value]) -> Result<Tid, SqlError> {
         if self.temp.contains(rel) { let xmin = self.temp_stamp(); return self.temp.edit(rel,Some(tid),Some(row.to_vec()),xmin); }
         if self.private.enabled { return self.stage(rel,Some(tid),Some(row)); }
-        let bytes = self.row_bytes(rel,row)?;
+        let bytes = self.row_bytes(rel,row,Some(tid))?;
         self.edit_row(rel, Some(tid), Some(Arc::new(bytes)))
     }
 
@@ -529,8 +616,9 @@ impl Txn {
         }
         let db = self.shared()?;
         let s = db.lock()?;
-        match crate::spill::get(&*heap(&s, self.resolve(&s, rel)?)?, tid)? {
-            Some(bytes) => Ok(Some(codec::decode_wanted(&bytes, keep)?)),
+        let phys = self.resolve(&s, rel)?;
+        match crate::spill::get(&*heap(&s, phys)?, tid)? {
+            Some(bytes) => Ok(Some(codec::decode_wanted(&crate::filling::present(&s.fills(phys), tid, bytes)?, keep)?)),
             None => Ok(None),
         }
     }
@@ -547,7 +635,7 @@ impl Txn {
 
     pub fn getter(&self, rel: u32) -> Result<Getter<'_>, SqlError> {
         let finder = match self.sight(rel)? {
-            Some(view) if !self.temp.contains(rel) => Some(view.finder(rel)?),
+            Some(view) if !self.temp.contains(rel) && !view.is_live() => Some(view.finder(rel)?),
             _ => None,
         };
         Ok(Getter { tx: self, rel, finder, ahead: Vec::new().into_iter() })
@@ -634,11 +722,14 @@ impl Txn {
         }
         let db = self.shared()?;
         let s = db.lock()?;
-        let h = heap(&s, self.resolve(&s, rel)?)?;
+        let phys = self.resolve(&s, rel)?;
+        let (h, fills) = (heap(&s, phys)?, s.fills(phys));
         drop(s);
+        let mut over = crate::fills::Over::new(&fills);
         let mut stopped = false;
         let result = crate::spill::scan(&h, |tid, bytes| {
-            if visit(tid, Stored::Bytes(bytes))? { return Ok(()); }
+            let made = over.row(tid, bytes)?;
+            if visit(tid, Stored::Bytes(made.as_deref().unwrap_or(bytes)))? { return Ok(()); }
             stopped = true;
             Err(invalid())
         });
@@ -822,6 +913,7 @@ impl Txn {
         let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: payload.clone() }))?;
         self.last = end;
         self.steps.push(Step { start, prev, before: Undo::Pair(payload), ddl: None });
+        self.told(&s)?;
         s.active = Some((self.xid, self.last));
         let mut log = |r, n, op: &btree::BtreeOp| crate::index::append(&db, &mut s, r, n, op);
         let changed = if insert {
@@ -862,10 +954,14 @@ impl Txn {
         }
         let db = self.shared()?;
         let s = db.lock()?;
+        let phys = self.resolve(&s, rel)?;
+        let fills = s.fills(phys);
+        let mut over = crate::fills::Over::new(&fills);
         let mut rows = Vec::new();
-        crate::spill::scan(&*heap(&s, self.resolve(&s, rel)?)?, |tid, bytes| {
+        crate::spill::scan(&*heap(&s, phys)?, |tid, bytes| {
             check()?;
-            rows.push((tid, decode_row(bytes)?));
+            let made = over.row(tid, bytes)?;
+            rows.push((tid, decode_row(made.as_deref().unwrap_or(bytes))?));
             Ok(())
         })?;
         Ok(rows)
@@ -895,12 +991,61 @@ impl Txn {
         if let Some(view) = self.sight(oid)? { return view.size(oid); }
         let db = self.shared()?;
         let s = db.lock()?;
-        Ok(i64::from(db.pool.files().num_pages(self.resolve(&s, oid)?)?) * 8192)
+        Ok(i64::from(s.pages(db.pool.files(), self.resolve(&s, oid)?)?).saturating_mul(8192))
     }
 
     /// Capture a statement start without touching disk.
     pub fn mark(&self) -> Mark {
         Mark { intents:self.private.edits.len(), locks:self.locks.as_ref().map_or(0,|l|l.manager.mark(l.pid)), changes: self.journal.mark(), temporary: self.temp.mark(),xid: self.xid, depth: self.steps.len(), anchor: self.steps.last().map(|s| s.start) }
+    }
+
+    /// Whoever reads the store meanwhile has to know of the last step before
+    /// anything changes, and so has the trail of the cursors.
+    pub(crate) fn told(&mut self, s: &State) -> Result<(), SqlError> {
+        self.trace();
+        s.live(self.space).map_or(Ok(()), |live| self.tell(&live))
+    }
+
+    fn trace(&mut self) {
+        let Some(trail) = self.trail.get_mut() else { return; };
+        if let Some(Undo::Heap(before)) = self.steps.last().map(|step| &step.before) {
+            trail.step(self.steps.len().saturating_sub(1), before);
+        }
+    }
+
+    /// From now on, know where the rows of these tables go: a cursor is open
+    /// that has read them. Returns the number of the step from which
+    /// `whither` follows them. None if this transaction doesn't write to the
+    /// store itself, so that `whereabouts` finds them.
+    pub fn watch(&self, tables: &std::collections::BTreeSet<u32>) -> Result<Option<usize>, SqlError> {
+        if self.snapshot.is_some() { return Ok(None); }
+        let mut trail = self.trail.try_borrow_mut().map_err(|_| corrupt())?;
+        let db = self.shared()?;
+        let s = db.lock()?;
+        for &table in tables.iter().filter(|table| !self.temp.contains(**table)) {
+            // One that its private set makes will have the file of its number.
+            trail.get_or_insert_with(Default::default).watch(table, self.resolve(&s, table).unwrap_or(table));
+        }
+        Ok(Some(self.steps.len()))
+    }
+
+    /// Where the row of a watched table is now. It was at `tid` when `watch`
+    /// returned `since`; without that, `tid` is what its private set called
+    /// it, or where the newest commit had it before the set was replayed.
+    /// None if it is gone.
+    pub fn whither(&self, rel: u32, tid: Tid, since: Option<usize>) -> Result<Option<Tid>, SqlError> {
+        // A temporary table never uses a place again.
+        if self.temp.contains(rel) { return Ok(Some(tid)); }
+        let trail = self.trail.try_borrow().map_err(|_| corrupt())?;
+        let Some(trail) = trail.as_ref().filter(|t| t.watches(rel) && !t.is_lost(rel)) else { return Err(crate::locks::stale()); };
+        let db = self.shared()?;
+        let Some(file) = db.lock()?.names.phys(self.space, rel) else { return Ok(None); };
+        Ok(match since { Some(since) => trail.follow(file, tid, since), None => trail.find(rel, file, tid) })
+    }
+
+    fn tell(&self, live: &crate::Space) -> Result<(), SqlError> {
+        let step = self.steps.last().ok_or_else(corrupt)?;
+        live.tell(self.xid, self.steps.len().saturating_sub(1), &step.before)
     }
 
     fn rollback(&mut self, db: &Shared, s: &mut State, depth: usize) -> Result<(), SqlError> {
@@ -914,9 +1059,8 @@ impl Txn {
                     let op = b.inverse(pin.page()?)?;
                     // A whole page for each row would fill the disk when many are undone.
                     let whole = db.pool.needs_image(pin.page()?);
-                    let redo = if whole { recovery::page_record(b.rel, b.tid.0, &op) }
-                        else { recovery::page_record(b.rel, b.tid.0, &b.blind()) };
-                    let end = db.wal.append(&Record::new(0, 0, redo))?;
+                    let redo = if whole { db.page_change(b.rel, b.tid.0, &op) } else { db.page_change(b.rel, b.tid.0, &b.blind()) };
+                    let end = db.wal.append(&redo)?;
                     s.dirty.entry((b.rel, b.tid.0)).or_insert(end);
                     heap = Some((pin, op));
                 }
@@ -935,7 +1079,9 @@ impl Txn {
             }
             if let Some(ddl) = &step.ddl { ddl.undo(db, s)?; }
             self.steps.pop();
+            if let Some(live) = s.live(self.space) { live.undone(self.xid, self.steps.len()); }
         }
+        if let Some(trail) = self.trail.get_mut() { trail.undone(depth); }
         Ok(())
     }
 
@@ -996,7 +1142,10 @@ impl Txn {
         if self.last != 0 {
             let end = db.wal.append(&Record::new(self.xid, self.last, Kind::CommitAt(crate::replication::timestamp()?)))?;
             if sync {
-                if let Err(e) = db.wal.flush_to(end) {
+                let waiting = db.pool.waits().begin();
+                let done = db.wal.flush_to(end);
+                drop(waiting);
+                if let Err(e) = done {
                     // A device can fail fsync after persisting Commit. Never
                     // issue a contradictory Abort or let another session in.
                     s.failed = true;
@@ -1011,6 +1160,7 @@ impl Txn {
                 s.trees.remove(&rel);
                 // A committed drop never comes back: forget its counter.
                 s.counters.remove(&rel);
+                s.part_with(rel);
                 if let Err(e) = db.unlink(rel) {
                     eprintln!("store deferred unlink rel={} error={}", rel, e.message);
                 }

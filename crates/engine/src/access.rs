@@ -12,6 +12,9 @@ pub(super) struct Path<'a> {
     pub ordered: bool,
     pub backward: bool,
     pub used: Vec<usize>,
+    /// It reads all, since at least a quarter of the rows are asked for by a
+    /// condition that an index could have answered.
+    pub many: bool,
     /// The LIKE terms a btree serves by a key range, which stay in the filter.
     pub like: Vec<crate::like_range::Range>,
     spans: Vec<(Endpoint, Endpoint)>,
@@ -53,12 +56,163 @@ pub(super) struct Sieve<'a> {
 /// What `reads` says about the columns of `table`, if it does for all.
 fn named<'a>(table: &Table, reads: &'a [bool]) -> &'a [bool] { reads.get(..table.columns.len()).unwrap_or(&[]) }
 
-/// For every table that holds rows of `table`, an index led by column `slot`.
-pub(super) fn led<'a>(engine: &'a Engine, table: &'a Table, slot: usize, only: bool) -> Option<Vec<(&'a Table, &'a Index)>> {
-    if !only && table.part.heirs { return None; }
+/// What a column has to be equal to when rows are looked up for another row.
+#[derive(Clone,PartialEq)]
+pub(super) enum Operand {
+    /// The value that the other row has at this place.
+    Slot(usize),
+    /// The same value for every row, and the operand that it was computed from.
+    Known(Value,Bound),
+}
+
+/// A column that has to be equal to a value, its type, and what the value is.
+#[derive(Clone,PartialEq)]
+pub(super) struct Asked {
+    pub column: usize,
+    pub ty: Type,
+    pub operand: Operand,
+}
+
+impl Asked {
+    /// Where the other row has the value, if that is where it comes from.
+    pub fn slot(&self) -> Option<usize> { if let Operand::Slot(n) = self.operand { Some(n) } else { None } }
+
+    /// What the column is compared with, as an expression.
+    pub fn written(&self) -> Bound {
+        match &self.operand {
+            Operand::Slot(n) => Bound::new(Kind::Column(*n),self.ty,0),
+            Operand::Known(_,b) => b.clone(),
+        }
+    }
+}
+
+/// What `term` asks of a column of `table` if it is `column = value` with a
+/// value that is the same for every row. `place` says which column of the
+/// table one that the term reads is.
+pub(super) fn fixed(engine: &Execution, table: &Table, term: &Bound, place: &dyn Fn(usize) -> Option<usize>) -> Option<Asked> {
+    let Kind::Cmp(CmpOp::Eq,a,b) = &term.kind else { return None; };
+    let (column,other) = match (column(a),column(b)) {
+        (Some(n),None) => (place(n)?,b),
+        (None,Some(n)) => (place(n)?,a),
+        _ => return None,
+    };
+    let ty = table.columns.get(column)?.ty;
+    Some(Asked { column,ty,operand: Operand::Known(literal(engine,other,ty)?,(**other).clone()) })
+}
+
+/// A table that holds rows of the one that was named, the index to look for
+/// them in, and what its first key columns have to be, in their order.
+pub(super) type Led<'a> = (&'a Table, &'a Index, Vec<Asked>);
+
+/// For every table that holds rows of `table`, the index that tells most
+/// about a row for which all of `asked` is true. None if one has no such index.
+/// One that asks nothing of the other row would find the same rows for each,
+/// so it doesn't count. `own` are conditions that the table's rows have to
+/// fulfil besides.
+pub(super) fn led<'a>(engine: &'a Engine, table: &'a Table, asked: &[Asked], own: &[Bound], only: bool) -> Option<Vec<Led<'a>>> {
+    if asked.is_empty() || !only && table.part.heirs { return None; }
     let tables = if only { vec![table] } else { engine.leaves(table) };
-    tables.into_iter().map(|t| t.indexes.iter().find(|x| !x.extra.invalid && x.extra.predicate.is_none() && x.extra.access.is_none() &&
-        x.keys.first() == Some(&slot)).map(|x| (t,x))).collect()
+    let own: Vec<&Bound> = own.iter().collect();
+    let equal: Vec<usize> = asked.iter().map(|a| a.column).collect();
+    let mut all = Vec::with_capacity(tables.len());
+    for t in tables {
+        // One that can find only one row is best, then one with more columns,
+        // then the one whose first column was asked for first.
+        let mut best: Option<((bool,usize,std::cmp::Reverse<usize>),Led<'a>)> = None;
+        for x in &t.indexes {
+            if x.extra.invalid || x.extra.access.is_some() || !x.covers(engine,&own,&equal) { continue; }
+            let mut keys = Vec::new();
+            for key in &x.keys {
+                // A value that is the same for all rows makes their own no matter.
+                let mut of = asked.iter().filter(|a| a.column == *key);
+                let Some(a) = of.clone().find(|a| a.slot().is_none()).or_else(|| of.next()) else { break; };
+                keys.push(a.clone());
+            }
+            if !keys.iter().any(|a| a.slot().is_some()) { continue; }
+            let Some(place) = x.keys.first().and_then(|key| asked.iter().position(|a| a.column == *key)) else { continue; };
+            let rank = (x.spec.unique && keys.len() == x.keys.len(),keys.len(),std::cmp::Reverse(place));
+            if best.as_ref().map_or(true,|(other,_)| rank > *other) { best = Some((rank,(t,x,keys))); }
+        }
+        all.push(best?.1);
+    }
+    Some(all)
+}
+
+/// The start of the keys to look for, if `row` has the values. None if no
+/// row can have them: one is NULL, or no value of the column's type is equal.
+pub(super) fn wanted_key(asked: &[Asked], row: &[Value]) -> Option<Row> {
+    let mut key = Vec::with_capacity(asked.len());
+    for a in asked {
+        let v = match &a.operand { Operand::Slot(n) => row.get(*n)?, Operand::Known(v,_) => v };
+        if v.is_null() { return None; }
+        key.push(compatible(v.clone(),a.ty)?);
+    }
+    Some(key)
+}
+
+/// The parts of a condition of which one has to be true as a whole: of an OR,
+/// or of a list of rows. Empty if it is neither.
+fn alternatives(b: &Bound) -> Vec<&Bound> {
+    match &b.kind {
+        Kind::Or(..) => {
+            let (mut found,mut stack) = (Vec::new(),vec![b]);
+            while let Some(b) = stack.pop() {
+                match &b.kind { Kind::Or(x,y) => { stack.push(y); stack.push(x); } _ => found.push(b) }
+            }
+            found
+        }
+        Kind::InList { tests, negated: false, .. } if tests.iter().any(|t| matches!(t.kind,Kind::And(..))) => tests.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// How many entries of the indexes that could serve a condition are counted at
+/// first, and how many times as many when no index has fewer.
+const HEAT: usize = 64;
+const LONGER: usize = 8;
+
+/// One of the ways to read a table by an index that don't give an order.
+struct Rival<'a> {
+    path: Path<'a>,
+    /// How much it says about the rows.
+    weight: usize,
+    eq: bool,
+}
+
+impl<'a> Rival<'a> {
+    /// The one that reads the fewest rows. If one knows all that another
+    /// does, that one is better. Otherwise their entries are counted, a few of
+    /// each at first, until one has no more.
+    fn first(engine: &Execution, table: &Table, all: Vec<Rival<'a>>) -> Option<Rival<'a>> {
+        let mut kept: Vec<Rival<'a>> = Vec::new();
+        for r in all {
+            if r.path.used.is_empty() || kept.iter().any(|k| k.weight >= r.weight && r.path.used.iter().all(|n| k.path.used.contains(n))) { continue; }
+            kept.retain(|k| !(r.weight >= k.weight && k.path.used.iter().all(|n| r.path.used.contains(n))));
+            kept.push(r);
+        }
+        let mut best = 0usize;
+        for (n,r) in kept.iter().enumerate() { if kept.get(best).map_or(false,|b| r.weight > b.weight) { best = n; } }
+        if kept.len() > 1 { if let Some(n) = Self::race(engine,table,&kept) { best = n; } }
+        (best < kept.len()).then(|| kept.swap_remove(best))
+    }
+
+    fn race(engine: &Execution, table: &Table, all: &[Rival]) -> Option<usize> {
+        let tx = engine.engine.tx().ok()?;
+        let rows = join::samples::size(engine.engine,table).ok()??;
+        // What a serializable transaction only counts would count as read.
+        if rows < given::LEAST || tx.ssi_session().is_some() { return None; }
+        let mut most = HEAT;
+        while most < rows / given::SHARE {
+            let mut found: Option<(usize,usize)> = None;
+            for (n,r) in all.iter().enumerate() {
+                let limit = found.map_or(most,|f| f.0.saturating_sub(1));
+                if let Some(count) = r.path.entries(&tx,limit) { found = Some((count,n)); }
+            }
+            if let Some((_,n)) = found { return Some(n); }
+            most = most.saturating_mul(LONGER);
+        }
+        None
+    }
 }
 
 struct Endpoint {
@@ -125,7 +279,7 @@ pub fn terms(filter: Option<&Bound>) -> Vec<&Bound> {
 
 pub fn column(b: &Bound) -> Option<usize> {
     match &b.kind {
-        Kind::Cast { operand, truncate: None } if operand.ty == Type::Varchar && b.ty == Type::Text => {
+        Kind::Cast { operand, truncate: None, .. } if operand.ty == Type::Varchar && b.ty == Type::Text => {
             operand.kind.column_slot()
         }
         kind => kind.column_slot(),
@@ -242,7 +396,7 @@ fn nearby(engine: &Execution, b: &Bound, index: &Index, i: usize, ty: Type) -> O
     use CmpOp::*;
     let Kind::Cmp(op, x, y) = &b.kind else { return None; };
     let key = |b: &Bound| match &b.kind {
-        Kind::Cast { operand, truncate: None } if operand.ty == ty && index.matches(i, operand) => Some(b.ty),
+        Kind::Cast { operand, truncate: None, .. } if operand.ty == ty && index.matches(i, operand) => Some(b.ty),
         _ => None,
     };
     let (op, other, value) = match (key(x), key(y)) {
@@ -266,6 +420,10 @@ fn direction(index: &Index, sort: &[SortKey], skip: usize) -> Option<bool> {
     }
     None
 }
+
+/// From how many rows of one key on it is worth asking whether a good part of
+/// the table has it.
+const COMMON: usize = 2048;
 
 /// How many rows `Path::stored_order` gathers at most.
 pub(super) const SHORT_READ: usize = 256;
@@ -296,6 +454,9 @@ impl<'a> Path<'a> {
         }
         let tests = given::tests(engine,Some(table),filter,width,outer)?;
         let known = tests.all();
+        if known.iter().enumerate().any(|(n,b)| tests.sure(n) && matches!(b.kind,Kind::Const(Value::Bool(false)))) {
+            return Ok(Path { nothing: true, ..Path::default() });
+        }
         let at = addressed(engine,table,width,&known);
         let divided = !only && (table.part.heirs || table.part.key.is_some());
         if let Some((term,at)) = at.as_ref().filter(|_| !divided) {
@@ -317,7 +478,21 @@ impl<'a> Path<'a> {
                 return Ok(Path { parts, ..Path::default() });
             }
         }
-        if only || table.part.key.is_none() { return Ok(Path::choose(engine,table,&tests.written,&known,sort)); }
+        if only || table.part.key.is_none() {
+            let path = Path::choose(engine,table,&tests.written,&known,sort);
+            if engine.planning || !outer.is_empty() || !tests.written.iter().any(|b| correlated::asks(b)) { return Ok(path); }
+            let rows = join::samples::size(engine.engine,table)?.unwrap_or(0);
+            if rows < given::LEAST { return Ok(path); }
+            // What else is known of the rows may find few already.
+            let worth = path.few_of(engine,rows).map_or(rows,|n| n.saturating_mul(join::order::FOUND as usize));
+            for (n,b) in tests.written.iter().enumerate() {
+                let Some(list) = correlated::listed(engine,b,width.min(table.columns.len()),worth,rows / given::SHARE)? else { continue; };
+                if matches!(list.kind,Kind::Const(_)) { return Ok(Path { nothing: true, ..Path::default() }); }
+                let known: Vec<&Bound> = known.iter().enumerate().map(|(i,b)| if i == n { &list } else { *b }).collect();
+                return Ok(Path::choose(engine,table,&tests.written,&known,sort));
+            }
+            return Ok(path);
+        }
         let mut parts = Vec::new();
         for t in engine.engine.matching(engine,table,&tests.certain())? {
             let path = match &at {
@@ -383,11 +558,11 @@ impl<'a> Path<'a> {
         let mut best = Path::default();
         // Whether the best btree path has an equality or IN prefix.
         let mut best_eq = false;
-        // The path that uses the most terms of those that give no order.
-        let mut narrow = Path::default();
-        let mut narrow_eq = false;
+        let mut most = 0usize;
+        // Those that don't give the order that is asked for.
+        let mut rivals: Vec<Rival> = Vec::new();
         for index in &table.indexes {
-            if index.extra.invalid || index.extra.access.is_some() || !index.implied(written) { continue; }
+            if index.extra.invalid || index.extra.access.is_some() || !index.implied(engine.engine,written) { continue; }
             let mut path = Path { index: Some(index), ..Path::default() };
             let mut prefix = Vec::new();
             for (i,c) in index.spec.columns.iter().enumerate() {
@@ -396,9 +571,11 @@ impl<'a> Path<'a> {
                 let mut high = None;
                 let mut list = None;
                 let mut likes = Vec::new();
+                let mut there = false;
                 for (n, b) in tests.iter().enumerate() {
                     use CmpOp::*;
                     match &b.kind {
+                        Kind::IsNull { operand, negated: true } if index.matches(i,operand) => there = true,
                         Kind::IsNull { operand, negated: false } if index.matches(i,operand) => {
                             eq = Some((n, Value::Null));
                         }
@@ -473,8 +650,13 @@ impl<'a> Path<'a> {
                     if let Some((n, _)) = &low { path.used.push(*n); }
                     // One LIKE gives both ends.
                     if let Some((n, _)) = &high { if !path.used.contains(n) { path.used.push(*n); } }
-                    path.spans.push((Endpoint::new(&prefix, low.map(|x| x.1)),
-                        Endpoint::new(&prefix, high.map(|x| x.1))));
+                    let (mut low, mut high) = (low.map(|x| x.1), high.map(|x| x.1));
+                    // Whoever wants the first rows doesn't want to pass by all that are NULL.
+                    if there && !sort.is_empty() {
+                        let end = if c.nulls_first { &mut low } else { &mut high };
+                        if end.is_none() { *end = Some((Value::Null, false)); }
+                    }
+                    path.spans.push((Endpoint::new(&prefix, low), Endpoint::new(&prefix, high)));
                 }
                 break;
             }
@@ -487,18 +669,33 @@ impl<'a> Path<'a> {
                 path.backward = back;
                 if back { path.spans.reverse(); }
             }
-            if !sort.is_empty() && !path.ordered {
-                if path.used.len() > narrow.used.len() { narrow = path; narrow_eq = eq; }
-                continue;
-            }
-            if (path.ordered, path.used.len()) > (best.ordered, best.used.len()) {
-                best = path;
-                best_eq = eq;
+            let depth = prefix.len().saturating_add(usize::from(path.used.len() > prefix.len()));
+            let weight = path.used.len();
+            let also = Path::rows_of_keys(engine,index,tests,depth).map(|(used,keys)| {
+                let weight = used.len().max(keys.first().map_or(0,Vec::len));
+                let mut path = Path { index: Some(index), used, ..Path::default() };
+                path.spans = keys.iter().map(|k| (Endpoint::new(k,None),Endpoint::new(k,None))).collect();
+                if let Some(back) = direction(index,sort,0) {
+                    path.ordered = true;
+                    path.backward = back;
+                    if back { path.spans.reverse(); }
+                }
+                Rival { path,weight,eq: true }
+            });
+            for r in std::iter::once(Rival { path,weight,eq }).chain(also) {
+                if !r.path.ordered { rivals.push(r); continue; }
+                if (true, r.weight) > (best.ordered, most) {
+                    most = r.weight;
+                    best = r.path;
+                    best_eq = r.eq;
+                }
             }
         }
-        if !narrow.used.is_empty() && (!best.ordered || narrow.fewer(engine,table,&best)) {
-            best = narrow;
-            best_eq = narrow_eq;
+        if let Some(narrow) = Rival::first(engine,table,rivals) {
+            if !best.ordered || narrow.path.fewer(engine,table,&best) {
+                best = narrow.path;
+                best_eq = narrow.eq;
+            }
         }
         // Like PostgreSQL, an access method index serving a term beats a
         // btree path that only bounds a range and provides no order.
@@ -511,6 +708,51 @@ impl<'a> Path<'a> {
         best
     }
 
+    /// The keys of `index` that `(a = 1 AND b = 2) OR (a = 3 AND b = 4)`, or
+    /// a list of such rows, asks for, with the terms that say so. Only if they
+    /// are longer than `depth` columns, what the terms say one by one.
+    fn rows_of_keys(engine: &Execution, index: &Index, tests: &[&Bound], depth: usize) -> Option<(Vec<usize>,Vec<Row>)> {
+        let equal = |terms: &[&Bound], i: usize, ty: Type| terms.iter().enumerate().find_map(|(n,b)| match comparison(engine,b,index,i,ty) {
+            Some((CmpOp::Eq,v)) => Some((n,v)),
+            _ => None,
+        });
+        let mut best: Option<(Vec<usize>,Vec<Row>)> = None;
+        for (n,b) in tests.iter().enumerate() {
+            let arms = alternatives(b);
+            if arms.is_empty() { continue; }
+            let mut used = vec![n];
+            let mut common = Vec::new();
+            for (i,c) in index.spec.columns.iter().enumerate() {
+                let found = equal(tests,i,c.ty);
+                if let Some((n,_)) = &found { if !used.contains(n) { used.push(*n); } }
+                common.push(found.map(|f| f.1));
+            }
+            let mut length = index.spec.columns.len();
+            let mut keys = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let own = terms(Some(arm));
+                let mut key = Vec::new();
+                for (i,c) in index.spec.columns.iter().enumerate().take(length) {
+                    let Some(v) = common.get(i).cloned().flatten().or_else(|| equal(&own,i,c.ty).map(|f| f.1)) else { break; };
+                    key.push(v);
+                }
+                length = length.min(key.len());
+                if length <= depth { break; }
+                keys.push(key);
+            }
+            if length <= depth || best.as_ref().map_or(false,|(_,k)| k.first().map_or(0,Vec::len) >= length) { continue; }
+            // One key stands for all that begin with it, so that no row comes twice.
+            let columns = index.spec.columns.get(..length)?;
+            let mut sorted = BTreeMap::new();
+            for mut key in keys {
+                key.truncate(length);
+                sorted.insert(btree::encode(columns,&key).ok()?,key);
+            }
+            best = Some((used,sorted.into_values().collect()));
+        }
+        best
+    }
+
     /// Whether to read these rows and sort them rather than to follow
     /// `ordered`, whose order lets a LIMIT stop early. If `m` of `n` rows
     /// match, the first match is about `n / m` rows away, or at the far end if
@@ -519,9 +761,26 @@ impl<'a> Path<'a> {
         let Ok(tx) = engine.engine.tx() else { return false; };
         // What a serializable transaction only counts would count as read.
         if tx.ssi_session().is_some() { return false; }
-        let most = tx.about(table.oid).map_or(0,|n| n.saturating_mul(SOONER).isqrt()).max(SHORT_READ);
+        let most = join::samples::size(engine.engine,table).ok().flatten().map_or(0,|n| n.saturating_mul(SOONER).isqrt()).max(SHORT_READ);
         let Some(rows) = self.entries(&tx,most) else { return false; };
         ordered.entries(&tx,rows).is_none()
+    }
+
+    /// How many rows it probably reads of a table of `rows`, if an index
+    /// says that they are few: it counts a small part of the table at most.
+    pub fn few_of(&self, engine: &Execution, rows: usize) -> Option<usize> {
+        self.counted(engine,rows.saturating_mul(SOONER).isqrt().max(SHORT_READ))
+    }
+
+    /// The same if they are `most` at most.
+    pub fn counted(&self, engine: &Execution, most: usize) -> Option<usize> {
+        if self.nothing { return Some(0); }
+        if let Some(at) = &self.at { return Some(at.len()); }
+        if !self.parts.is_empty() || self.probe.is_some() || self.used.is_empty() { return None; }
+        let tx = engine.engine.tx().ok()?;
+        // What a serializable transaction only counts would count as read.
+        if tx.ssi_session().is_some() { return None; }
+        self.entries(&tx,most)
     }
 
     /// How many entries of the index it reads, if they are `most` at most.
@@ -555,8 +814,28 @@ impl<'a> Path<'a> {
     /// one key.
     pub fn spacious(&self) -> bool { self.index.is_none() || self.gathers() }
 
+    /// Read only the rows at these places, which it has found already.
+    pub fn found(&mut self, tids: Vec<Tid>) {
+        self.at = Some(tids);
+        self.sure = true;
+    }
+
+    /// The same instead of all that it was to read.
+    pub fn replace(&mut self, tids: Vec<Tid>) {
+        *self = Path { wanted: std::mem::take(&mut self.wanted), ..Path::default() };
+        self.found(tids);
+    }
+
     /// The index that it uses, and how many rows it reads if it knows that.
     pub fn reads(&self) -> (Option<u32>,Option<usize>) { (self.index.map(|i| i.oid),self.known.as_ref().map(Vec::len)) }
+
+    /// Read these columns only. False if this one can't say so for the
+    /// tables that it reads.
+    pub fn only(&mut self, read: Vec<bool>) -> bool {
+        let can = self.parts.is_empty() && self.lens.is_none() && self.wanted.is_empty();
+        if can { self.wanted = read; }
+        can
+    }
 
     /// The columns of a row that are wanted, for the store. Empty for all.
     pub fn named(&self, table: &Table) -> &[bool] { named(table,&self.wanted) }
@@ -566,16 +845,31 @@ impl<'a> Path<'a> {
     /// itself. Reading a good part of a table by an index takes longer than
     /// reading it all. For less, `whole` is true afterwards.
     pub fn settle(&mut self, engine: &Execution, table: &Table) -> Result<(), SqlError> {
-        if self.ordered || self.probe.is_some() || !self.gathers() || self.lens.is_some() || !self.parts.is_empty() { return Ok(()); }
+        if self.ordered || self.probe.is_some() || self.lens.is_some() || !self.parts.is_empty() { return Ok(()); }
         let Some(index) = self.index else { return Ok(()); };
         let tx = engine.engine.tx()?;
         let rows = tx.about(table.oid).unwrap_or(0);
         // The rows that a serializable transaction reads this way count one by one.
         if rows < query::parallel::LARGE || tx.ssi_session().is_some() { return Ok(()); }
+        if !self.gathers() {
+            // One value of a column can be that of half the table, as the
+            // largest customer's number is.
+            let Some((key,_)) = self.spans.first() else { return Ok(()); };
+            let known = index.extra.predicate.is_some() || index.spec.unique && key.key.len() >= index.keys.len();
+            if !known && self.entries(&tx,COMMON).is_none() && join::samples::common(engine.engine,table,index,&key.key)? {
+                self.index = None;
+                self.spans.clear();
+                self.used.clear();
+                self.many = true;
+            }
+            return Ok(());
+        }
         let mut tids = self.places(engine.engine, &tx, index, rows / 4)?;
         if tids.len() > rows / 4 {
             self.index = None;
             self.spans.clear();
+            self.used.clear();
+            self.many = true;
         } else if tids.len() > SHORT_READ {
             engine.hold(tids.len().saturating_mul(std::mem::size_of::<Tid>()))?;
             self.known = Some(tids);
@@ -584,6 +878,34 @@ impl<'a> Path<'a> {
             self.few = Some(tids);
         }
         Ok(())
+    }
+
+    /// Whether it follows an index in the order that was asked for.
+    pub fn follows(&self) -> bool { self.ordered && self.index.is_some() && self.probe.is_none() && self.parts.is_empty() && self.at.is_none() && !self.nothing }
+
+    /// Where the first rows are in its order: one more than `most`, if there
+    /// are more.
+    pub fn leading(&self, engine: &Engine, most: usize) -> Result<Vec<Tid>, SqlError> {
+        let mut tids = Vec::new();
+        let Some(index) = self.index else { return Ok(tids); };
+        let tx = engine.tx()?;
+        let direction = if self.backward { Direction::Backward } else { Direction::Forward };
+        for (lo, hi) in &self.spans {
+            tx.range(index.oid, lo.edge(), hi.edge(), direction, |_, tid| {
+                tids.push(tid);
+                Ok(tids.len() <= most)
+            })?;
+            if tids.len() > most { break; }
+        }
+        Ok(tids)
+    }
+
+    /// Counts a scan of its index that found `rows`, for `pg_stat_*_tables`.
+    pub fn count(&self, engine: &Engine, table: &Table, rows: usize) {
+        let index = self.index.map(|i| i.oid);
+        let rows = i64::try_from(rows).unwrap_or(i64::MAX);
+        engine.counters.scan(table.oid, index, crate::settings::micros().unwrap_or(0));
+        engine.counters.tuples(table.oid, index, rows, rows);
     }
 
     /// Where the rows of the spans of `index` are, in that order. It stops

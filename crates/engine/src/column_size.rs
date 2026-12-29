@@ -1,12 +1,16 @@
-//! `pg_column_size`: the bytes that PostgreSQL needs for a value, before any
-//! compression. It is worked out from the value's binary form and the storage
-//! rules of its type, since rattleDB's own row format is another one.
+//! `pg_column_size`: the bytes that PostgreSQL needs for a value. It is worked
+//! out from the value's binary form and the storage rules of its type, since
+//! rattleDB's own row format is another one. Only for a long value that is
+//! packed in its row it's the bytes that it has there.
 use super::*;
 use syscat::physical::Physical;
 
 /// The bound call's name up to the argument's type, as an OID. An `s` after
 /// that says that the argument is a column as it is stored.
 pub(super) const CALL: &str = "#extpg_column_size@";
+
+/// A value of more bytes makes any row too long for PostgreSQL to keep it there.
+const MOVED: usize = 2008;
 
 /// Rows and arrays that hold each other.
 const DEPTH: u32 = 64;
@@ -191,12 +195,50 @@ pub(super) fn call(db: Option<&Engine>,b: &Bound) -> String {
     format!("{}{}{}",CALL,oid,if matches!(b.kind,Kind::Column(_) | Kind::WireColumn(..)) { "s" } else { "" })
 }
 
-/// `spec` is what follows `CALL`.
-pub(super) fn apply(db: &Engine,spec: &str,v: &Value) -> Result<Value,SqlError> {
+/// What the call needs besides `b` to find it in its row, if that is a table's
+/// column: the row's `ctid` and `tableoid`, and which column it is. A check, a
+/// default or an index has no such row, and sees what isn't stored yet.
+pub(super) fn place(db: &Engine,scope: &join::Scope,b: Option<&Bound>,pos: usize) -> Vec<Bound> {
+    let found = || {
+        let slot = b?.kind.column_slot()?;
+        let column = scope.columns.get(slot)?;
+        let (oid,number) = column.origin?;
+        let name = &db.tables.of(oid)?.columns.get(usize::try_from(number).ok()?.checked_sub(1)?)?.name;
+        let own = |n: i16| scope.columns.iter().enumerate().skip(slot)
+            .find(|(_,c)| c.origin == Some((oid,n)) && c.table == column.table).map(|(i,_)| i);
+        let part = |kind,ty| Bound::new(kind,ty,pos);
+        Some(vec![part(Kind::Column(own(-1)?),Type::Tid),part(Kind::Column(own(-6)?),Type::Int8),
+            part(Kind::Const(Value::Text(name.to_string())),Type::Text)])
+    };
+    found().unwrap_or_default()
+}
+
+/// The bytes of a packed value with the two length words that PostgreSQL
+/// gives a compressed one. None for one that isn't packed.
+fn folded(db: &Engine,place: &[Value]) -> Result<Option<usize>,SqlError> {
+    let [Value::Tid(block,line),Value::Int8(oid),Value::Text(name)] = place else { return Ok(None); };
+    // Each partition has its columns in an order of its own.
+    let Some(table) = u32::try_from(*oid).ok().and_then(|oid| db.tables.of(oid)) else { return Ok(None); };
+    let Some(i) = table.column_index(name) else { return Ok(None); };
+    Ok(db.tx()?.folded(table.oid,system_columns::row_at(*block,*line),i)?.map(|n| n.saturating_add(8)))
+}
+
+/// `spec` is what follows `CALL`, and `place` what `place` gave.
+pub(super) fn apply(db: &Engine,spec: &str,v: &Value,place: &[Value]) -> Result<Value,SqlError> {
     if v.is_null() { return Ok(Value::Null); }
+    let long = match v {
+        Value::Text(s) => s.len() >= store::LONG,
+        Value::Bytea(b) => b.len() >= store::LONG,
+        Value::Json(_) | Value::Jsonb(_) => true,
+        _ => false,
+    };
+    let packed_size = if long { folded(db,place)? } else { None };
     let (oid,stored) = match spec.strip_suffix('s') { Some(oid) => (oid,true), None => (spec,false) };
     let oid = oid.parse::<u32>().map_err(|_| crate::scalar::bad())?;
-    let size = full(db,oid,&types::send(v)?,DEPTH);
+    let size = match packed_size { Some(n) => n, None => full(db,oid,&types::send(v)?,DEPTH) };
+    // A stored one that takes more than a quarter of a page is no longer in
+    // its row in PostgreSQL, which counts it without the length word then.
+    if long && !place.is_empty() && size > MOVED { return Ok(Value::Int4(i32::try_from(size.saturating_sub(4)).unwrap_or(i32::MAX))); }
     let size = if stored { packed(size,physical(db,oid)).0 } else { size };
     Ok(Value::Int4(i32::try_from(size).unwrap_or(i32::MAX)))
 }

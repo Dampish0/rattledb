@@ -58,12 +58,14 @@ impl Arrays {
     pub fn place(&self, slot: usize) -> Option<usize> { self.slots.binary_search(&slot.checked_sub(self.start)?).ok() }
 
     pub fn new(table: &Table, slots: BTreeSet<usize>) -> Arrays {
+        // What is known of texts that are read anyway needs no array.
+        let slots: BTreeSet<usize> = slots.iter().copied().filter(|n| store::column_of(*n) == *n || !slots.contains(&store::column_of(*n))).collect();
         let mut defaults = Vec::new();
         for &slot in &slots {
-            let Some(value) = table.missing_value(slot) else { continue; };
+            let Some(value) = table.missing_value(store::column_of(slot)) else { continue; };
             let mut maker = Maker::new();
             maker.value(value);
-            defaults.push((slot,maker.done()));
+            defaults.push((slot,maker.done().and_then(|c| about(slot,c))));
         }
         Arrays { slots: slots.into_iter().collect(),defaults,start: 0 }
     }
@@ -71,7 +73,7 @@ impl Arrays {
     /// The same for rows in which other columns come before the table's.
     /// Only those of `slots` that are the table's are read from it.
     pub fn after(start: usize, table: &Table, slots: &BTreeSet<usize>) -> Arrays {
-        let own = slots.iter().filter_map(|n| n.checked_sub(start)).filter(|n| *n < table.columns.len()).collect();
+        let own = slots.iter().filter_map(|n| n.checked_sub(start)).filter(|n| store::column_of(*n) < table.columns.len()).collect();
         Arrays { start,..Arrays::new(table,own) }
     }
 
@@ -98,6 +100,11 @@ impl Arrays {
     }
 }
 
+/// What the array `slot` has of a column.
+fn about(slot: usize, column: Column) -> Option<Column> {
+    if store::column_of(slot) == slot { Some(column) } else { column.lengths(slot >= store::BYTES) }
+}
+
 impl Loaded<'_> {
     fn held(&self, slot: usize) -> Option<&Held> {
         self.columns.get(self.slots.binary_search(&slot.checked_sub(self.start)?).ok()?)?.as_ref()
@@ -105,6 +112,10 @@ impl Loaded<'_> {
 
     pub fn get(&self, slot: usize) -> Option<Arc<Column>> {
         if let Some((_,c)) = self.others.iter().find(|o| o.0 == slot) { return Some(c.clone()); }
+        if store::column_of(slot) != slot && self.held(slot).is_none() {
+            // The texts themselves are here instead.
+            return about(slot,Column::clone(&*self.get(store::column_of(slot))?)).map(Arc::new);
+        }
         let held = self.held(slot)?;
         if let (Part::Made(c),None) = (&held.part,&self.picked) { return Some(c.clone()); }
         let mut made = held.made.try_borrow_mut().ok()?;
@@ -117,6 +128,13 @@ impl Loaded<'_> {
         });
         *made = Some(column.clone());
         Some(column)
+    }
+
+    /// The column that tells whether there is a value: the texts themselves
+    /// if they are here instead of what is known of them.
+    fn near(&self, slot: usize) -> usize {
+        let own = store::column_of(slot);
+        if own != slot && self.held(slot).is_none() { own } else { slot }
     }
 
     /// The column as it is stored, for the rows of the whole batch.
@@ -177,7 +195,7 @@ pub(crate) fn widens(from: Type, to: Type) -> bool {
 /// The column of the table, one of the first `width` of the row, that `b` is.
 pub(crate) fn slot(b: &Bound, width: usize) -> Option<usize> {
     match &b.kind {
-        Kind::Cast { operand, truncate: None } if widens(operand.ty,b.ty) => slot(operand,width),
+        Kind::Cast { operand, truncate: None, .. } if widens(operand.ty,b.ty) => slot(operand,width),
         kind => kind.column_slot().filter(|n| *n < width && fits(b.ty)),
     }
 }
@@ -259,7 +277,10 @@ impl<'b> Test<'b> {
         let found = match &b.kind {
             Kind::Exists(_) | Kind::Not(_) if correlated::asks(b) => correlated::numbered(engine,b,width).map(|(n,known,not)| Test::Known(n,known,not)),
             Kind::Not(x) if x.ty == Type::Bool => slot(x,width).map(|n| Test::Number(n,CmpOp::Eq,Type::Bool,0,0)),
-            Kind::IsNull { operand, negated } => slot(operand,width).map(|n| Test::There(n,!*negated)),
+            Kind::IsNull { operand, negated } => slot(operand,width).map(|n| {
+                // Nobody has to unpack a text for it.
+                Test::There(if matches!(operand.ty,Type::Text | Type::Varchar) { n.saturating_add(store::BYTES) } else { n },!*negated)
+            }),
             Kind::Cmp(op,x,y) => match (slot(x,width),slot(y,width)) {
                 (Some(n),None) => Test::compared(engine,n,x.ty,*op,y,outer,width),
                 (None,Some(n)) => Test::compared(engine,n,y.ty,reversed(*op),x,outer,width),
@@ -409,6 +430,7 @@ impl<'b> Test<'b> {
             Test::There(n,_) | Test::Number(n,..) | Test::Coarse(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..)
                 | Test::Words(n,..) | Test::Like(n,..) | Test::Each(n,..) | Test::Known(n,..) => *n,
         };
+        let n = if matches!(self,Test::There(..)) { from.near(n) } else { n };
         if let Some(sure) = from.slice(n).and_then(|s| self.narrowly(s,keep)) { return sure; }
         if let Some(sure) = self.listed(engine,from,n,keep) { return sure; }
         match from.get(n) { Some(column) => keep.through(&mut |keep| self.sift(engine,&column,keep)), None => false }
@@ -457,7 +479,7 @@ impl<'b> Test<'b> {
         };
         Some(match self {
             Test::Never => Check::Never,
-            Test::There(n,without) => Check::There(column(*n)?.0,*without),
+            Test::There(n,without) => Check::There(column(*n).or_else(|| column(store::column_of(*n)))?.0,*without),
             Test::Number(n,op,ty,scale,x) => { let (at,p) = of(*n,*ty)?; spanned(at,span(*op,*scale,*x,p.scale())) }
             Test::Coarse(n,op,scale,x) => { let (at,p) = of(*n,Type::Numeric).filter(|(_,p)| p.scale() <= *scale)?; spanned(at,beyond(*op,*scale,*x,p.scale())) }
             Test::Among(n,ty,scale,values,not) => {

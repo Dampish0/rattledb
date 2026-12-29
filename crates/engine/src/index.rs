@@ -46,6 +46,68 @@ pub(super) fn invalid() -> SqlError {
     SqlError::new("XX001", "index does not match heap".to_string())
 }
 
+/// The column that `b` is, and its type.
+fn stored(b: &Bound) -> Option<(usize,Type)> {
+    let n = access::column(b)?;
+    Some((n,match &b.kind { Kind::Cast { operand, .. } => operand.ty, _ => b.ty }))
+}
+
+/// The one column that a condition of a predicate tests, if it compares it
+/// with constants or is a boolean column itself.
+fn tested(term: &Bound) -> Option<(usize,Type)> {
+    let constant = |b: &Bound| b.children().is_empty() && matches!(b.kind,Kind::Const(_) | Kind::NumericLiteral(_));
+    let compared = |t: &Bound| match &t.kind {
+        Kind::Cmp(_,a,b) if constant(b) => stored(a),
+        Kind::Cmp(_,a,b) if constant(a) => stored(b),
+        _ => None,
+    };
+    match &term.kind {
+        Kind::Cmp(..) => compared(term),
+        Kind::InList { tests, .. } => {
+            let (first,rest) = tests.split_first()?;
+            let found = compared(first)?;
+            rest.iter().all(|t| compared(t) == Some(found)).then_some(found)
+        }
+        Kind::Not(b) => stored(b),
+        _ => stored(term).filter(|(_,ty)| *ty == Type::Bool),
+    }
+}
+
+/// Whether `term` of a predicate is true of every row for which one of `terms`
+/// is, as `state <> 'done'` is of those with `state = 'open'`, and `n > 0` of
+/// those with `n > 5`: the value that is asked for is put to the test itself.
+fn follows(db: &Engine, term: &Bound, terms: &[&Bound]) -> bool {
+    let Some((n,ty)) = tested(term) else { return false; };
+    let engine = Execution::new(db);
+    let passes = |value: Value| {
+        if value.is_null() { return false; }
+        let mut row = vec![Value::Null; n];
+        row.push(value);
+        matches!(holds(&engine,term,&row,&[]),Ok(true))
+    };
+    // Which way the rest of the values lie, if they are in an order that
+    // nothing but the type decides.
+    let up = |t: &Bound| match &t.kind {
+        Kind::Cmp(op,a,_) if stored(a) == Some((n,ty)) => match op {
+            bind::CmpOp::Gt | bind::CmpOp::GtEq => Some(true),
+            bind::CmpOp::Lt | bind::CmpOp::LtEq => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    let ordered = matches!(ty,Type::Int2 | Type::Int4 | Type::Int8 | Type::Numeric | Type::Date | Type::Timestamp | Type::Timestamptz);
+    terms.iter().any(|t| match &t.kind {
+        Kind::Cmp(bind::CmpOp::Eq,a,b) => {
+            let other = if stored(a) == Some((n,ty)) { b } else if stored(b) == Some((n,ty)) { a } else { return false; };
+            access::literal(&engine,other,ty).map_or(false,&passes)
+        }
+        Kind::Cmp(_,_,b) if ordered && up(t).is_some() && up(t) == up(term) => access::literal(&engine,b,ty).map_or(false,&passes),
+        Kind::Not(b) if ty == Type::Bool && stored(b) == Some((n,ty)) => passes(Value::Bool(false)),
+        _ if ty == Type::Bool && stored(t) == Some((n,ty)) => passes(Value::Bool(true)),
+        _ => false,
+    })
+}
+
 impl Index {
     /// Btree keys that must be distinct. A general exclusion constraint
     /// is owned but checked by `exclusion`.
@@ -82,9 +144,21 @@ impl Index {
     }
 
     /// Require every predicate conjunct. The heap still rechecks the query.
-    pub fn implied(&self,terms:&[&Bound]) -> bool {
+    pub fn implied(&self,db:&Engine,terms:&[&Bound]) -> bool { self.covers(db,terms,&[]) }
+
+    /// The same for rows whose columns `equal` have to be equal to something,
+    /// so that they aren't NULL.
+    pub fn covers(&self,db:&Engine,terms:&[&Bound],equal:&[usize]) -> bool {
+        // A comparison is true of no NULL.
+        let compared = |term: &Bound,n: usize| match &term.kind {
+            Kind::Cmp(_,a,b) => access::column(a) == Some(n) || access::column(b) == Some(n),
+            _ => false,
+        };
         self.extra.predicate.as_ref().map_or(true,|(_,predicate)|
-            access::terms(Some(predicate)).iter().all(|term|terms.contains(term)))
+            access::terms(Some(predicate)).iter().all(|term| terms.contains(term) || follows(db,term,terms) || match &term.kind {
+                Kind::IsNull { operand, negated: true } => access::column(operand).map_or(false,|n| equal.contains(&n) || terms.iter().any(|t| compared(t,n))),
+                _ => false,
+            }))
     }
 
     /// Whether a key takes a user function, which runs statements of its own
@@ -429,6 +503,13 @@ impl Engine {
         Ok(())
     }
 
+    /// The tree of a primary key from before keys had trees, made at a start.
+    /// A start alone never keeps older builds out of a directory.
+    pub(super) fn first_tree(&mut self, table: &mut Table) -> Result<(), SqlError> {
+        let keys = table.primary_key.iter().map(|&i| (i, false, false)).collect();
+        self.build_as(table, table.key_name.clone(), keys, true, Owner::Primary, Extra::default(), false)
+    }
+
     pub fn primary(&mut self, table: &mut Table,mode:Option<bool>,include:&[sql::Ident]) -> Result<(), SqlError> {
         let include = key_positions(table,include)?;
         let keys = table.primary_key.iter().map(|&i| (i, false, false)).collect();
@@ -527,6 +608,13 @@ impl Engine {
 
     pub(super) fn build(&mut self, table: &mut Table, name: Option<String>, order: Vec<(usize, bool, bool)>,
         unique: bool, owner: Owner, extra:Extra) -> Result<(), SqlError> {
+        self.build_as(table,name,order,unique,owner,extra,true)
+    }
+
+    /// With `newest`, the keys have the form that `choose_form` gives them, or
+    /// else the one that all builds read.
+    fn build_as(&mut self, table: &mut Table, name: Option<String>, order: Vec<(usize, bool, bool)>,
+        unique: bool, owner: Owner, extra:Extra, newest: bool) -> Result<(), SqlError> {
         self.guard_unique(table,&order,unique,owner,&extra)?;
         if order.len().saturating_add(extra.include.len()) > 32 { return Err(SqlError::new("54011", "cannot use more than 32 columns in an index".to_string())); }
         let mut keys = Vec::new();
@@ -535,13 +623,13 @@ impl Engine {
         for (i, desc, nulls_first) in order {
             if let Some((_,b)) = extra.expressions.get(&keys.len()) {
                 keys.push(EXPR);
-                columns.push(btree::Column {ty:b.ty,desc,nulls_first});
+                columns.push(btree::Column {ty:b.ty,desc,nulls_first,short:false});
                 continue;
             }
             let c = table.columns.get(i).ok_or_else(invalid)?;
             if !general { ordered(c.ty)?; }
             keys.push(i);
-            columns.push(btree::Column { ty: c.ty, desc, nulls_first });
+            columns.push(btree::Column { ty: c.ty, desc, nulls_first, short: false });
         }
         // PostgreSQL's names for indexes and UNIQUE constraints have the INCLUDE columns too.
         let labels = if owner == Owner::Primary { Vec::new() } else { self.key_names(table,&keys,&extra) };
@@ -569,6 +657,7 @@ impl Engine {
         };
         let spec = btree::Spec { name, unique:unique && extra.options.mode.is_none() && !general, columns };
         let mut index = Index { extra, spec, oid: 0, owner, keys };
+        if newest { self.choose_form(table,&mut index)?; }
         // Checking one row computes the keys of others inside the write.
         if general && index.routines() {
             return Err(SqlError::new("0A000","exclusion constraints on user-defined functions are not supported".to_string()));
@@ -752,10 +841,23 @@ impl Engine {
 }
 
 impl Engine {
+    /// Gives a tree that is about to be built the newest form of its keys, and
+    /// first notes in the control file that the directory needs it. Only here:
+    /// a tree that is there keeps its form, so what needs nothing new stays
+    /// open to older builds. The tree of a temporary table is never on disk,
+    /// and those of the access methods have columns of their own.
+    fn choose_form(&self,t:&Table,x:&mut Index) -> Result<(),SqlError> {
+        let stored = t.schema != temporary::TEMP && x.extra.access.is_none();
+        for c in &mut x.spec.columns { c.short = stored && btree::Column::shortens(c.ty); }
+        if x.spec.columns.iter().any(|c| c.short) { self.store()?.need(store::Feature::TimeKeys)?; }
+        Ok(())
+    }
+
     pub(super) fn rebuild(&mut self,t:&mut Table,n:usize) -> Result<(),SqlError> {
         let mut x = t.indexes.get(n).ok_or_else(invalid)?.clone();
         // Rebuilding an invalid index checks it as the unique index it was to be.
         if x.extra.invalid { x.extra.invalid = false; x.spec.unique = true; }
+        self.choose_form(t,&mut x)?;
         let keys = self.maintaining(t.oid,|db| x.entries(t,db,&db.visibility(t,&[])))?;
         let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
         let oid = if t.schema==temporary::TEMP { tx.temp.build(x.spec.clone(),keys)? }

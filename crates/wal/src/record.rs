@@ -15,6 +15,8 @@ pub enum Kind {
     CommitAt(u64),
     RestorePoint(String),
     Padding(usize),
+    /// The bits of features that whatever follows may use (`Feature`).
+    Needs(u64),
     Abort,
     /// redo_lsn is a scan boundary. rec_lsn and last_lsn are record ends.
     Checkpoint {
@@ -56,8 +58,12 @@ pub struct PageFrame(Vec<u8>);
 /// Where the number of the page is.
 const NUMBER: std::ops::Range<usize> = 30..34;
 
-/// The length of the frames that have been renumbered, all page images, and
-/// what each bit of the number changes in their checksum.
+/// Shorter frames get their checksum anew, which takes less time. The others
+/// are plain page images, all of one length.
+const LONG: usize = 8192;
+
+/// The length of the long frames that have been renumbered, and what each bit
+/// of the number changes in their checksum.
 static SHIFTS: std::sync::OnceLock<(usize, [u32; 32])> = std::sync::OnceLock::new();
 
 /// A CRC is linear: two records of one length whose bytes differ by `d` have
@@ -99,12 +105,12 @@ impl PageFrame {
         let number = self.0.get_mut(NUMBER).and_then(|b| b.first_chunk_mut::<4>()).ok_or_else(bad_record)?;
         let changed = u32::from_le_bytes(*number) ^ page_no;
         *number = page_no.to_le_bytes();
-        let (of, shifts) = SHIFTS.get_or_init(|| (len, shifts(len)));
+        let known = if len < LONG { None } else { Some(SHIFTS.get_or_init(|| (len, shifts(len)))) };
         let sum = self.0.get_mut(4..8).and_then(|b| b.first_chunk_mut::<4>()).ok_or_else(bad_record)?;
-        if *of != len {
+        let Some((_, shifts)) = known.filter(|k| k.0 == len) else {
             *sum = [0; 4];
             return seal(&mut self.0);
-        }
+        };
         let mut crc = u32::from_le_bytes(*sum);
         for (bit, shift) in (0u32..).zip(shifts) {
             if changed.wrapping_shr(bit) & 1 == 1 { crc ^= *shift; }
@@ -113,8 +119,8 @@ impl PageFrame {
         Ok(())
     }
 
-    /// The last `size` bytes: a page that is the end of the body.
-    pub fn tail(&self, size: usize) -> Option<&[u8]> { self.0.len().checked_sub(size).and_then(|at| self.0.get(at..)) }
+    /// What says how the page changes: `head` and `body` of `new`.
+    pub fn payload(&self) -> &[u8] { self.0.get(HEADER.saturating_add(8)..).unwrap_or_default() }
 
     pub(crate) fn bytes(&self) -> &[u8] { &self.0 }
 }
@@ -152,6 +158,7 @@ impl Record {
             Kind::RestorePoint(name) if !name.is_empty() && name.len() <= 63 => (8, Some(name.len())),
             Kind::RestorePoint(_) => return Err(bad_record()),
             Kind::Padding(n) => (9, Some(*n)),
+            Kind::Needs(_) => (10, Some(8)),
             Kind::Abort => (3, Some(0)),
             Kind::Checkpoint { dirty_pages, active_xids, .. } => {
                 let items = dirty_pages.len().checked_add(active_xids.len()).ok_or_else(too_large)?;
@@ -211,7 +218,7 @@ impl Record {
                 out.extend_from_slice(&original_start.to_le_bytes());
                 out.extend_from_slice(&undo_next_lsn.to_le_bytes());
             }
-            Kind::CommitAt(t) => out.extend_from_slice(&t.to_le_bytes()),
+            Kind::CommitAt(n) | Kind::Needs(n) => out.extend_from_slice(&n.to_le_bytes()),
             Kind::RestorePoint(name) => out.extend_from_slice(name.as_bytes()),
             Kind::Padding(_) => out.resize(from.saturating_add(len), 0),
             Kind::Commit | Kind::Abort => {}
@@ -283,7 +290,13 @@ impl<'a> View<'a> {
                 input.take(n)?;
                 Kind::Padding(n)
             }
-            7..=9 => return Err(bad_record()),
+            10 if xid == 0 => {
+                let needed = input.long()?;
+                // Nobody may go on without knowing what follows.
+                crate::supported(needed)?;
+                Kind::Needs(needed)
+            }
+            7..=10 => return Err(bad_record()),
             3 => Kind::Abort,
             4 => input.checkpoint()?,
             6 => Kind::Compensation { original_start: input.long()?, undo_next_lsn: input.long()? },

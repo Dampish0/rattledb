@@ -6,11 +6,15 @@ mod ahead;
 #[cfg(test)]
 mod catalog;
 #[cfg(test)]
+mod copies;
+#[cfg(test)]
 mod cursors;
 #[cfg(test)]
 mod databases;
 #[cfg(test)]
 mod extensions;
+#[cfg(test)]
+mod fills;
 #[cfg(test)]
 mod memory;
 #[cfg(test)]
@@ -22,11 +26,15 @@ mod snapshot;
 #[cfg(test)]
 mod sought;
 #[cfg(test)]
+mod spared;
+#[cfg(test)]
 mod steps;
 #[cfg(test)]
 mod sql_text;
 #[cfg(test)]
 mod strips;
+#[cfg(test)]
+mod times;
 #[cfg(test)]
 mod upgrade;
 #[cfg(test)]

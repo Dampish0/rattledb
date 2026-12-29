@@ -318,7 +318,7 @@ impl Binder<'_> {
                 self.pinned_call(&pin, operands, pos)?
             }
             _ => {
-                let text = Bound::new(Kind::Cast { operand: Box::new(b.clone()), truncate: None }, Type::Text, pos);
+                let text = Bound::new(Kind::Cast { operand: Box::new(b.clone()), truncate: None, clamped: false }, Type::Text, pos);
                 match self.try_coerce(text, to, None, Coercion::Explicit, pos)? {
                     Some(value) => value,
                     None => return Ok(Some(None)),

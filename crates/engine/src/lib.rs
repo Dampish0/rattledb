@@ -4,7 +4,7 @@
 mod access_methods;
 mod advance;
 mod sought;
-pub use sought::Sought;
+pub use sought::{Sought,Sweep};
 mod cascades;
 mod dispatch;
 mod event_changes;
@@ -228,7 +228,7 @@ use catalog::{display, ColumnDef, Row, Table};
 use eval::{eval, holds, AggState};
 
 /// The `server_version` reported to clients: the PostgreSQL version rattleDB speaks, then rattleDB's own.
-pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.6.0-alpha)";
+pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.7.0-alpha)";
 
 /// PostgreSQL's limit on the columns of a table.
 const MAX_COLUMNS: usize = 1600;
@@ -282,6 +282,8 @@ impl QueryResult {
 pub struct Engine {
     pub(crate) settings: Settings,
     patterns: std::sync::Mutex<regex::Cache>,
+    /// How often the keys of indexes repeat. See [`join::samples`].
+    pub(crate) samples: std::sync::Mutex<std::collections::HashMap<u32,join::samples::Sample>>,
     /// The last zone named in timezone() or date_trunc() this statement.
     zone_memo: std::sync::Mutex<Option<(String,types::Zone)>>,
     tx_start: i64,

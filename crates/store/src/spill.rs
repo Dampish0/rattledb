@@ -28,6 +28,15 @@ fn no_memory() -> SqlError {
     SqlError::new("53200", "out of memory".to_string())
 }
 
+/// Where the parts of a row are read: a heap as it is, or as it was.
+pub(crate) trait Tuples {
+    fn tuple(&self, tid: Tid) -> Result<Option<Vec<u8>>, SqlError>;
+}
+
+impl Tuples for Heap {
+    fn tuple(&self, tid: Tid) -> Result<Option<Vec<u8>>, SqlError> { self.get(tid) }
+}
+
 /// The row a tuple starts: all of it, or the bytes that its head holds.
 pub(crate) fn start(tuple: &[u8]) -> &[u8] {
     if tuple.first() == Some(&HEAD) { tuple.get(HEAD_HEADER..).unwrap_or_default() } else { tuple }
@@ -53,7 +62,7 @@ fn put_address(out: &mut Vec<u8>, tid: Tid) {
 /// Follow the parts of a head, giving each one's address and bytes. The
 /// lengths must add up to what the head says. Every part adds at least one
 /// byte, so a chain that loops is refused too.
-fn follow<F>(heap: &Heap, head: &[u8], mut each: F) -> Result<(), SqlError>
+fn follow<F>(heap: &dyn Tuples, head: &[u8], mut each: F) -> Result<(), SqlError>
 where F: FnMut(Tid, &[u8]) -> Result<(), SqlError> {
     let length = head.get(1..5).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or_else(corrupt)?;
     let length = usize::try_from(length).map_err(|_| corrupt())?;
@@ -61,7 +70,7 @@ where F: FnMut(Tid, &[u8]) -> Result<(), SqlError> {
     let mut next = head.get(5..HEAD_HEADER).and_then(address).ok_or_else(corrupt)?;
     if length > MAX_ROW || seen < STAMP || seen > length { return Err(corrupt()); }
     while next != END {
-        let part = heap.get(next)?.ok_or_else(corrupt)?;
+        let part = heap.tuple(next)?.ok_or_else(corrupt)?;
         let bytes = part.get(PART_HEADER..).ok_or_else(corrupt)?;
         if !is_part(&part) || bytes.is_empty() { return Err(corrupt()); }
         seen = seen.checked_add(bytes.len()).ok_or_else(corrupt)?;
@@ -74,7 +83,7 @@ where F: FnMut(Tid, &[u8]) -> Result<(), SqlError> {
 }
 
 /// The whole row of a tuple that is not a part.
-fn join(heap: &Heap, tuple: &[u8]) -> Result<Vec<u8>, SqlError> {
+pub(crate) fn join(heap: &dyn Tuples, tuple: &[u8]) -> Result<Vec<u8>, SqlError> {
     let mut row = Vec::new();
     row.try_reserve(start(tuple).len()).map_err(|_| no_memory())?;
     row.extend_from_slice(start(tuple));

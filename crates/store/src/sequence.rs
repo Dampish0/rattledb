@@ -15,11 +15,10 @@
 //! OID within its database (docs/databases.md), so databases copied from
 //! one template never share a counter. A committed drop forgets its
 //! counter; a database copy starts from the template's live value.
-use crate::{corrupt, decode_row, encode_row, recovery, Shared, State, Store};
+use crate::{corrupt, decode_row, encode_row, Shared, State, Store};
 use std::sync::Arc;
 use storage::{Heap, Page, PageOp, Tid};
 use types::{SqlError, Value};
-use wal::Record;
 
 /// The live state of one counter. `log` is PostgreSQL's log_cnt: how
 /// many more values can be handed out before the next WAL record.
@@ -114,7 +113,7 @@ pub(crate) fn copy_live(db: &Shared, s: &mut State, source: u32, target: u32) ->
     let dirty = &mut s.dirty;
     heap.edit(Some((0, 0)), Some(&row), &mut |tid: Tid, _: &Page, op: &PageOp| {
         if tid != (0, 0) { return Err(corrupt()); }
-        let last = db.wal.append(&Record::new(0, 0, recovery::page_record(target, 0, op)))?;
+        let last = db.wal.append(&db.page_change(target, 0, op))?;
         dirty.entry((target, 0)).or_insert(last);
         Ok(last)
     })?;
@@ -134,7 +133,7 @@ pub(crate) fn settle(db: &Shared, s: &mut State) -> Result<(), SqlError> {
         let mut last = 0;
         c.heap.edit(Some((0, 0)), Some(&row), &mut |tid: Tid, _: &Page, op: &PageOp| {
             if tid != (0, 0) { return Err(corrupt()); }
-            last = db.wal.append(&Record::new(0, 0, recovery::page_record(rel, 0, op)))?;
+            last = db.wal.append(&db.page_change(rel, 0, op))?;
             dirty.entry((rel, 0)).or_insert(last);
             Ok(last)
         })?;
@@ -181,6 +180,8 @@ impl Sequencer {
     /// write. Nothing is logged: an ID whose set never installs is a gap,
     /// and after a crash an unlogged ID may be handed out again, exactly
     /// as in PostgreSQL. `tracked` if a lock table will say when it ends.
+    pub(crate) fn home(&self) -> &Arc<Shared> { &self.0 }
+
     pub(crate) fn assign_xid(&self, tracked: bool) -> Result<u64, SqlError> {
         // Without the state lock: a commit holds that while it is installed.
         self.0.running.begin(tracked)
@@ -207,7 +208,7 @@ impl Sequencer {
                 let dirty = &mut s.dirty;
                 heap.edit(Some((0, 0)), Some(&row), &mut |tid: Tid, _: &Page, op: &PageOp| {
                     if tid != (0, 0) { return Err(corrupt()); }
-                    last = db.wal.append(&Record::new(0, 0, recovery::page_record(phys, 0, op)))?;
+                    last = db.wal.append(&db.page_change(phys, 0, op))?;
                     dirty.entry((phys, 0)).or_insert(last);
                     Ok(last)
                 })?;

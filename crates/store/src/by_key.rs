@@ -63,6 +63,11 @@ impl SnapshotGuard {
     /// are wanted, and `longest` how many bytes the row may take.
     pub fn by_key(&self, table: u32, index: u32, key: &[Value], keep: &[bool], longest: usize) -> Result<Found,SqlError> {
         let Some(tid) = self.sought(index,key)? else { return Ok(Found::Nothing); };
+        if let Some(live) = self.live() {
+            let (_,_,bytes) = live.row(table,tid)?.ok_or_else(corrupt)?;
+            if bytes.len() > longest { return Ok(Found::Long); }
+            return crate::codec::decode_wanted(bytes.as_slice(),keep).map(Found::Row);
+        }
         match self.finder(table)?.seek(&tid)? {
             Some((_,(_,_,bytes))) if bytes.len() > longest => Ok(Found::Long),
             Some((_,(_,_,bytes))) => crate::codec::decode_wanted(bytes.as_slice(),keep).map(Found::Row),
@@ -112,6 +117,7 @@ impl SnapshotGuard {
 
     /// Where that row is.
     fn sought(&self, index: u32, key: &[Value]) -> Result<Option<Tid>,SqlError> {
+        if let Some(live) = self.live() { return live.sought(index,&btree::encode(&self.spec(index)?.columns,key)?,false); }
         let index = self.0.image.indexes.get(&index).ok_or_else(corrupt)?;
         let key = btree::encode(&index.spec.columns,key)?;
         let from = (Key::of(&key),(0,0));
@@ -129,6 +135,11 @@ impl SnapshotGuard {
     /// Where the rows with these keys are in the unique btree `index`, in the
     /// order of the keys. Faster than one after the other.
     pub(crate) fn sought_all(&self, index: u32, keys: &[&[Value]]) -> Result<Vec<Option<Tid>>,SqlError> {
+        if self.is_live() {
+            let mut tids = Vec::with_capacity(keys.len());
+            for key in keys { tids.push(self.sought(index,key)?); }
+            return Ok(tids);
+        }
         let entries = self.0.image.indexes.get(&index).ok_or_else(corrupt)?;
         let mut wanted = Vec::with_capacity(keys.len());
         for key in keys { wanted.push(Some((Key::of(&btree::encode(&entries.spec.columns,key)?),(0,0)))); }
@@ -146,6 +157,7 @@ impl SnapshotGuard {
 
     /// The rows of `rel` at these places, as far as they are in memory.
     pub(crate) fn sights(&self, rel: u32, tids: &[Tid]) -> Vec<Sight> {
+        if self.is_live() { return Vec::new(); }
         let Some(rows) = self.0.image.rows.get(&rel) else { return Vec::new(); };
         let wanted: Vec<Option<Tid>> = tids.iter().map(|tid| Some(*tid)).collect();
         rows.spots(&wanted,true).into_iter().zip(tids).map(|(spot,tid)| Sight { spot,tid: *tid }).collect()
@@ -154,6 +166,10 @@ impl SnapshotGuard {
     /// The row with that key, and what tells this version of it from others.
     pub(crate) fn seen_by_key(&self, table: u32, index: u32, key: &[Value]) -> Result<Option<Seen>,SqlError> {
         let Some(tid) = self.sought(index,key)? else { return Ok(None); };
+        if let Some(live) = self.live() {
+            let (slot,version,bytes) = live.row(table,tid)?.ok_or_else(corrupt)?;
+            return Ok(Some(Seen { tid,mark: Some((slot,version)),bytes }));
+        }
         let rows = self.0.image.rows.get(&table).ok_or_else(corrupt)?;
         let near = rows.glance(&tid,true,|(at,(slot,version,bytes))| {
             if *at == tid { Some(Seen { tid,mark: Some((*slot,*version)),bytes: bytes.clone() }) } else { None }

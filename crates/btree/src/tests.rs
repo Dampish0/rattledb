@@ -137,7 +137,7 @@ fn ordering_properties() {
     for ty in [Type::Bool, Type::Int4, Type::Int8, Type::Float8, Type::Numeric, Type::Text, Type::Varchar] {
         for desc in [false, true] {
             for nulls_first in [false, true] {
-                let col = Column { ty, desc, nulls_first };
+                let col = Column { ty, desc, nulls_first, short: false };
                 for _ in 0..1000 {
                     let a = value(ty, &mut seed);
                     let b = value(ty, &mut seed);
@@ -669,10 +669,20 @@ fn free_pages_change_the_metapage_only_while_there_are_any() {
 
 /// Runs do what single edits do, and their records give the same pages.
 #[test]
-fn runs_follow_the_model() {
+fn runs_follow_the_model() { follow("runs", 0); }
+
+/// So they do when several threads share them.
+#[test]
+fn shared_runs_follow_the_model() { follow("shared", 3); }
+
+fn follow(name: &str, helpers: usize) {
     let s = spec(Type::Int4, false);
-    let (tree, log) = start("runs", 16, s.clone());
-    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let (tree, log) = start(name, 16, s.clone());
+    let append = |r: u32, n: u32, op: &BtreeOp| log.append(r, n, op);
+    let insert = |pairs: &[NewPair]| if helpers == 0 { tree.insert_run(pairs, &mut |r, n, op| append(r, n, op)) }
+        else { tree.insert_run_by(pairs, helpers, &append) };
+    let delete = |keys: &[&[u8]]| if helpers == 0 { tree.delete_run(keys, &mut |r, n, op| append(r, n, op)) }
+        else { tree.delete_run_by(keys, helpers, &append) };
     let encoded = |k: i32| s.key(&[Value::Int4(k)]).unwrap();
     let mut seed = 77;
     let mut model = std::collections::BTreeSet::new();
@@ -692,16 +702,16 @@ fn runs_follow_the_model() {
         if random(&mut seed) % 3 < 2 {
             let new: Vec<_> = keys.iter().filter(|k| !model.contains(*k)).copied().collect();
             let pairs: Vec<NewPair> = new.iter().map(|k| NewPair::new(encoded(k.0), (k.1, 7), false)).collect();
-            assert!(tree.insert_run(&pairs, &mut append) == Ok(true));
+            assert!(insert(&pairs) == Ok(true));
             if let Some(p) = pairs.last() {
-                assert!(tree.insert_run(std::slice::from_ref(p), &mut append) == Ok(false));
+                assert!(insert(std::slice::from_ref(p)) == Ok(false));
             }
             model.extend(new);
         } else {
             let gone: Vec<NewPair> = keys.iter().map(|k| NewPair::new(encoded(k.0), (k.1, 7), false)).collect();
             let gone: Vec<&[u8]> = gone.iter().map(|p| p.bytes()).collect();
             let known = keys.iter().filter(|k| model.contains(*k)).count();
-            assert!(tree.delete_run(&gone, &mut append) == Ok(known));
+            assert!(delete(&gone) == Ok(known));
             for k in &keys { model.remove(k); }
         }
         tree.check().unwrap();
@@ -857,6 +867,36 @@ fn runs_keep_keys_unique() {
     let null = |n: u32| NewPair::new(s.key(&[Value::Null]).unwrap(), (n, 0), false);
     assert!(tree.insert_run(&[null(1), null(2)], &mut append) == Ok(true));
     tree.check().unwrap();
+}
+
+/// Several threads find the one pair that may not be there, wherever it is.
+#[test]
+fn shared_runs_keep_keys_unique() {
+    let s = spec(Type::Text, true);
+    let (tree, log) = start("shared_alone", 16, s.clone());
+    let append = |r: u32, n: u32, op: &BtreeOp| log.append(r, n, op);
+    let pair = |i: u32, n: u32| NewPair::new(s.key(&wide(i)).unwrap(), (n, 0), true);
+    let sorted = |mut all: Vec<NewPair>| { all.sort_by(|a, b| a.bytes().cmp(b.bytes())); all };
+    let old = sorted((0..3000).map(|i| pair(i * 2, 50)).collect());
+    assert!(tree.insert_run_by(&old, 3, &append) == Ok(true));
+    tree.check().unwrap();
+    for (round, twin) in [0u32, 1, 700, 1499, 2998, 2999].into_iter().enumerate() {
+        for n in [1, 99] {
+            // New keys between the old ones, and one that is there already.
+            let from = round as u32 * 6000 + 10_000;
+            let mut new: Vec<NewPair> = (0..1200).map(|i| pair(from + i, 50)).collect();
+            new.push(pair(twin * 2, n));
+            assert!(tree.insert_run_by(&sorted(new), 3, &append) == Ok(false));
+            tree.check().unwrap();
+            let mut gone: Vec<NewPair> = (0..1200).map(|i| pair(from + i, 50)).collect();
+            gone = sorted(gone);
+            let gone: Vec<&[u8]> = gone.iter().map(|p| p.bytes()).collect();
+            tree.delete_run_by(&gone, 3, &append).unwrap();
+        }
+    }
+    let mut count = 0;
+    tree.range(Unbounded, Unbounded, Forward, |_, _| { count += 1; Ok(true) }).unwrap();
+    assert!(count == old.len());
 }
 
 /// An edit of the stored bytes gives the page that redo gives.
@@ -1134,15 +1174,15 @@ fn interrupted_extensions() {
 fn whole_numbers_encode_alike() {
     for (ty, make) in [(Type::Int2, (|n: i64| i16::try_from(n).ok().map(Value::Int2)) as fn(i64) -> Option<Value>),
         (Type::Int4, |n| i32::try_from(n).ok().map(Value::Int4)), (Type::Int8, |n| Some(Value::Int8(n)))] {
-        let column = Column { ty, desc: false, nulls_first: false };
+        let column = Column { ty, desc: false, nulls_first: false, short: false };
         for n in [0i64, 1, -1, 255, 256, -32768, 32767, 32768, i32::MIN as i64, i32::MAX as i64, 1 << 31, i64::MIN, i64::MAX] {
             let short = whole(&column, n).map(|(key, size)| key.get(..size).unwrap_or(&[]).to_vec());
             let usual = make(n).and_then(|v| encode(&[column], &[v]).ok());
             assert!(short == usual, "{}", n);
         }
-        assert!(whole(&Column { ty, desc: true, nulls_first: false }, 1).is_none());
+        assert!(whole(&Column { ty, desc: true, nulls_first: false, short: false }, 1).is_none());
     }
-    assert!(whole(&Column { ty: Type::Text, desc: false, nulls_first: false }, 1).is_none());
+    assert!(whole(&Column { ty: Type::Text, desc: false, nulls_first: false, short: false }, 1).is_none());
 }
 
 /// `hint` finds what `lookup` does, on every level and for a part of the key.
@@ -1164,6 +1204,196 @@ fn hints_are_the_first_rows_of_a_key() {
         assert!(tree.hint(&first(k), 2).unwrap() == vec![of(0), of(1)]);
         let whole = encode(&two.columns, &[Value::Int4(k), Value::Int4(1)][..]).unwrap();
         assert!(tree.hint(&whole, 8).unwrap() == vec![of(1)]);
+        let Some(n) = tree.leaf_of(&packed(whole.clone(), of(1))).unwrap() else { panic!("no leaf") };
+        let meta = tree.meta().unwrap();
+        let guard = tree.pool.pin_read(tree.rel, n).unwrap();
+        let leaf = tree.leaf(&meta, n, guard.page().unwrap()).unwrap();
+        drop(guard);
+        assert!((0..leaf.len()).any(|i| leaf.key(i).unwrap() == packed(whole.clone(), of(1)).as_slice()));
+        assert!(tree.exceeds(&first(k), 2).unwrap() && !tree.exceeds(&first(k), 3).unwrap());
+        assert!(tree.exceeds(&whole, 0).unwrap() && !tree.exceeds(&whole, 1).unwrap());
     }
+    // Over many leaves.
+    assert!(tree.exceeds(&[], 8999).unwrap() && !tree.exceeds(&[], 9000).unwrap());
+    assert!(!tree.exceeds(&first(5000), 0).unwrap());
     assert!(tree.hint(&first(5000), 8).unwrap().is_empty());
+}
+
+/// Dates and times over their whole range, with both infinities, times near
+/// each other, and NULL.
+fn moment(ty: Type, seed: &mut u64) -> Value {
+    let kind = match ty {
+        Type::Date => types::TimeKind::Date, Type::Time => types::TimeKind::Time,
+        Type::Timestamp => types::TimeKind::Timestamp, _ => types::TimeKind::Timestamptz,
+    };
+    let n = random(seed);
+    if n % 16 == 0 { return Value::Null; }
+    let wide = (random(seed) >> (random(seed) % 56)) as i64;
+    let n = match (n % 16, ty) {
+        (1, Type::Time) => 0,
+        (2, Type::Time) => 86_400_000_000,
+        (_, Type::Time) => wide.wrapping_abs().checked_rem(86_400_000_001).unwrap_or(0).max(0),
+        (1, Type::Date) => i32::MIN as i64,
+        (2, Type::Date) => i32::MAX as i64,
+        (_, Type::Date) => if n % 2 == 0 { wide % 2_000_000 } else { wide % 300 },
+        (1, _) => i64::MIN,
+        (2, _) => i64::MAX,
+        _ => wide % 200_000_000_000_000_000,
+    };
+    let bytes = if ty == Type::Date { (n as i32).to_be_bytes().to_vec() } else { n.to_be_bytes().to_vec() };
+    Value::Temporal(types::Temporal::recv(kind, &bytes).unwrap())
+}
+
+/// The short keys of dates and times come in the order of the values and in
+/// that of the long keys, whatever stands beside them.
+#[test]
+fn short_times_sort_as_long_ones() {
+    let mut seed = 4242;
+    for (ty, size) in [(Type::Date, 4), (Type::Time, 8), (Type::Timestamp, 8), (Type::Timestamptz, 8)] {
+        for form in 0..4u8 {
+            let (Some(long), Some(short)) = (Column::formed(ty, form), Column::formed(ty, form | 4)) else { panic!("no column") };
+            assert!(short.short && !long.short && short.sorts_as(&long) && short.form() == form | 4);
+            let beside = Column::new(Type::Text, form & 1 != 0);
+            for _ in 0..3000 {
+                let (a, b) = (moment(ty, &mut seed), moment(ty, &mut seed));
+                let ord = match (&a, &b) {
+                    (Value::Temporal(x), Value::Temporal(y)) => if form & 1 != 0 { y.cmp(x) } else { x.cmp(y) },
+                    _ => { let ord = a.is_null().cmp(&b.is_null()); if form & 2 != 0 { ord.reverse() } else { ord } }
+                };
+                let key = |c: Column, v: &Value| encode(&[c], std::slice::from_ref(v)).unwrap();
+                assert!(key(short, &a).len() == if a.is_null() { 1 } else { size + 1 } && key(long, &a).len() == if a.is_null() { 1 } else { 17 });
+                assert!(key(short, &a).cmp(&key(short, &b)) == ord && key(long, &a).cmp(&key(long, &b)) == ord);
+                // In front of another column, between two, and behind one.
+                let (s, t) = (value(Type::Text, &mut seed), value(Type::Text, &mut seed));
+                let row = |c: Column, v: &Value, s: &Value| encode(&[beside, c, beside], &[s.clone(), v.clone(), s.clone()]).unwrap();
+                assert!(row(short, &a, &s).cmp(&row(short, &b, &t)) == row(long, &a, &s).cmp(&row(long, &b, &t)));
+                assert!(row(short, &a, &s).cmp(&row(short, &b, &s)) == ord);
+                // The key of the first columns starts that of all.
+                assert!(row(short, &a, &s).starts_with(&encode(&[beside, short], &[s.clone(), a.clone()]).unwrap()));
+                // As an index build makes it from the bytes of a stored row.
+                let Value::Temporal(t) = &a else { continue };
+                let sent = t.send();
+                let plain = match ty {
+                    Type::Date => Plain::Date(i32::from_be_bytes(sent.as_slice().try_into().unwrap())),
+                    _ => Plain::Stamp(ty, i64::from_be_bytes(sent.as_slice().try_into().unwrap())),
+                };
+                let mut out = vec![9];
+                assert!(plain_onto(&mut out, &short, &plain) && out.get(1..) == Some(key(short, &a).as_slice()));
+                assert!(!plain_onto(&mut out, &long, &plain) && !plain_onto(&mut out, &Column::new(Type::Int8, false), &plain));
+            }
+        }
+    }
+}
+
+/// Only times have the short form, and a tree opens only in its own.
+#[test]
+fn the_form_of_the_keys_is_part_of_the_signature() {
+    for ty in [Type::Int8, Type::Interval, Type::Timetz, Type::Text] {
+        assert!(!Column::shortens(ty) && Column::formed(ty, 3).is_some() && (4..=255).all(|n| Column::formed(ty, n).is_none()));
+        let mut bad = spec(ty, false);
+        bad.columns = vec![Column { ty, desc: false, nulls_first: false, short: true }];
+        assert!(bad.signature().is_err());
+    }
+    assert!((8..=255).all(|n| Column::formed(Type::Date, n).is_none()));
+    let long = spec(Type::Timestamp, false);
+    let mut short = long.clone();
+    short.columns = vec![Column { ty: Type::Timestamp, desc: false, nulls_first: false, short: true }];
+    let mut seed = 7;
+    for (name, own, other) in [("short_times", &short, &long), ("long_times", &long, &short)] {
+        let log = Arc::new(Log(Mutex::new(Vec::new())));
+        let pool = pool(name, 64, log.clone());
+        let tree = Btree::create(pool.clone(), 1, own.clone()).unwrap();
+        let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+        let mut all = Vec::new();
+        for n in 0..3000u32 {
+            let v = moment(Type::Timestamp, &mut seed);
+            tree.insert(std::slice::from_ref(&v), (n, 1), &mut append).unwrap();
+            all.push((own.key(&[v]).unwrap(), (n, 1u16)));
+        }
+        all.sort();
+        assert!(scan(&tree, Unbounded, Unbounded, Forward) == all.iter().map(|p| p.1).collect::<Vec<_>>());
+        assert!(tree.check().is_ok());
+        drop(tree);
+        assert!(Btree::open(pool.clone(), 1, other.clone()).is_err());
+        assert!(Btree::open(pool, 1, own.clone()).is_ok());
+    }
+}
+
+/// Whoever waits for a leaf, as for one that has to be read first, keeps no
+/// page above it from the others.
+#[test]
+fn a_leaf_that_is_waited_for_is_in_nobodys_way() {
+    let (tree, log) = start("waited", 64, spec(Type::Int8, true));
+    let mut append = |r: u32, n: u32, op: &BtreeOp| log.append(r, n, op);
+    for i in 0..5000i64 { tree.insert(&[Value::Int8(i)], (1, 1), &mut append).unwrap(); }
+    let meta = tree.meta().unwrap();
+    assert!(meta.height > 1);
+    let first = tree.spec.key(&[Value::Int8(0)]).unwrap();
+    let (n, held) = tree.descend(&meta, Some(first.as_slice()), false).unwrap();
+    assert!(n != meta.root);
+    let (tell, told) = std::sync::mpsc::channel();
+    let tree = &tree;
+    std::thread::scope(|s| {
+        let other = tell.clone();
+        s.spawn(move || { tell.send((0, tree.lookup(&[Value::Int8(0)]).unwrap().len())).unwrap(); });
+        // It has come as far as it can by then.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        s.spawn(move || { other.send((1, tree.lookup(&[Value::Int8(4999)]).unwrap().len())).unwrap(); });
+        let got = told.recv_timeout(std::time::Duration::from_secs(20));
+        // So that both end in any case.
+        drop(held);
+        assert!(got.unwrap() == (1, 1));
+        assert!(told.recv().unwrap() == (0, 1));
+    });
+}
+
+/// Leaves that were made before go into a tree as `fill` would make them, if it
+/// is still the one that they were made for.
+#[test]
+fn leaves_made_before_are_the_same() {
+    /// Logs the made leaves of a list, and all else with a function.
+    struct Again<'a, 'b>(&'a Log, std::slice::Iter<'b, (u32, Box<Page>)>);
+    impl NewPages for Again<'_, '_> {
+        fn append(&mut self, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> { self.0.append(rel, n, op) }
+        fn leaves(&mut self, _: u32, _: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> { Err(internal()) }
+        fn made(&mut self, rel: u32, block: u32) -> Result<u64, SqlError> {
+            let (n, page) = self.1.next().ok_or_else(internal)?;
+            assert!(*n == block);
+            self.0.append(rel, block, &BtreeOp::InitLeaf(page.clone()))
+        }
+    }
+    for count in [0, 1, 200, 3000] {
+        let s = spec(Type::Int4, true);
+        let pair = |k: i32, n: u32| NewPair::new(s.key(&[Value::Int4(k)]).unwrap(), (n, 1), true);
+        let old: Vec<NewPair> = (0..count).map(|k| pair(k * 6, 1)).collect();
+        let new: Vec<NewPair> = (0..10_000).map(|k| pair(k * 2 + 1, 2)).collect();
+        let mut logs = Vec::new();
+        for way in 0..3 {
+            let (tree, log) = start(&format!("before{}_{}", count, way), 16, s.clone());
+            let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+            assert!(tree.insert_run(&old, &mut append) == Ok(true));
+            if way == 0 {
+                assert!(tree.fill(&new, 3000, &mut Each(&mut append)) == Ok(true));
+            } else {
+                let (first, there) = tree.room_to_fill(3000).unwrap().unwrap();
+                let all = merged(&there, &new).unwrap().unwrap();
+                let mut made: Vec<Made> = outline(&all, first).iter().map(|l| l.made().unwrap()).collect();
+                let pages: Vec<(u32, Box<Page>)> = made.iter().map(|m| (m.block(), Box::new(*m.page()))).collect();
+                if way == 2 {
+                    // Another pair has come.
+                    assert!(tree.insert_run(&[pair(1_000_000, 7)], &mut append) == Ok(true));
+                    let records = log.0.lock().unwrap().len();
+                    assert!(tree.refill(first, &there, &mut made, &mut Again(&log, pages.iter())) == Ok(false));
+                    assert!(made.len() == pages.len() && log.0.lock().unwrap().len() == records);
+                    assert!(tree.fill(&new, 3001, &mut Each(&mut append)) == Ok(true));
+                } else {
+                    assert!(tree.refill(first, &there, &mut made, &mut Again(&log, pages.iter())) == Ok(true));
+                    assert!(tree.refill(first, &there, &mut made, &mut Again(&log, pages.iter())) == Ok(false));
+                }
+            }
+            tree.check().unwrap();
+            logs.push(std::mem::take(&mut *log.0.lock().unwrap()));
+        }
+        assert!(logs[0] == logs[1] && logs[0] != logs[2]);
+    }
 }

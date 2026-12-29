@@ -232,7 +232,8 @@ def wire():
                 cancel.sendall(struct.pack("!IIII", 16, 80877102, p.backend_pid, p.backend_key))
             resp = future.result(5)
             assert resp[-1].tag == "CREATE TABLE" and "already committed locally" in resp.notices[0]["D"]
-            query(p, "set statement_timeout='250ms'")
+            # Long enough for a statement that waits for no standby, also on a busy machine.
+            query(p, "set statement_timeout='1s'")
             resp = p.query("insert into blocked values(7)")
             assert resp[-1].tag == "INSERT 0 1" and "already committed locally" in resp.notices[0]["D"]
             assert scalar(observer, "i from blocked") == "7"
@@ -668,7 +669,8 @@ def images():
     entry, and go on after the promotion."""
     lists = ("select k,n,md5(v) from r order by k", "select k,n from r where n between 10 and 40 order by n,k",
              "select count(*),min(n),max(n) from r where n >= 0", "select * from s order by k",
-             "select k from r where v like 'w%' order by k")
+             "select k from r where v like 'w%' order by k",
+             "select n,k from u where n >= 0 order by n,k", "select k,n from u order by k")
 
     def same(p, r):
         caught_up(p, r)
@@ -683,7 +685,8 @@ def images():
         a.start(None, *two)
         with connect(0) as p:
             query(p, "create table r(k int primary key, n int, v text); create index rn on r(n); create table s(k int primary key, x text);"
-                     "create sequence q; insert into r select g, g % 50, repeat('v', g % 90) from generate_series(1,3000) g")
+                     "create sequence q; insert into r select g, g % 50, repeat('v', g % 90) from generate_series(1,3000) g;"
+                     "create table u(k int primary key, n int); create index un on u(n); insert into u select g, g * 7 % 20011 from generate_series(1,20000) g")
             b.backup()
             b.start(0, *two)
             b.logged("streaming from")
@@ -722,11 +725,14 @@ def images():
                         f"alter table s add column c{i} int default {i}", "drop index rn; create index rn on r(n)",
                         "alter table r alter v set not null", "checkpoint"]))
 
-            with connect(1) as r, connect(0) as other, ThreadPoolExecutor(2) as pool:
+            # One of the sessions logs its whole pages packed.
+            with connect(1) as r, connect(0, wal_compression="on") as other, ThreadPoolExecutor(2) as pool:
                 for turn in range(25):
                     for done in [pool.submit(lambda c, base: [change(c, turn*20+j, base) for j in range(20)], c, base)
                                  for c, base in ((p, 0), (other, 1000000))]:
                         done.result()
+                    # Many new keys at once, for which the table, only its index or neither gets a new file.
+                    query(p, f"update u set n = n + 1009 where k % {(1, 10, 60, 300)[turn % 4]} = 0")
                     same(p, r)
                     if turn % 8 == 7:
                         r.close()
@@ -1192,6 +1198,7 @@ def slots():
         a.start()
         with connect(0) as p:
             query(p, "create table t(i int primary key, v text)")
+            query(p, "alter table t alter v set storage external")  # the log is to be long
             query(p, "select pg_create_physical_replication_slot('keep')")
             b.backup()
             c.backup()

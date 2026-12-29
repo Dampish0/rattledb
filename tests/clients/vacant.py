@@ -1,6 +1,9 @@
 """A database that has outgrown both the memory for images and the scratch
 file: who reads nothing isn't stopped, who waits for its client keeps nobody
 waiting, and every wait ends with statement_timeout, a cancel or the client.
+That is so with a budget of 0. With a small one writers go side by side and
+nobody waits to read (`writers`), also right after a start, a very large commit
+or a very large rollback (`revived`).
 It starts its own server, so it runs where rattled was built:
 
     python3 -B tests/clients/vacant.py [case ...]
@@ -292,12 +295,151 @@ def slow_clients():
     b.sock.close()
 
 
-CASES = [read_committed, repeatable_read, serializable, a_report, beside_writer, goes_on, locks, slow_clients]
+def writers():
+    """Transactions that write are open at once, and wait only for the same rows
+    and keys, with the results that PostgreSQL has."""
+    run(connect(), "UPDATE big SET v = v WHERE id = 1")
+    a, b = connect(), connect()
+    before = int(one(a, "SELECT v FROM big WHERE id = 1"))
+    # Others don't see what is not committed, and don't wait for it.
+    run(a, "BEGIN; UPDATE big SET v = v + 1 WHERE id = 1; INSERT INTO small VALUES (500)")
+    for sql in ASIDE + [s for s in TOUCHING if s.startswith(("SELECT", "UPDATE", "INSERT", "BEGIN", "EXPLAIN"))]:
+        soon(sql)
+    assert one(b, "SELECT v FROM big WHERE id = 1") == str(before)
+    # The second one goes on with the row as the first one leaves it.
+    w = Waiting("UPDATE big SET v = v + 10 WHERE id = 1 RETURNING v")
+    none = Waiting(f"UPDATE big SET t = 'none' WHERE id = 1 AND v = {before}")
+    time.sleep(0.3)
+    assert w.state is None and none.state is None, (w.state, none.state)
+    run(a, "COMMIT")
+    assert w.end() == "" and none.end() == ""
+    assert w.rows == [[str(before + 11)]], w.rows
+    assert one(b, "SELECT v FROM big WHERE id = 1 AND t <> 'none'") == str(before + 11)
+    # A key that an open transaction has inserted, and one that it gives back.
+    for end, state_, there in (("COMMIT", "23505", "5"), ("ROLLBACK", "", "6")):
+        run(a, "BEGIN; INSERT INTO big VALUES (90000, 5, 'a')")
+        w = Waiting("INSERT INTO big VALUES (90000, 6, 'b')")
+        time.sleep(0.2)
+        assert w.state is None, w.state
+        run(a, end)
+        assert w.end() == state_, w.state
+        assert one(b, "SELECT v FROM big WHERE id = 90000") == there
+        run(b, "DELETE FROM big WHERE id = 90000")
+    # A savepoint gives back what came after it.
+    run(a, "BEGIN; UPDATE big SET v = v WHERE id = 10; SAVEPOINT s; UPDATE big SET v = v WHERE id = 11")
+    run(a, "ROLLBACK TO s")
+    soon("UPDATE big SET v = v WHERE id = 11")
+    soon("UPDATE big SET v = v WHERE id = 10", "57014", ["SET statement_timeout = '400ms'"])
+    run(a, "COMMIT")
+    # A snapshot stays, and what has changed since can't be written with it.
+    run(a, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+    total = one(a, "SELECT sum(v) FROM big")
+    soon("UPDATE big SET v = v + 1 WHERE id IN (12, 13)")
+    time.sleep(0.4)
+    assert one(a, "SELECT sum(v) FROM big") == total
+    run(a, "UPDATE big SET v = v WHERE id = 14")
+    assert state(a, "UPDATE big SET v = v WHERE id = 12") == "40001"
+    run(a, "ROLLBACK")
+    # Each has what the other one wants.
+    run(b, "BEGIN; UPDATE big SET v = v WHERE id = 21")
+    w = Waiting("UPDATE big SET v = v WHERE id = 21", ["BEGIN", "UPDATE big SET v = v WHERE id = 22"])
+    time.sleep(0.2)
+    assert w.state is None, w.state
+    ends = [state(b, "UPDATE big SET v = v WHERE id = 22")]
+    if ends[0]:
+        run(b, "ROLLBACK")
+    else:
+        run(b, "COMMIT")
+    ends.append(w.end())
+    assert sorted(e or "" for e in ends) == ["", "40P01"], ends
+    w.c.close()
+    # A client that goes leaves nothing behind.
+    b = connect()
+    run(b, "BEGIN; UPDATE big SET v = -1 WHERE id = 23")
+    b.sock.close()
+    soon("UPDATE big SET v = v WHERE id = 23 AND v <> -1")
+    # A transaction is prepared beside one that writes, and keeps its rows.
+    b = connect()
+    run(b, "BEGIN; UPDATE big SET v = v WHERE id = 31")
+    was = int(one(a, "SELECT v FROM big WHERE id = 30"))
+    run(a, "BEGIN; UPDATE big SET v = v + 1 WHERE id = 30; PREPARE TRANSACTION 'p'")
+    assert one(b, "SELECT v FROM big WHERE id = 30") == str(was)
+    soon("UPDATE big SET v = v WHERE id = 30", "57014", ["SET statement_timeout = '400ms'"])
+    run(a, "COMMIT PREPARED 'p'")
+    assert one(b, "SELECT v FROM big WHERE id = 30") == str(was + 1)
+    run(b, "COMMIT")
+    # The crash that comes now takes only what is not committed.
+    run(a, "BEGIN; DELETE FROM big WHERE id < 100")
+    soon("UPDATE big SET v = v WHERE id = 200")
 
 
-def start(data, log):
-    env = dict(os.environ, RATTLEDB_SNAPSHOT_BYTES=str(1 << 20), RATTLEDB_SNAPSHOT_SCRATCH_BYTES=str(1 << 20))
-    server = subprocess.Popen([BIN, "--data", str(data), "--listen", f"127.0.0.1:{PORT}"],
+def refused():
+    """A PREPARE that is refused is no more than a rollback."""
+    a = connect()
+    for first in ("INSERT INTO small VALUES (600)", "CREATE TABLE more(a int)", "CREATE ROLE more"):
+        run(a, "BEGIN; " + first)
+        assert state(a, "PREPARE TRANSACTION 'p'") == "55000", first
+        soon("SELECT count(*) FROM big")
+        soon("UPDATE big SET v = v WHERE id = 1")
+    assert one(a, "SELECT count(*) FROM small WHERE a = 600") == "0"
+
+
+def revived():
+    """Nobody waits for an open transaction of few rows, whatever came before it."""
+    def idle(after, rows=ROWS):
+        a = connect()
+        run(a, "BEGIN; INSERT INTO small SELECT 700 FROM generate_series(1, 100)")
+        w = soon("SELECT count(*) FROM big")
+        assert w.rows == [[str(rows)]], (after, w.rows)
+        soon("UPDATE big SET v = v WHERE id = 5")
+        soon("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM small; COMMIT")
+        run(a, "ROLLBACK")
+        a.close()
+
+    more = "INSERT INTO big SELECT i, i, repeat('y', 200) FROM generate_series(100001, 130000) i"
+    idle("a start")
+    c = connect()
+    run(c, more)
+    idle("a large commit", ROWS + 30000)
+    run(c, "DELETE FROM big WHERE id > 100000")
+    idle("a large delete")
+    run(c, "BEGIN; " + more)
+    run(c, "ROLLBACK")
+    idle("a large rollback")
+    run(c, "BEGIN; " + more + "; ROLLBACK")
+    run(a := connect(), "BEGIN")
+    soon("SELECT count(*) FROM big")
+    run(a, "ROLLBACK")
+    # The rows that somebody has locked stay locked, whatever is made anew.
+    a = connect()
+    run(a, "BEGIN; SELECT * FROM big WHERE id = 7 FOR UPDATE")
+    limit = ["SET statement_timeout = '400ms'"]
+    for sql in (more, "UPDATE big SET v = v WHERE id = 7"):
+        soon(sql, "57014", limit)
+    soon("SELECT count(*) FROM big")
+    soon("UPDATE big SET v = v WHERE id = 7", "57014", limit)
+    run(a, "COMMIT")
+    soon("UPDATE big SET v = v WHERE id = 7")
+
+
+def current_of():
+    """A cursor's row stays the same one wherever its own transaction moves it."""
+    r = subprocess.run([sys.executable, "-B", str(ROOT / "tests/e2e/run.py"), "--check", "--server", f"127.0.0.1:{PORT}",
+                        "current_of_moves"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    assert r.returncode == 0, r.stdout.decode(errors="replace")[-400:]
+
+
+# With 1 MiB the snapshots read the store, without a budget there are none.
+SMALL, NONE = 1 << 20, 0
+CASES = [(writers, SMALL), (revived, SMALL), (current_of, SMALL), (refused, SMALL), (a_report, SMALL),
+         (current_of, NONE), (refused, NONE), (read_committed, NONE), (repeatable_read, NONE), (serializable, NONE),
+         (a_report, NONE), (beside_writer, NONE), (goes_on, NONE), (locks, NONE), (slow_clients, NONE)]
+
+
+def start(data, log, prepared=0, budget=SMALL):
+    env = dict(os.environ, RATTLEDB_SNAPSHOT_BYTES=str(budget), RATTLEDB_SNAPSHOT_SCRATCH_BYTES=str(budget))
+    server = subprocess.Popen([BIN, "--data", str(data), "--listen", f"127.0.0.1:{PORT}",
+                               "--max-prepared-transactions", str(prepared)],
                               stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
     for _ in range(600):
         try:
@@ -322,21 +464,21 @@ def main(names):
                 run(c, "CREATE TABLE small(a int)")
                 run(c, "CREATE FUNCTION rows_of_big() RETURNS bigint LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT count(*) FROM big); END'")
                 total = None
-                for case in CASES:
+                for case, budget in CASES:
                     if names and case.__name__ not in names:
                         continue
                     # What one leaves behind is no matter for the next one, nor is a crash.
                     server.kill()
                     server.wait()
-                    server = start(work / "data", log)
+                    server = start(work / "data", log, 4 if case is writers else 0, budget)
                     began = time.monotonic()
                     try:
                         case()
                         assert server.poll() is None, "the server ended"
-                        print(f"ok   {case.__name__} {time.monotonic() - began:.1f}s", flush=True)
+                        print(f"ok   {case.__name__} {budget >> 10} kB {time.monotonic() - began:.1f}s", flush=True)
                     except (AssertionError, OSError, pgclient.ProtocolError) as e:
                         failed += 1
-                        print(f"FAIL {case.__name__}: {e!r}"[:600], flush=True)
+                        print(f"FAIL {case.__name__} {budget >> 10} kB: {e!r}"[:600], flush=True)
                         if server.poll() is not None:
                             server = start(work / "data", log)
                 server.kill()

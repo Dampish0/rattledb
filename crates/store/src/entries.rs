@@ -19,6 +19,8 @@ pub(crate) enum Name {
     Catalog(u32, u32),
     /// A later row of an entry, counted from 1.
     Part(u32, u32, u32),
+    /// The file of a fill.
+    Fill(u32),
 }
 
 impl Name {
@@ -27,6 +29,7 @@ impl Name {
             Entry::Relation { phys, .. } => Name::Relation(phys),
             Entry::Catalog { space, key, .. } | Entry::Part { space, key, index: 0, .. } => Name::Catalog(space, key),
             Entry::Part { space, key, index, .. } => Name::Part(space, key, index),
+            Entry::Fill(laid) => Name::Fill(laid.file),
         })
     }
 }

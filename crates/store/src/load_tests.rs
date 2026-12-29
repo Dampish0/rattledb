@@ -22,11 +22,11 @@ impl Dice {
 }
 
 fn store(name: &str) -> Store {
-    ok(Store::open(&scratch(name), Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
+    ok(Store::open(&scratch(name), Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
 }
 
 fn spec() -> btree::Spec {
-    btree::Spec { name: String::from("loaded"), unique: false, columns: vec![btree::Column { ty: Type::Int4, desc: false, nulls_first: false }] }
+    btree::Spec { name: String::from("loaded"), unique: false, columns: vec![btree::Column { ty: Type::Int4, desc: false, nulls_first: false, short: false }] }
 }
 
 fn row(n: i32) -> Vec<Value> { vec![Value::Int4(n), Value::Text("x".repeat(n.rem_euclid(97) as usize))] }
@@ -160,9 +160,9 @@ fn some_rows_are_no_slab() {
     match slab(&tx, rel, 0, 999) { Err((rows, _)) => assert!(rows.count() == 999), Ok(_) => panic!("too few") }
     let Some(layer) = ok(tx.layer(rel, 1 << 26, &[])) else { panic!("no layer"); };
     let mut flat = Flat::default();
-    for n in 0..2000 { ok(flat.add(&[Value::Text("y".repeat(if n == 1999 { 9000 } else { 1 }))])); }
+    for n in 0..2000 { ok(flat.add(&[Value::Text(crate::tests::noise(if n == 1999 { 9000 } else { 1 }))])); }
     match layer.lay(flat, Vec::new()) {
-        Err((rows, _)) => assert!(ok(decode_row(&rows.each()[1999])) == vec![Value::Text("y".repeat(9000))]),
+        Err((rows, _)) => assert!(ok(decode_row(&rows.each()[1999])) == vec![Value::Text(crate::tests::noise(9000))]),
         Ok(_) => panic!("too long"),
     }
 }

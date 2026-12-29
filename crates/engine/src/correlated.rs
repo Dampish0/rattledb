@@ -26,6 +26,13 @@ use std::sync::Arc;
 /// How much the kept rows of one subquery may take.
 const KEPT_BYTES: usize = 128 * 1024 * 1024;
 
+/// How many times as much reading [`listed`] has to save.
+const PART: f64 = 4.0;
+
+/// What it takes to run a join once more, beside the rows that it reads, as
+/// [`join::order::work`] counts.
+const RUN: f64 = 1000.0;
+
 /// How often an index finds the rows before they are kept: a few lookups cost
 /// less than a big table.
 pub(super) const LOOKUPS: usize = 1000;
@@ -289,6 +296,37 @@ fn asked(b: &Bound) -> Option<&Plan> {
     }
 }
 
+/// What `EXISTS (SELECT … WHERE b.aid = a.id AND …)` asks of the row `a`, as a
+/// list of the values that the query's own conditions leave for `b.aid`. Rows
+/// that aren't in it don't pass; the others are still to be tested. None if
+/// that takes a good part of `worth`, the rows that would be read otherwise, or
+/// finds more than `most` values.
+pub(super) fn listed(e: &Execution, term: &Bound, width: usize, worth: usize, most: usize) -> Result<Option<Bound>, SqlError> {
+    let Kind::Exists(plan) = &term.kind else { return Ok(None); };
+    if e.planning || plan.alone() || !e.missing.is_empty() || !plan.only_asks() || !plan.steady(e) { return Ok(None); }
+    let Some(Split { own, inner, sides, .. }) = Split::of(plan) else { return Ok(None); };
+    if own.is_none() || !sides.gates.is_empty() || sides.keys.iter().any(|k| end(k) > width) { return Ok(None); }
+    let Some(cost) = join::order::work(e, &plan.inputs, own.as_ref(), plan.width, &[])? else { return Ok(None); };
+    if cost * PART > worth as f64 { return Ok(None); }
+    let types: Vec<Type> = inner.iter().map(|b| b.ty).collect();
+    let targets = inner.into_iter().map(|bound| Target { name: String::new(), bound, wire: None, origin: None, domain: 0, collation: 0 }).collect();
+    let rows = match Plan::reading(plan.inputs.clone(), plan.width, own, targets).execute(&e.within(KEPT_BYTES), &[]) {
+        Ok(rows) => rows,
+        Err(error) if final_error(&error) => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::new();
+    for row in rows {
+        let mut key = Vec::new();
+        for v in &row { catalog::encode_key_part(v, &mut key); }
+        if !seen.insert(key) { continue; }
+        if kept.len() >= most { return Ok(None); }
+        kept.push(row.into_iter().zip(types.iter().copied()).collect());
+    }
+    Ok(Some(given::among(&sides.keys, kept, term.pos)))
+}
+
 /// Whether `b` is an `EXISTS` or the opposite of one.
 pub(super) fn asks(b: &Bound) -> bool { asked(b).is_some() }
 
@@ -481,7 +519,7 @@ impl Plan {
             // The second row decides whether an index does better, and the
             // last one that it is asked for ends that.
             Some(Seen::Ran(n)) if (n == 1 || n >= LOOKUPS) && !outer.is_empty() && self.only_asks() => {
-                if n < LOOKUPS && self.looks_up(e, outer)? { return Ok(None); }
+                if n < LOOKUPS && (self.looks_up(e, outer)? || self.turns(e, outer)? > 1) { return Ok(None); }
                 match self.learn(e, id, false) {
                     Ok(Some(known)) => known,
                     Err(error) if final_error(&error) => return Err(error),
@@ -538,6 +576,8 @@ impl Plan {
             },
             None => if self.steady(e) { Seen::Ran(1) } else { Seen::Plain },
             Some(Seen::Ran(n)) if n < LOOKUPS && self.looks_up(e, outer)? => Seen::Ran(n.saturating_add(1)),
+            Some(Seen::Ran(n)) if n < LOOKUPS && (n > 1 || self.turns(e, outer)? > 1) =>
+                Seen::Ran(if n > 1 { n.saturating_add(1) } else { LOOKUPS.saturating_sub(self.turns(e, outer)?).max(2) }),
             Some(Seen::Ran(_)) => {
                 let meter = &e.engine.memory;
                 let mark = meter.mark();
@@ -554,6 +594,16 @@ impl Plan {
         let kept = matches!(next, Seen::Kept(_));
         e.memo()?.matches.insert(id, next);
         if kept { self.matching(e, outer) } else { Ok(None) }
+    }
+
+    /// For how many outer rows a join of its tables may run before that has
+    /// taken half as long as reading the rows for all of them at once.
+    fn turns(&self, e: &Execution, outer: &[Value]) -> Result<usize, SqlError> {
+        if self.base(e.engine)?.is_some() { return Ok(0); }
+        let Some(split) = Split::of(self) else { return Ok(0); };
+        let Some(all) = join::order::work(e, &self.inputs, split.own.as_ref(), self.width, &[])? else { return Ok(0); };
+        let Some(one) = join::order::work(e, &self.inputs, self.filter.as_ref(), self.width, outer)? else { return Ok(0); };
+        Ok(((all / (one + RUN) / 2.0) as usize).min(LOOKUPS))
     }
 
     /// Whether an index finds the rows for one outer row by what they are

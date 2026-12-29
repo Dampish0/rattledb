@@ -24,6 +24,7 @@ connections it prints `rattled: listening on ADDRESS:PORT`.
 | Encryption | `--tls-cert`, `--tls-key`, `--ssl`, `--ssl-ciphers`, `--proxy-protocol-from` | [TLS](tls.md), [TLS proxy](tls-proxy.md) |
 | Memory | `--buffers` | [below](#memory) |
 | Checkpoints | `--checkpoint-distance` | [below](#checkpoints) |
+| Memory for pages when the data is larger than it | `--packed-pages` | [below](#data-larger-than-memory) |
 | Many clients that read by key | `--shared-reads` | [below](#shared-reads) |
 | Archiving and recovery | `--wal-archive`, `--restore-from`, `--recovery-target` | [Backup](backup.md) |
 | Standbys | `--standby-of`, `--slot`, `--replication-user`, `--sync-standbys`, `--max-slot-wal-keep` | [Replication](replication.md) |
@@ -72,7 +73,7 @@ local   all       all    peer
 
 | Signal | Effect |
 |---|---|
-| SIGTERM, SIGINT | Checkpoint, then exit with `rattled: clean shutdown` |
+| SIGTERM, SIGINT | Let nobody in any more (57P03), end all sessions (57P01), which rolls back their open transactions, checkpoint, then exit with `rattled: clean shutdown`. That is PostgreSQL's fast shutdown; there is none that waits until clients leave |
 | SIGHUP | Load the TLS certificate and key, the access rules and the users file again; established sessions stay as they are |
 | SIGUSR1 | Promote a standby |
 
@@ -102,17 +103,22 @@ A clean stop leaves nothing to recover.
 | Scratch file for snapshot images that outgrow the first pool | Four times that pool, on disk, and an eighth of that for packed columns | `RATTLEDB_SNAPSHOT_SCRATCH_BYTES`, in bytes |
 | Changes of open transactions | A second pool of the same size | the same variable |
 | Buffer pool: pages read from disk | up to 128 MB, taken as pages are read | `--buffers`, in pages of 8 kB |
+| Packed pages: those that have left the buffer pool | nothing until the data files outgrow half of the free memory, then up to three quarters of that | `--packed-pages`: `auto`, `off` or MB |
 
 The first two are the ones that matter. **While a database fits in the
 snapshot pool and its scratch file together, readers and writers don't wait
 for each other.** It is fastest when the data in use fits in the pool; the
 rest is read back from the file, which is in the data directory and takes
 disk space only when it is needed. A database that has outgrown both is read
-through the buffer pool. There, statements that read or write rows [take
-turns](mvcc.md#without-an-image), a transaction that has written holds up all
-others until it ends (not for the sync of its log, which many commits share), and
-so does `pg_dump`. A REPEATABLE READ transaction that
-pauses for more than 100 ms beside writers fails with `40001`. Give the pool
+through the buffer pool. Readers and writers don't wait for each other there
+either, but the row versions that open snapshots still need have [a quarter of
+the snapshot pool](mvcc.md#snapshots-that-read-the-store), so a long REPEATABLE
+READ transaction beside many writes can fail with `40001`. Changes of
+definitions and very large transactions wait for all others that have written,
+and hold them up until they end, [some of them readers
+too](mvcc.md#snapshots-that-read-the-store). With `RATTLEDB_SNAPSHOT_BYTES=0`
+[all take turns](mvcc.md#one-at-a-time): a transaction that has written holds up
+all others until it ends, and so does `pg_dump`. Give the pool
 more than the size of the data in use, and the file room for the rest, but no
 more than the disk can spare: the tables and the log need room to grow. A row takes
 80 to 100 bytes beside its values, and about 45 for each index with a short
@@ -135,6 +141,43 @@ needs more [fails with `53200`](query.md#memory) and the others go on.
 A connection that has been idle for 5 seconds gives back what its statements
 only left behind for the next one. `tests/bench/connections.py` measures what
 idle connections hold.
+
+## Data larger than memory
+
+Once the data files have more than half as many bytes as the machine has free
+memory (or its container has, if that is less), the server keeps the pages
+there that leave the buffer pool, packed: a page takes a fiftieth to nine tenths
+of its size, by what is in it. It then needs the disk less often than with the
+system's cache, which holds whole pages. `--packed-pages` takes:
+
+- `auto`, the default: up to three quarters of what is free, together with what
+  the pages take already, and never the last 256 MB. The server looks at
+  `MemAvailable` and at the container's limit twice a second. When other
+  programs take memory, it gives back the difference in the next half second.
+- a number: so many MB, whatever is free. Set it where the server
+  can't see how much it may use.
+- `off`: nothing. The system's cache is all there is, as in earlier versions.
+
+The limit covers all that the packed pages take. Beside it are up to 64 MB, and
+at most a sixteenth of the limit, that the system holds for the threads that load, and 32 MB for each of the two scans
+that may read ahead at a time.
+
+While there is room, up to four threads, one for four processors, read what lies around the pages that
+sessions miss: first all of an index of which a page was missed, then the tables,
+in the order of the files. The loader compares what a page and a sync of the log
+take with it and without. It begins with little, about an eighth of the time that
+sessions wait for the disk. Then it takes four fifths of what it has spared them, so
+sessions should be about as fast as without it, or faster, while memory fills. A
+single read takes longer meanwhile, up to three times as long. If sessions
+don't ask for what was loaded, it pauses.
+
+Once memory is full, pages of tables leave long before those of indexes.
+
+After a start this memory is empty, and it fills as pages are read.
+
+Packing takes processor time, about 3 % in short transactions that change pages
+which the buffer pool can't hold. If the processors are the limit and not the
+disk although the data is larger than memory, compare with `off`.
 
 ## Shared reads
 
@@ -226,7 +269,7 @@ uses against the [compatibility list](compat.md).
 
 | Symptom | Look at |
 |---|---|
-| `cannot open DIR` at start | The rest of the line. `invalid control file magic or version` means that a newer build has written the directory |
+| `cannot open DIR` at start | The rest of the line. `database files are incompatible with server`, `invalid control file magic or version` and `wrong control file length` mean that a newer build has written the directory, or that the file is damaged. The first one [names the feature](wal.md#needed-features) that this build lacks |
 | Reads have become slow while others write | The database has outgrown the [snapshot pool and its scratch file](#memory) |
 | Statements hang | `wait_event_type = 'Lock'` in `pg_stat_activity`, and sessions `idle in transaction` |
 | `40001` or `40P01` errors | Expected under REPEATABLE READ, SERIALIZABLE or with deadlocks: run the transaction again |

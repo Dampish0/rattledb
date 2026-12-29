@@ -23,6 +23,8 @@ A long range of an index is read by the session's thread, which only collects
 the places of the rows; the threads then read a part of the rows each. If the
 range has more than a quarter of the table's rows, the whole table is read
 instead, and the rows come in the table's order (`access.rs` `Path::settle`).
+The same goes for one value that more than a third of the rows have, by a sample
+of 64 of them.
 
 A query that needs only packed numbers is a [sweep](columns.md#sweeps). It takes
 so little time that waking a thread matters: its helpers are threads that rest

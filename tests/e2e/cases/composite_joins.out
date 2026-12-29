@@ -1,0 +1,448 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+CREATE TABLE cj_users (site int, id int, name text, PRIMARY KEY (site, id));
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+CREATE TABLE cj_posts (site int, id bigint, owner int, parent bigint, PRIMARY KEY (site, id));
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+CREATE INDEX cj_posts_parent ON cj_posts (site, parent);
+--
+tag: CREATE INDEX
+
+=== #4 (line 5)
+CREATE INDEX cj_posts_owner ON cj_posts (owner);
+--
+tag: CREATE INDEX
+
+=== #5 (line 6)
+INSERT INTO cj_users SELECT s, i, 'u' || s || '-' || i FROM generate_series(1, 3) s, generate_series(1, 2000) i;
+--
+tag: INSERT 0 6000
+
+=== #6 (line 7)
+INSERT INTO cj_posts SELECT s, i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 2100 END, CASE WHEN i % 3 = 0 THEN i / 3 END
+  FROM generate_series(1, 3) s, generate_series(1, 5000) i;
+--
+tag: INSERT 0 15000
+
+=== #7 (line 9)
+INSERT INTO cj_posts VALUES (4, 1, 1, NULL), (4, 2, NULL, 1), (4, 3, 5000000, 9223372036854775807);
+--
+tag: INSERT 0 3
+
+=== #8 (line 10)
+ANALYZE cj_users;
+--
+tag: ANALYZE
+
+=== #9 (line 11)
+ANALYZE cj_posts;
+--
+tag: ANALYZE
+
+=== #10 (line 14)
+SELECT p.site, p.id, u.name FROM cj_posts p LEFT JOIN cj_users u ON u.site = p.site AND u.id = p.owner WHERE p.id IN (1, 7, 2000, 2050, 3) ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | name (text 25)
+row: 1 | 1 | u1-1
+row: 1 | 3 | u1-3
+row: 1 | 7 | NULL
+row: 1 | 2000 | u1-2000
+row: 1 | 2050 | NULL
+row: 2 | 1 | u2-1
+row: 2 | 3 | u2-3
+row: 2 | 7 | NULL
+row: 2 | 2000 | u2-2000
+row: 2 | 2050 | NULL
+row: 3 | 1 | u3-1
+row: 3 | 3 | u3-3
+row: 3 | 7 | NULL
+row: 3 | 2000 | u3-2000
+row: 3 | 2050 | NULL
+row: 4 | 1 | NULL
+row: 4 | 3 | NULL
+tag: SELECT 17
+
+=== #11 (line 15)
+SELECT p.site, p.id, u.name FROM cj_posts p JOIN cj_users u ON p.owner = u.id AND p.site = u.site WHERE p.id IN (1, 7, 2000, 2050, 3) ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | name (text 25)
+row: 1 | 1 | u1-1
+row: 1 | 3 | u1-3
+row: 1 | 2000 | u1-2000
+row: 2 | 1 | u2-1
+row: 2 | 3 | u2-3
+row: 2 | 2000 | u2-2000
+row: 3 | 1 | u3-1
+row: 3 | 3 | u3-3
+row: 3 | 2000 | u3-2000
+tag: SELECT 9
+
+=== #12 (line 16)
+SELECT p.site, p.id, u.name FROM cj_posts p, cj_users u WHERE u.id = p.owner AND u.site = p.site AND p.id BETWEEN 10 AND 13 ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | name (text 25)
+row: 1 | 10 | u1-10
+row: 1 | 11 | u1-11
+row: 1 | 12 | u1-12
+row: 1 | 13 | u1-13
+row: 2 | 10 | u2-10
+row: 2 | 11 | u2-11
+row: 2 | 12 | u2-12
+row: 2 | 13 | u2-13
+row: 3 | 10 | u3-10
+row: 3 | 11 | u3-11
+row: 3 | 12 | u3-12
+row: 3 | 13 | u3-13
+tag: SELECT 12
+
+=== #13 (line 18)
+SELECT count(*), count(u.id), sum(u.id), min(u.name), max(u.name) FROM cj_posts p LEFT JOIN cj_users u ON u.site = p.site AND u.id = p.owner WHERE p.id % 9 = 1;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20) | min (text 25) | max (text 25)
+row: 1669 | 1374 | 1237713 | u1-1 | u3-997
+tag: SELECT 1
+
+=== #14 (line 19)
+SELECT count(*), sum(u.id) FROM cj_posts p JOIN cj_users u ON u.site = p.site AND u.id = p.owner;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 12348 | 11117835
+tag: SELECT 1
+
+=== #15 (line 21)
+SELECT q.site, q.id, a.id FROM cj_posts q LEFT JOIN cj_posts a ON a.site = q.site AND a.parent = q.id WHERE q.id < 4 ORDER BY 1, 2, 3;
+--
+columns: site (int4 23) | id (int8 20) | id (int8 20)
+row: 1 | 1 | 3
+row: 1 | 2 | 6
+row: 1 | 3 | 9
+row: 2 | 1 | 3
+row: 2 | 2 | 6
+row: 2 | 3 | 9
+row: 3 | 1 | 3
+row: 3 | 2 | 6
+row: 3 | 3 | 9
+row: 4 | 1 | 2
+row: 4 | 2 | NULL
+row: 4 | 3 | NULL
+tag: SELECT 12
+
+=== #16 (line 23)
+SELECT p.site, p.id, u.name FROM cj_posts p LEFT JOIN cj_users u ON u.site = p.site AND u.id = p.owner AND u.id > p.id - 2000 AND u.name LIKE '%1' WHERE p.id IN (1, 11, 2111, 4211) ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | name (text 25)
+row: 1 | 1 | u1-1
+row: 1 | 11 | u1-11
+row: 1 | 2111 | NULL
+row: 1 | 4211 | NULL
+row: 2 | 1 | u2-1
+row: 2 | 11 | u2-11
+row: 2 | 2111 | NULL
+row: 2 | 4211 | NULL
+row: 3 | 1 | u3-1
+row: 3 | 11 | u3-11
+row: 3 | 2111 | NULL
+row: 3 | 4211 | NULL
+row: 4 | 1 | NULL
+tag: SELECT 13
+
+=== #17 (line 25)
+SELECT count(*), sum(u.id) FROM cj_posts p JOIN cj_users u ON u.site = p.site AND u.name = 'u' || p.site || '-' || p.owner WHERE p.id < 300;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 771 | 115587
+tag: SELECT 1
+
+=== #18 (line 26)
+SELECT count(*), count(u.id), sum(u.id) FROM cj_posts p LEFT JOIN cj_users u ON u.site = p.site AND u.id + 0 = p.owner WHERE p.id < 300;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20)
+row: 900 | 771 | 115587
+tag: SELECT 1
+
+=== #19 (line 27)
+SELECT p.id, u.id FROM cj_posts p LEFT JOIN cj_users u ON u.site = p.site AND u.id + 0 = p.owner WHERE p.id < 200 AND p.site IN (2, 4) ORDER BY p.site DESC, p.id DESC LIMIT 6;
+--
+columns: id (int8 20) | id (int4 23)
+row: 3 | NULL
+row: 2 | NULL
+row: 1 | NULL
+row: 199 | 199
+row: 198 | 198
+row: 197 | 197
+tag: SELECT 6
+
+=== #20 (line 29)
+CREATE TABLE cj_names AS SELECT site, id, id AS number, name FROM cj_users;
+--
+tag: SELECT 6000
+
+=== #21 (line 30)
+CREATE INDEX cj_names_i ON cj_names (site, id);
+--
+tag: CREATE INDEX
+
+=== #22 (line 31)
+SELECT count(*), sum(u.id) FROM cj_posts p JOIN cj_names u ON u.site = p.site AND u.number = p.owner WHERE p.id < 300;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 771 | 115587
+tag: SELECT 1
+
+=== #23 (line 32)
+SELECT count(*), count(u.id), sum(u.id) FROM cj_posts p LEFT JOIN cj_names u ON u.site = p.site AND u.number = p.owner WHERE p.id < 300;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20)
+row: 900 | 771 | 115587
+tag: SELECT 1
+
+=== #24 (line 33)
+SELECT p.site, p.id, u.name FROM cj_posts p LEFT JOIN cj_names u ON u.site = p.site AND u.number = p.owner WHERE p.id < 8 ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | name (text 25)
+row: 1 | 1 | u1-1
+row: 1 | 2 | u1-2
+row: 1 | 3 | u1-3
+row: 1 | 4 | u1-4
+row: 1 | 5 | u1-5
+row: 1 | 6 | u1-6
+row: 1 | 7 | NULL
+row: 2 | 1 | u2-1
+row: 2 | 2 | u2-2
+row: 2 | 3 | u2-3
+row: 2 | 4 | u2-4
+row: 2 | 5 | u2-5
+row: 2 | 6 | u2-6
+row: 2 | 7 | NULL
+row: 3 | 1 | u3-1
+row: 3 | 2 | u3-2
+row: 3 | 3 | u3-3
+row: 3 | 4 | u3-4
+row: 3 | 5 | u3-5
+row: 3 | 6 | u3-6
+row: 3 | 7 | NULL
+row: 4 | 1 | NULL
+row: 4 | 2 | NULL
+row: 4 | 3 | NULL
+tag: SELECT 24
+
+=== #25 (line 34)
+SELECT p.site, p.id, u.name FROM (SELECT * FROM cj_posts WHERE id < 9 ORDER BY site, id) p LEFT JOIN cj_names u ON u.site = p.site AND u.number = p.owner AND u.name > 'u2' ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | name (text 25)
+row: 1 | 1 | NULL
+row: 1 | 2 | NULL
+row: 1 | 3 | NULL
+row: 1 | 4 | NULL
+row: 1 | 5 | NULL
+row: 1 | 6 | NULL
+row: 1 | 7 | NULL
+row: 1 | 8 | NULL
+row: 2 | 1 | u2-1
+row: 2 | 2 | u2-2
+row: 2 | 3 | u2-3
+row: 2 | 4 | u2-4
+row: 2 | 5 | u2-5
+row: 2 | 6 | u2-6
+row: 2 | 7 | NULL
+row: 2 | 8 | u2-8
+row: 3 | 1 | u3-1
+row: 3 | 2 | u3-2
+row: 3 | 3 | u3-3
+row: 3 | 4 | u3-4
+row: 3 | 5 | u3-5
+row: 3 | 6 | u3-6
+row: 3 | 7 | NULL
+row: 3 | 8 | u3-8
+row: 4 | 1 | NULL
+row: 4 | 2 | NULL
+row: 4 | 3 | NULL
+tag: SELECT 27
+
+=== #26 (line 36)
+SELECT p.site, p.id, u.name FROM cj_posts p JOIN cj_users u ON u.site = p.site AND u.id = p.owner AND u.id = p.id WHERE p.id < 9 ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | name (text 25)
+row: 1 | 1 | u1-1
+row: 1 | 2 | u1-2
+row: 1 | 3 | u1-3
+row: 1 | 4 | u1-4
+row: 1 | 5 | u1-5
+row: 1 | 6 | u1-6
+row: 1 | 8 | u1-8
+row: 2 | 1 | u2-1
+row: 2 | 2 | u2-2
+row: 2 | 3 | u2-3
+row: 2 | 4 | u2-4
+row: 2 | 5 | u2-5
+row: 2 | 6 | u2-6
+row: 2 | 8 | u2-8
+row: 3 | 1 | u3-1
+row: 3 | 2 | u3-2
+row: 3 | 3 | u3-3
+row: 3 | 4 | u3-4
+row: 3 | 5 | u3-5
+row: 3 | 6 | u3-6
+row: 3 | 8 | u3-8
+tag: SELECT 21
+
+=== #27 (line 38)
+SELECT site, id, u.name FROM cj_posts p JOIN cj_users u USING (site, id) WHERE p.owner = 5 ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | name (text 25)
+row: 1 | 5 | u1-5
+row: 2 | 5 | u2-5
+row: 3 | 5 | u3-5
+tag: SELECT 3
+
+=== #28 (line 39)
+SELECT q.site, q.id, a.id, u.name FROM cj_posts q JOIN cj_posts a ON a.site = q.site AND a.parent = q.id LEFT JOIN cj_users u ON u.site = a.site AND u.id = a.owner WHERE q.id BETWEEN 5 AND 8 ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | id (int8 20) | name (text 25)
+row: 1 | 5 | 15 | u1-15
+row: 1 | 6 | 18 | u1-18
+row: 1 | 7 | 21 | NULL
+row: 1 | 8 | 24 | u1-24
+row: 2 | 5 | 15 | u2-15
+row: 2 | 6 | 18 | u2-18
+row: 2 | 7 | 21 | NULL
+row: 2 | 8 | 24 | u2-24
+row: 3 | 5 | 15 | u3-15
+row: 3 | 6 | 18 | u3-18
+row: 3 | 7 | 21 | NULL
+row: 3 | 8 | 24 | u3-24
+tag: SELECT 12
+
+=== #29 (line 41)
+SELECT p.id, u.name FROM cj_posts p JOIN cj_users u ON u.site = p.site AND u.id = p.owner WHERE p.site = 2 AND p.id < 5 ORDER BY 1 FOR UPDATE OF u;
+--
+columns: id (int8 20) | name (text 25)
+row: 1 | u2-1
+row: 2 | u2-2
+row: 3 | u2-3
+row: 4 | u2-4
+tag: SELECT 4
+
+=== #30 (line 44)
+CREATE TABLE cj_desc (a int, b text, c numeric);
+--
+tag: CREATE TABLE
+
+=== #31 (line 45)
+CREATE UNIQUE INDEX cj_desc_i ON cj_desc (a DESC, b DESC NULLS LAST);
+--
+tag: CREATE INDEX
+
+=== #32 (line 46)
+INSERT INTO cj_desc SELECT i % 5, 'k' || i, i FROM generate_series(1, 60) i;
+--
+tag: INSERT 0 60
+
+=== #33 (line 47)
+INSERT INTO cj_desc VALUES (1, NULL, -1), (1, NULL, -2), (NULL, 'k1', -3);
+--
+tag: INSERT 0 3
+
+=== #34 (line 48)
+SELECT x.a, x.b, d.c FROM (VALUES (1, 'k1'), (1, 'k2'), (2, 'k2'), (NULL, 'k1'), (1, NULL)) x(a, b) LEFT JOIN cj_desc d ON d.a = x.a AND d.b = x.b ORDER BY 1, 2;
+--
+columns: a (int4 23) | b (text 25) | c (numeric 1700)
+row: 1 | k1 | 1
+row: 1 | k2 | NULL
+row: 1 | NULL | NULL
+row: 2 | k2 | 2
+row: NULL | k1 | NULL
+tag: SELECT 5
+
+=== #35 (line 49)
+CREATE TABLE cj_part (site int, id int, v text, PRIMARY KEY (site, id)) PARTITION BY LIST (site);
+--
+tag: CREATE TABLE
+
+=== #36 (line 50)
+CREATE TABLE cj_part1 PARTITION OF cj_part FOR VALUES IN (1);
+--
+tag: CREATE TABLE
+
+=== #37 (line 51)
+CREATE TABLE cj_part2 PARTITION OF cj_part DEFAULT;
+--
+tag: CREATE TABLE
+
+=== #38 (line 52)
+INSERT INTO cj_part SELECT s, i, s || '/' || i FROM generate_series(1, 4) s, generate_series(1, 50) i;
+--
+tag: INSERT 0 200
+
+=== #39 (line 53)
+SELECT p.site, p.id, x.v FROM cj_posts p LEFT JOIN cj_part x ON x.site = p.site AND x.id = p.owner WHERE p.id IN (1, 3, 60) ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int8 20) | v (text 25)
+row: 1 | 1 | 1/1
+row: 1 | 3 | 1/3
+row: 1 | 60 | NULL
+row: 2 | 1 | 2/1
+row: 2 | 3 | 2/3
+row: 2 | 60 | NULL
+row: 3 | 1 | 3/1
+row: 3 | 3 | 3/3
+row: 3 | 60 | NULL
+row: 4 | 1 | 4/1
+row: 4 | 3 | NULL
+tag: SELECT 11
+
+=== #40 (line 56)
+UPDATE cj_users u SET name = u.name || '!' FROM cj_posts p WHERE u.site = p.site AND u.id = p.owner AND p.id < 4;
+--
+tag: UPDATE 9
+
+=== #41 (line 57)
+DELETE FROM cj_users u USING cj_posts p WHERE u.site = p.site AND u.id = p.owner AND p.id = 5;
+--
+tag: DELETE 3
+
+=== #42 (line 58)
+MERGE INTO cj_users u USING (SELECT * FROM cj_posts WHERE id BETWEEN 2 AND 6) p ON u.site = p.site AND u.id = p.owner
+  WHEN MATCHED THEN UPDATE SET name = u.name || '+' WHEN NOT MATCHED AND p.owner IS NOT NULL THEN INSERT VALUES (p.site, p.owner, 'new');
+--
+tag: MERGE 16
+
+=== #43 (line 60)
+SELECT * FROM cj_users WHERE id < 8 ORDER BY 1, 2;
+--
+columns: site (int4 23) | id (int4 23) | name (text 25)
+row: 1 | 1 | u1-1!
+row: 1 | 2 | u1-2!+
+row: 1 | 3 | u1-3!+
+row: 1 | 4 | u1-4+
+row: 1 | 5 | new
+row: 1 | 6 | u1-6+
+row: 1 | 7 | u1-7
+row: 2 | 1 | u2-1!
+row: 2 | 2 | u2-2!+
+row: 2 | 3 | u2-3!+
+row: 2 | 4 | u2-4+
+row: 2 | 5 | new
+row: 2 | 6 | u2-6+
+row: 2 | 7 | u2-7
+row: 3 | 1 | u3-1!
+row: 3 | 2 | u3-2!+
+row: 3 | 3 | u3-3!+
+row: 3 | 4 | u3-4+
+row: 3 | 5 | new
+row: 3 | 6 | u3-6+
+row: 3 | 7 | u3-7
+tag: SELECT 21
+
+=== #44 (line 61)
+DROP TABLE cj_users, cj_posts, cj_desc, cj_part, cj_names;
+--
+tag: DROP TABLE

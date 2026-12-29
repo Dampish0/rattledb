@@ -5,7 +5,7 @@ use super::*;
 use store::{SnapshotGuard, Budget, Csn};
 
 /// How many edits are worth another thread when they are installed.
-const HELPED: usize = 5000;
+const HELPED: usize = 1000;
 
 /// Threads that help with so many edits. Most commits have a few and need
 /// none, so they don't look the parameters up either.
@@ -14,6 +14,9 @@ fn helpers(settings: &Settings, edits: usize) -> Option<Crew> {
     if wanted == 0 { return None; }
     Some(Crew::hired(wanted.min(settings.whole("max_parallel_workers_per_gather")),settings.whole("max_parallel_workers")))
 }
+
+/// Whether page images go packed into the log.
+pub(crate) fn packs(settings: &Settings) -> bool { settings.value("wal_compression").map_or(false,|v| v != "off") }
 
 impl Engine {
     pub fn pin(&mut self, root: SnapshotGuard) -> Result<(),SqlError> {
@@ -40,6 +43,7 @@ impl Engine {
         } else {
             let early = self.tx()?.early_xid();
             let mut writer = self.store()?.begin_as(early)?;
+            writer.pack_images(self.store()?,packs(&self.settings));
             let old = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
             if !old.read_view() { return Err(no_transaction()); }
             let mut marks: Vec<_> = self.savepoints.iter().map(|(_,m,_,_,_)|*m).collect();
@@ -47,10 +51,9 @@ impl Engine {
             let crew = helpers(&self.settings,old.edit_count());
             writer.helpers = crew.as_ref().map_or(0,Crew::size);
             writer.take_prebuilt(old);
-            match old.replay(&mut writer,&mut marks) {
-                Ok(moved) => self.temporary.cursors.moved(moved,self.savepoints.len()),
-                Err(e) => { writer.abort()?; return Err(e); }
-            }
+            let read = self.temporary.cursors.settle(old);
+            let replayed = if read.is_empty() { Ok(None) } else { writer.watch(&read) }.and_then(|_| old.replay(&mut writer,&mut marks));
+            if let Err(e) = replayed { writer.abort()?; return Err(e); }
             writer.temp = std::mem::take(&mut old.temp);
             writer.attach_ssi(old.ssi_session());
             writer.inherit_altered(old);
@@ -92,6 +95,7 @@ impl Engine {
         let Ok(store) = self.store().cloned() else { return; };
         let Some(tx) = self.batch.get_mut().as_mut() else { return; };
         let crew = helpers(&self.settings,tx.edit_count());
+        tx.pack_images(&store,packs(&self.settings));
         tx.prebuild(&store,crew.as_ref().map_or(0,Crew::size));
         store.warm(tx);
     }
@@ -170,6 +174,12 @@ impl Engine {
     pub fn candidate(&mut self, prior: Option<&SnapshotGuard>, budget: &Budget, csn: Csn, schema: u64)
         -> Result<Option<SnapshotGuard>,SqlError> {
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.prepare_image(prior,budget,csn,schema)
+    }
+
+    /// The first snapshot of a database that is too large for an image: it
+    /// reads the store. No session may have private changes in it.
+    pub fn candidate_live(&mut self, budget: &Budget, csn: Csn, schema: u64) -> Result<Option<SnapshotGuard>,SqlError> {
+        self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.prepare_first_live(budget,csn,schema)
     }
 
     /// What the installed transaction changed, for a `store::Draft`.

@@ -113,7 +113,7 @@ impl Scan {
             let decision = matches!(&rec.kind, Kind::CommitAt(_) | Kind::Commit | Kind::Abort);
             if decision { self.active = None; }
             if self.active.is_none() && (decision || matches!(&rec.kind,
-                Kind::Checkpoint { .. } | Kind::RestorePoint(_) | Kind::Padding(_))) {
+                Kind::Checkpoint { .. } | Kind::RestorePoint(_) | Kind::Padding(_) | Kind::Needs(_))) {
                 self.safe = end;
             }
             self.at = end;

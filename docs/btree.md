@@ -127,8 +127,15 @@ instead of once per pair. Each leaf is logged as Insert records, or as one
 image when that is shorter. When keys arrive in rising order, the leaf at the
 right edge splits at 90 %, not in the middle, so such an index stays dense.
 `delete_run` is its inverse; a pair that isn't there is no error. Where a leaf
-gets or loses fewer than eight pairs of a run, both change it in place, pair by
-pair, instead of taking it apart.
+gets or loses only a few pairs of a run, both change it in place instead of
+taking it apart. The way down to the last leaf is kept as a copy of the inner
+pages on it, so the next leaf under the same parent takes no new descent.
+
+`insert_run_by` and `delete_run_by` do the same with more threads, each with a
+part of the run that has leaves of its own. Leaves that have no room for their pairs
+are left for the end, and split by the calling thread alone. `append` is called from several
+threads there, so the records of a run are in no fixed order in the log. Each
+leaf has its own, and redo needs no more than their order within a page.
 
 ## Pairs behind all others
 
@@ -228,6 +235,15 @@ the absent-link sentinel. Traversal is iterative with at most 32 levels.
 Each logical column is prefix-free. A separate marker orders NULLs.
 Descending inverts payload bytes. C text escapes NUL as 00 FF and ends
 in 00 00. Numeric compares sign, decimal point position and padded digits.
+A date takes 4 bytes and a `time`, `timestamp` or `timestamptz` 8, with the
+sign bit turned, so that the infinities and years BC sort as they compare.
+Up to 0.6.0 they took 16 bytes like an interval, and still do in the trees
+from then and in temporary tables, arrays, ranges and composite values.
+
+The ordering signature has a byte for `UNIQUE`, and for each column the type's
+OID and a byte of flags: 1 descending, 2 NULLs first, 4 short keys (`Column::short`,
+only for those four types). A tree opens only with the signature it was
+made with, and keeps it for as long as it exists.
 A composite value holds the key of each field in turn, with 02 for a NULL
 field, and ends with 00.
 All indexes suffix the key with a big-endian TID for version ordering
@@ -236,9 +252,11 @@ A leaf split keeps the shortest prefix of the right minimum exceeding the
 left maximum. Inner splits promote that boundary unchanged. SQLSTATE 54000
 reports encoded size including the six-byte TID, maximum 2700 bytes.
 
-Take the structure latch before any pin. Shared users descend top down,
-pinning a child before releasing its parent. A safe leaf can be edited
-independently. On overflow release all pins and the shared latch, then
+Take the structure latch before any pin. Shared users descend top down and
+release each page before they pin its child: the child may have to come from the
+disk, and only one session has a page at a time. Nothing is lost by that, since
+no inner page changes and no page becomes free while the latch is shared. A safe
+leaf can be edited independently. On overflow release all pins and the shared latch, then
 restart exclusively. So does an insert of a unique key unless the entries
 beside its place in the leaf show that no other row has the key. Structural
 edits, builds and checks also take exclusive access. Split work needs just one pin at a time.

@@ -157,7 +157,10 @@ Known differences, kept out of those files:
 | `view_definition` in `information_schema.views` for the system's views | the query | NULL |
 | `information_schema.table_privileges`, `column_privileges`, `table_constraints`, `key_column_usage`, `view_table_usage` | list the system catalogs too | list the user's relations only |
 | `SELECT` from `pg_config` by a role with `pg_read_all_data` | 42501 for its function | allowed |
-| `pg_column_size` | the bytes stored | the bytes that PostgreSQL would need before compression, as rattleDB's rows are laid out differently |
+| `pg_column_size` | the bytes stored | for a [packed](store.md#packed-values) `text`, `varchar`, `bytea`, `json` or `jsonb` value of a table the bytes it takes, which differ a little from PostgreSQL's; for all others what PostgreSQL would need before compression, as rattleDB's rows are laid out differently |
+| `SET COMPRESSION` and `default_toast_compression` | choose pglz or lz4 | recorded only: there is one method |
+| `wal_compression` | `pglz`, and `lz4` and `zstd` if built with them | `pglz`, `on` and `off`; `pglz` is a form of rattleDB's own ([settings](settings.md#wal_compression)). It counts from the next transaction on |
+| Long values of other types, such as arrays, `xml` and `char(n)` | compressed | stored as they are |
 | More than 500 `UNION`s in a chain, 128 queries nested in each other, or nested expressions over 5,000 operators deep in total (long chains of AND or OR don't count) | accepted while its stack allows | 54001; a VALUES list has no such limit |
 | A select-list sub-query repeated through `GROUP BY`, `ORDER BY` or `WITH RECURSIVE`, nested until its copies hold more than 4,096 queries | accepted | 54001 |
 | `ALTER COLUMN TYPE` of a partitioned table's column that a foreign key references | changes both | 0A000 |
@@ -178,6 +181,7 @@ Known differences, kept out of those files:
 | A function called in a `SELECT … FOR UPDATE` changes a row that the query has already found | the row is in the result | it is left out: rows are locked after all of them are found |
 | MERGE on a row that an earlier query of the same WITH deleted | 21000 | takes the row as not matched |
 | BEFORE STATEMENT triggers of several writers in one WITH | fire as each writer starts | may fire in another order |
+| A deferred constraint trigger and a deferred foreign key of the same transaction | run in the order of the changes | the foreign keys are checked first |
 | AFTER ROW triggers of a writer in a WITH and of the query that reads its rows | fire in turns, row by row | the writer's fire first |
 | `login` event triggers | run at login | `CREATE EVENT TRIGGER ... ON login` returns `0A000` |
 | `CREATE LANGUAGE ... HANDLER` other than PL/pgSQL's own, and replacing PL/pgSQL without `TRUSTED`, `INLINE` or `VALIDATOR` | changes the languages | error `0A000` |
@@ -199,7 +203,7 @@ Known differences, kept out of those files:
 | `DROP TABLE` of one whose row type columns use: views over those columns in the DETAIL | listed | left out; CASCADE drops them all the same |
 | `INSERT ... SELECT s FROM (subquery) s` into a column of a composite type, and `ROW(...)` without a cast in an `INSERT ... SELECT` | 42846 | accepted when the fields fit |
 | `SET EXPRESSION` and `DROP EXPRESSION` on one column in the same statement | 55000 in either order | runs them as written |
-| A `date` after the year 294276 compared with a `timestamp` or `timestamptz` | the later one | 22008 |
+| `JOIN ... USING` of a `date` after the year 294276 and a `timestamp` or `timestamptz` | joins, and fails only if it has to show such a date in the merged column | 22008 |
 | An index on a composite type with a `json` field | 42883 once it has to compare two rows | 42804 at `CREATE INDEX` |
 | `ALTER TABLE` after two rows with the same value of a `DEFERRABLE INITIALLY DEFERRED` unique key, in the same transaction | 55006 | accepted; the commit still reports 23505 |
 | `ALTER TABLE` while a cursor of the same transaction reads the table | 55006 | accepted; the cursor goes on with the old rows. If the ALTER wrote every row of about 1,000 or more anew, `WHERE CURRENT OF` that cursor fails with 40001 |
@@ -277,8 +281,12 @@ before it writes, so it reports a bad row only at the end. nextval is cluster-wi
 after rollback or crash. Transactions get their ID at the first write
 (txid_current, backend_xid). pg_locks and Lock wait events follow PostgreSQL's
 transactionid/tuple shape. A stale RR upgrade to serialized execution
-can still raise `40001` on unrelated changes. In a database that has outgrown
-its memory for snapshots and the scratch file, a REPEATABLE READ or SERIALIZABLE
+can still raise `40001` on unrelated changes. A database that has outgrown
+its memory for snapshots and the scratch file keeps only a limited amount of
+[old row versions](mvcc.md#snapshots-that-read-the-store): a REPEATABLE READ
+transaction that needs more gets `40001`, and a cursor `53200`. A transaction
+that exceeds its write-set allowance while others wait for its rows, or while
+another one does the same, can end in `40P01`. Until such a database has snapshots after a start, a REPEATABLE READ or SERIALIZABLE
 transaction that has waited for its client for more than 100 ms gets `40001` if
 others have committed meanwhile, and `DROP`, `ALTER` and `TRUNCATE` wait for
 open READ COMMITTED transactions, whatever tables those have read
@@ -395,6 +403,14 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
 - [EXPLAIN](explain.md) takes every option and format, but has no costs and
   counts rows only for the whole statement. It shows [joins](explain.md#joins) as
   they run, which is not always PostgreSQL's way.
+- An UPDATE that gives a column the same value in all rows right after ADD
+  COLUMN [writes no rows](fills.md#the-same-value-in-a-new-column), nor does one that gives
+  [every row a new value](fills.md#new-values-for-a-whole-column): `ctid` stays, `pg_locks`
+  shows ExclusiveLock on the table until it commits, and a repeatable read
+  transaction that began before it and then writes the table, or inserts rows that
+  refer to it, gets 40001.
+- The query of an `INSERT ... SELECT` ends before the first row is written, so an error in it
+  comes before a duplicate key of an [earlier row](dml.md#many-rows).
 - `xmin` is per transaction, not per subtransaction. `ctid` stays where an
   update fits in place. `cmin` and `cmax` are 0, `xmax` is 0 outside DELETE and
   ON CONFLICT DO UPDATE RETURNING, and `pg_typeof(cmin)` says `xid`.
@@ -422,8 +438,6 @@ SQL cursors and PL/pgSQL cursors are in; see [queries](query.md#cursors) and
   memory is held until the cursor closes.
 - A cursor whose query shows the `ctid` of rows that its transaction changed
   makes other writers wait until the transaction ends.
-- `CURRENT OF` can give 40001 for a row that its own transaction wrote, after a
-  ROLLBACK TO ([details](query.md#where-current-of)).
 - Backward fetches without SCROLL are decided by the query's shape.
 - `FETCH`, `MOVE` and `CLOSE` reach SQL cursors, not protocol portals, and
   `pg_cursors` does not list portals.

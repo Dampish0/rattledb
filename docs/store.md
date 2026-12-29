@@ -84,8 +84,8 @@ of the column count.
 ### Long rows
 
 A row of a user table that encodes to more than 8160 bytes is split inside its
-own heap (`crates/store/src/spill.rs`). There is no second relation and no
-compression. A shorter row is one tuple, as before.
+own heap (`crates/store/src/spill.rs`). There is no second relation. Its long
+values are [packed](#packed-values) before that. A shorter row is one tuple.
 
 * Head: 3, the row's length (u32), the first part's address (u32 block, u16
   slot), then the first bytes of the row, at least 5 so that it holds the
@@ -109,6 +109,63 @@ No free space map outlives the process. After a restart the heap learns its
 pages' room again ([storage](storage.md#free-space)), that of a large one in the
 background with `store.survey_wanted`.
 
+### Packed values
+
+A `text`, `varchar`, `bytea`, `json` or `jsonb` value of 2,000 bytes or more is
+packed (`crates/store/src/codec.rs`, `crates/pack`) if that saves an eighth of it.
+It is the same in the heap, in the log, on standbys and in the image in memory:
+
+| Bytes | Content |
+| --- | --- |
+| 1 | tag 61 |
+| 1 | the tag that the value would have as it is: 6, 15, 16 or 22, and 128 more for a text of ASCII letters only |
+| 4 | how many bytes the value has |
+| 4 | how many bytes follow |
+| | the packed bytes |
+
+The packed bytes are a list of steps. Each has a byte with two numbers of four
+bits: how many bytes to copy from here, and how many after that from the value
+so far, less four. 15 says that more follows, in bytes that add up until one is
+not 255. Then come the bytes to copy from here, and how far back the others
+begin (u16). The last step has no second part, and may have no bytes either. There is no other compression
+on top, such as of single letters: unpacking takes about 1 ms per megabyte.
+
+Reading a packed value checks each length against what is there and against
+the length of the value, which limits the memory before any is taken. Bytes that don't
+add up give XX001.
+
+A value is unpacked when a query needs its bytes. Columns that a query doesn't
+read are skipped, and `length`, `octet_length` and `IS NULL` of a column in a query
+that works on [arrays](columns.md) take the length from the row. An `UPDATE` that
+leaves a long value as it is copies the stored bytes, and a `DELETE` reads only
+the columns that a key, a condition or somebody else needs. Indexes hold keys as
+they are, not packed.
+
+`INSERT ... SELECT`, `CREATE TABLE AS` and materialized views pass a long value on
+as it is stored (`crates/store/src/kept.rs`, `crates/engine/src/query/passing.rs`) if
+the query reads one table and gives the column itself, for a column of the same type
+that nothing looks at first. The row then has an empty text in its place, and
+beside it the stored row and where in it the value is. Sorting, grouping, `DISTINCT`,
+`LIMIT`, row triggers, `RETURNING`, row security, partitions and serializable
+transactions take the usual way, which unpacks it and packs it again.
+
+A long value that isn't packed passes in the same way, since to try it again would
+be in vain. One of 16 is tried all the same, as those from before 0.7.0 or of a
+column with the storage `EXTERNAL` may pack. Once one does, the others of the same
+thousand rows or so are tried too.
+
+`ALTER TABLE ... ALTER COLUMN ... SET STORAGE EXTERNAL` or `PLAIN` leaves the
+values that are written from then on unpacked, but for packed ones that `INSERT ...
+SELECT` passes on, as in PostgreSQL. A value that is there changes when it is next set,
+and so does one of a directory from before 0.7.0. `VACUUM FULL` copies rows as they are.
+
+The first packed value marks the directory as one that needs a server which can
+read it. A directory that has none yet can still be opened by an older one.
+
+### Fills
+
+New values for a whole column are kept beside the rows, in heaps of their own: [fills](fills.md).
+
 ## Many rows at once
 
 A transaction keeps its changes to itself until COMMIT puts them into the store
@@ -122,10 +179,17 @@ and hands them over. If others have added pages to the table meanwhile, it
 moves the addresses by as many and makes the frames and leaves again; if
 anything else has changed, the rows go in as before.
 
+Many rows of an INSERT are one edit too (`Txn::press`, `bulk.rs`): the rows as they are
+stored, and for each index the encoded keys in their order. Blocks that a command
+writes one after the other are joined at COMMIT, so that a new index is written once. If
+an index still has the content that `Txn::prebuild` saw, its finished leaves are only logged
+and put into the buffer pool (`Btree::refill`), without a look at the keys. So 1,000,000 rows with two
+indexes hold the lease for about 0.1 s.
+
 Rows that a transaction removes together leave the store page by page and leaf
 by leaf (`removals.rs`), with one record for each page.
 
-An UPDATE that changes many rows but none of their keys ([dml](dml.md#many-rows)) is one
+An UPDATE that changes many rows ([dml](dml.md#many-rows)) is one
 edit: the new rows by address, encoded once (`Txn::renew_rows`, `renewals.rs`). The
 transaction's own view and the snapshot image take it leaf by leaf. A table of
 which a large share changes gets a new file at COMMIT (`relay.rs`), and those
@@ -138,6 +202,30 @@ old bytes of each row, as for single ones, and of a page first those of the rows
 that left it: undo goes backwards, and finds room for them only when the others
 are as short as before. PREPARE TRANSACTION spells the edit
 out row by row, so its format is the same as before.
+
+If the UPDATE sets a column of an index, the edit also has that index's old entries, as
+the addresses of the rows, and the new ones, sorted (`turns.rs`). A row whose key stays
+the same has neither. The transaction's own view and the image lose the old entries leaf by leaf, as for a
+DELETE, and take the new ones in their order, as for an INSERT. If the table keeps its file,
+an index of which one entry in 128 changes, and at least 1,000, gets a new file of its own
+at COMMIT; what others commit to the index while it is made is put into it under the
+lease. Otherwise the store's index is changed in the order of its keys.
+
+A DELETE of a large part of a table is one edit as well (`Txn::erase_rows`,
+`erasures.rs`). It has the addresses of the rows, a bitmap of them, and the image that
+still has the rows, from which their keys can be read if anybody needs one. A private set
+drops the rows and all index entries that lead to them by address: several threads go
+through a part of the leaves each, keep those that lose nothing, and pack what is left of
+the others. At COMMIT the table mostly gets a new file, as above; otherwise the rows leave
+page by page. PREPARE TRANSACTION spells this edit out, too.
+
+An UPDATE that gives all rows the same value in a column that they don't hold yet
+changes only the table's definition ([dml](fills.md#the-same-value-in-a-new-column)).
+For that it has to know which rows are longer (`widths.rs`). ADD COLUMN notes on
+the table's leaves up to which version no row has more than so many values, and
+each leaf knows its newest version, so only leaves that changed since are read.
+After a restart nothing is noted. The first such UPDATE then looks at all rows once, and
+notes it if none is longer.
 
 TRUNCATE, and an ALTER TABLE that writes every row, give a table of about 1,000
 rows or more and its indexes new, empty files (`renew.rs`), as the first two

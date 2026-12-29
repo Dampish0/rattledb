@@ -100,9 +100,9 @@ impl Engine {
                 _ => return Err(unsupported()),
             },
             Statement::Insert(s) => self.explain_insert(&mut lines, s)?,
-            Statement::Update(s) => self.explain_target(&mut lines, "Update", &s.table, s.filter.as_ref(),
+            Statement::Update(s) => self.explain_target(&mut lines, "Update", &s.table, &s.from, s.filter.as_ref(),
                 s.assignments.iter().any(|a| !matches!(a.value.kind,ExprKind::Column { .. })))?,
-            Statement::Delete(s) => self.explain_target(&mut lines, "Delete", &s.table, s.filter.as_ref(), false)?,
+            Statement::Delete(s) => self.explain_target(&mut lines, "Delete", &s.table, &s.from, s.filter.as_ref(), false)?,
             Statement::Merge(s) => self.explain_merge(&mut lines, s)?,
             _ => return Err(unsupported()),
         }

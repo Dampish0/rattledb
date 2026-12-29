@@ -15,6 +15,7 @@
 //!   transaction that keeps its snapshot can't go on if somebody has: nothing
 //!   has the old rows any more. That is a serialization failure.
 use super::*;
+use crate::first::PATIENCE_MS;
 use crate::spaces::Root;
 use sql::FromItem;
 
@@ -26,6 +27,14 @@ const HOLD: u64 = 100;
 /// How many later statements of a message have their pages loaded before the
 /// first one runs. The pages of too many could push each other out again.
 const AHEAD: usize = 64;
+
+/// A statement that changes no more rows than these does it without an image
+/// in some ms.
+const FEW: usize = 1000;
+
+/// How many ms it takes about to change the rows of a page without an image:
+/// some 150 short ones, each with its entries in two indexes.
+const PAGE_MS: u64 = 1;
 
 /// Whether the statement only touches the session until it commits.
 pub(super) fn controls(stmt: &Statement, ddl: bool) -> bool {
@@ -70,6 +79,13 @@ pub(super) fn resume(since: &mut Option<Csn>, db: Option<&Engine>, csn: Csn, rep
     Ok(())
 }
 
+/// Whoever is reviving its database, until that is done or has failed.
+struct Reviving<'a>(&'a Space);
+
+impl Drop for Reviving<'_> {
+    fn drop(&mut self) { self.0.lock().reviving = false; }
+}
+
 impl Batch<'_> {
     /// Load the pages that the later statements of a message point to, before
     /// one of them takes the lease. The first one does that by itself.
@@ -83,11 +99,67 @@ impl Batch<'_> {
         for rows in rows { self.space.store.look_ahead(rows.table,rows.index,&rows.spec,&rows.key); }
     }
 
-    /// Whether a transaction may do without the first image that is being made:
-    /// until its first statement that needs rows.
-    pub(super) fn wants_image(&self, stmt: &Statement, ddl: bool) -> bool {
-        self.status == b'T' && self.lease.is_none() && self.space.is_unready() && !controls(stmt,ddl) && !bare(stmt)
-            && self.space.locks.held(self.settings.pid).is_empty()
+    /// How many ms a statement waits at most for the first image, if that is
+    /// being made. A transaction does without it until its first statement
+    /// that needs rows, `first` being the one that begins it.
+    ///
+    /// By itself a statement goes on at once, unless it changes many rows: a
+    /// row at a time, each with its index entries, that takes 10 to 20 times
+    /// as long as with an image, and all others wait for it. It waits about
+    /// as long as it would take then. So it loses little if the image of a
+    /// very large database takes much longer than that.
+    pub(super) fn patience(&self, stmt: &Statement, ddl: bool, first: bool, given: &[types::Value]) -> u64 {
+        // One with session locks could be what the image waits for.
+        if !self.space.is_unready() || self.lease.is_some() || !self.holds.is_empty() { return 0; }
+        if first && ddl { return if engine::may_define(stmt,true) { PATIENCE_MS } else { 0 }; }
+        if !first && !self.space.locks.held(self.settings.pid).is_empty() { return 0; }
+        if self.status == b'T' { return if first || controls(stmt,ddl) || bare(stmt) { 0 } else { PATIENCE_MS }; }
+        if ddl { return 0; }
+        let sweeps = self.space.lock().schema.sweeps(stmt,given);
+        let store = &self.space.store;
+        let mut pages = 0u64;
+        for s in sweeps {
+            if s.key.map_or(false,|k| !store.has_many(k.table,k.index,&k.spec,&k.key,FEW)) { continue; }
+            let own = store.pages(&s.tables);
+            pages = pages.saturating_add(s.joined.map_or(own,|j| own.min(store.pages(&j))));
+        }
+        pages.saturating_mul(PAGE_MS).min(PATIENCE_MS)
+    }
+
+    /// Give a database without a snapshot one that reads the store, before a
+    /// statement needs rows: after a commit that was too large to follow, after
+    /// a snapshot that was given up, or a start whose image didn't fit.
+    /// Otherwise this statement and all others would take turns until somebody
+    /// commits while nobody else writes, and an open transaction of a few rows
+    /// would keep every reader waiting.
+    ///
+    /// It doesn't happen while a transaction with private changes is open: that
+    /// has locked its rows by numbers that a new snapshot doesn't know.
+    pub(super) fn revive(&self, client: &Client, stream: &TcpStream) -> Result<(),SqlError> {
+        let (space,pid) = (&self.space,self.settings.pid);
+        let limit = space.budget.limit();
+        if limit == 0 || self.was_standby || self.standby() { return Ok(()); }
+        loop {
+            let mut root = space.lock();
+            if root.image.as_ref().map_or(false,SnapshotGuard::is_lost) && root.drop_lost(limit) { space.locks.publish(None); }
+            if !root.is_vacant() || root.offline || root.making.is_some() || root.queued || root.newest_csn() < root.aground { return Ok(()); }
+            if !root.reviving {
+                if space.locks.held(pid).iter().any(|(r,_)| matches!(r,Resource::Writers)) { return Ok(()); }
+                root.reviving = true;
+                break;
+            }
+            drop(root);
+            // Otherwise it would be one of those that take turns.
+            self.wait_check(stream)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _turn = Reviving(space);
+        let mark = client.manager.mark(pid);
+        // Nobody else writes, and nobody can begin to.
+        let alone = client.acquire(Resource::Writers,locks::EXCLUSIVE,locks::SKIP,"writers")?;
+        let done = if alone { self.shared.enter(|| self.wait_check(stream)).and_then(|_lease| self.shared.go_live(space)) } else { Ok(()) };
+        client.manager.rewind(pid,mark);
+        done
     }
 
     /// Whether the statement runs on a snapshot without content: the database

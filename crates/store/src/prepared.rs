@@ -398,8 +398,8 @@ impl Txn {
                     Change::Pair(heap, *index, name, Arc::new(key), *add)
                 }
                 // Only a private set holds these.
-                Edit::Renew(..) | Edit::Block(..) | Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
-                    | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => return Err(corrupt()),
+                Edit::Renew(..) | Edit::Erase(..) | Edit::Block(..) | Edit::Bulk(..) | Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
+                    | Edit::Load(..) | Edit::Relay(..) | Edit::Filled(..) | Edit::Define(..) => return Err(corrupt()),
             };
             log.push((*command, change));
         }

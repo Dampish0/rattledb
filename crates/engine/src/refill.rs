@@ -39,12 +39,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether TRUNCATE gives this table a new file. PREPARE TRANSACTION can
-    /// only keep changes of rows.
+    /// Whether TRUNCATE gives this table a new file.
     pub(super) fn clears(&self, t: &Table) -> Result<bool, SqlError> {
-        let prepares = self.settings.value("max_prepared_transactions").map_or(false, |n| n != "0");
-        Ok((!prepares || t.schema == temporary::TEMP) && self.renewable(t)?)
+        Ok((!self.prepares() || t.schema == temporary::TEMP) && self.renewable(t)?)
     }
+
+    /// Whether there can be a PREPARE TRANSACTION, which can only keep
+    /// changes of rows.
+    pub(super) fn prepares(&self) -> bool { self.settings.value("max_prepared_transactions").map_or(false, |n| n != "0") }
 
     /// Write `rows`, all that `t` has, to a new file, and leave the indexes
     /// to the caller. If that isn't worth it, the answer is no.
@@ -53,6 +55,7 @@ impl Engine {
         let mut batch = self.batch.try_borrow_mut().map_err(|_| no_transaction())?;
         let tx = batch.as_mut().ok_or_else(no_transaction)?;
         if !tx.clear_table(t.oid, &[])? { return Ok(false); }
+        tx.keep_plain(t.oid, t.plain());
         for part in rows.chunks(TOGETHER) {
             self.check_cancel()?;
             let mut new: Vec<&[Value]> = Vec::with_capacity(part.len());
@@ -79,6 +82,7 @@ impl Engine {
             drop(rows);
             return self.refill_indexes(t, &|_| true);
         }
+        self.batch.try_borrow_mut().map_err(|_| no_transaction())?.as_mut().ok_or_else(no_transaction)?.keep_plain(t.oid, t.plain());
         for (tid, row) in rows {
             self.check_cancel()?;
             let row = t.keyed(self, &row)?;

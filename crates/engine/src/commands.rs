@@ -140,6 +140,9 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether the running statement that writes is part of another one.
+    pub(super) fn commanded(&self) -> bool { self.journal.log().frames.len() > 1 }
+
     /// Whether `note_write` notes anything for this table.
     pub(super) fn notes(&self, table: u32) -> Result<bool,SqlError> {
         let command = self.images.try_borrow().map_err(|_|no_transaction())?.command;

@@ -1,0 +1,54 @@
+-- Rows of several tables, listed with commas, that a query locks.
+create schema rlc;
+set search_path=rlc;
+create table la(id int, v int);
+create table lb(id int, a int, w text);
+create table lc(id int primary key, b int);
+insert into la select g, g % 3 from generate_series(1, 4) g;
+insert into lb select g, g % 5, 'w' || g from generate_series(1, 10) g;
+insert into lc select g, g % 11 from generate_series(1, 30) g;
+-- What reads the rows before it.
+select la.id, g from la, generate_series(1, la.id) g order by 1, 2 for update of la;
+select la.id, g from la, generate_series(1, la.id) g where g > la.v order by 1, 2 for update;
+select la.id, l.* from la, lateral (select * from lb where lb.a = la.id) l order by 1, 2 for update;
+select la.id, l.* from la, lateral (select * from lb where lb.a = la.id offset 0) l order by 1, 2 for update of la;
+select la.id, l.* from la, lateral (select * from lb where lb.a = la.id) l join lb x on x.id = l.id order by 1, 2 for update;
+select la.id, l.* from la, (lb x join lateral (select * from lb where lb.a = la.id and lb.id = x.id) l on true) order by 1, 2 for update;
+select la.id, l.id from la, (lb x join lateral (select * from lb where lb.id = x.id) l on true) where x.a = la.id order by 1, 2 for update;
+select la.id, l.id from la, (lb x join lateral (select * from lb where lb.id = x.id offset 0) l on true) where x.a = la.id order by 1, 2 for update of x;
+select la.id, l.id, m.id from la, lateral (select * from lb where lb.a = la.id) l, lateral (select * from lc where lc.b = l.id and lc.id > la.v + 10) m order by 1, 2, 3 for update;
+select o.id, (select sum(n) from (select l.id n from lb, lateral (select * from lc where lc.b = lb.id and lb.a = o.id) l for update of l) s) from la o order by 1;
+-- Conditions on two or more of them, on one, and on none.
+select la.id, x.id from la, lb x, la y where x.a = y.id and y.v = la.v order by 1, 2 for update;
+select la.id, lb.id, lc.id from la, lb, lc where la.id = lc.b and lc.id = lb.id order by 1, 2, 3 for update;
+select la.id, lb.id, lc.id from la, lb, lc where la.id = lc.b and lc.id = lb.id order by 1, 2, 3 for update of lb;
+select la.id, lb.id, lc.id from la, lb, lc where la.id < 3 and lb.w = 'w' || (la.id * 2) and lc.id between lb.id and lb.id + 1 order by 1, 2, 3 for share;
+select la.id, lb.id from la, lb where lb.a = 2 order by 1, 2 for update;
+select la.id, lb.id from la, lb where false for update;
+select la.id, lb.id from la, lb where la.id = 1 and null for update;
+select count(*) from (select la.id from la, lb for update) s;
+select la.id, lb.id from la, lb where la.id = 9 order by 1, 2 for update;
+select la.id, x.id, y.id from la left join lb x on x.a = la.id, lb y where y.id = x.id order by 1, 2, 3 for update of la, y;
+select la.id, x.id, y.id from la left join lb x on x.a = la.id and x.id > 5, lc y where y.id = coalesce(x.id, 30) order by 1, 2, 3 for update of la, y;
+select la.id, x.id, y.id from lc y, la full join lb x on x.a = la.id where y.id = x.id + 20 and la.id is null order by 1, 2, 3 for update of y;
+select la.id, lb.id from la, lb where (la.id = lb.a or la.v = lb.id) and la.id + lb.id < 8 order by 1, 2 for no key update;
+select la.id, lb.id from la, lb where la.id = lb.a and 10 / (lb.id - 6) > 1 order by 1, 2 for update;
+select la.id, lb.id from la, lb where la.id = lb.a and exists (select 1 from lc where lc.b = lb.id and lc.id > la.id + 15) order by 1, 2 for update;
+select la.id, v.x from la, (values (1), (3)) v(x) where v.x = la.id order by 1 for update of la;
+with q as (select id from lb where a = 1) select la.id, q.id from la, q where q.id = la.id order by 1 for update of la;
+select o.id from lb o where exists (select 1 from la, lc where la.id = o.a and lc.id = o.id for update) order by 1;
+prepare two(int, int) as select la.id, lb.id, lc.id from la, lb, lc where la.id = $1 and lb.a = la.id and lc.id = lb.id + $2 order by 1, 2, 3 for update;
+execute two(1, 0);
+execute two(4, 2);
+execute two(null, 2);
+deallocate two;
+-- Too many pairs to make them all.
+create table many(w int, i int, q int, primary key (w, i));
+create table other(k int primary key, i int, w int);
+insert into many select w, i, i % 90 from generate_series(1, 2) w, generate_series(1, 20000) i;
+insert into other select g, g * 7, 1 + g % 2 from generate_series(1, 20000) g;
+select k, many.i, q from other, many where many.w = 2 and many.i = other.i and k < 6 order by 1 for update;
+select k, many.i, q from other, many where many.w = other.w and many.i = other.i and q = 13 and k < 400 order by 1 for update of many;
+select count(*), sum(x) from (select many.i x from other, many where many.q = 1 and other.i = many.i + 1 for update) s;
+select k, a.i, b.q from other, many a, many b where a.w = 1 and b.w = 2 and b.i = a.i and a.i = other.k and other.k between 100 and 102 order by 1 for update;
+drop schema rlc cascade;

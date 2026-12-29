@@ -170,8 +170,11 @@ def recovery():
         a.start(None, *args)
         with connect(0) as c:
             query(c, "create table ops(id int primary key); insert into ops values(0)")
+            # An UPDATE of all its rows writes the new values to a file of their own.
+            query(c, "create table wide(id int primary key, k int, v int); insert into wide select g, g % 100, 0 from generate_series(1, 6000) g")
             b.backup()
             query(c, "insert into ops values(1)")
+            query(c, "update wide set v = k * 2")
             # Force an archive failure and a checkpoint with the source
             # unavailable for pruning until the copier actually succeeds.
             offline = root / "offline"
@@ -189,14 +192,14 @@ def recovery():
             query(c, "insert into ops values(2)")
             scalar(c, "pg_switch_wal()")
             # backend_xid is known from the first write on.
-            query(c, "begin; insert into ops values(3),(4) on conflict do nothing", "T")
+            query(c, "begin; lock table wide; update wide set v = k * 3; insert into ops values(3),(4) on conflict do nothing", "T")
             with connect(0) as monitor:
                 xid = scalar(monitor, f"backend_xid from pg_stat_activity where pid={c.backend_pid}")
             query(c, "commit")
             lsn = scalar(c, "pg_current_wal_lsn()")
             stamp = scalar(c, "now()")
             scalar(c, "pg_create_restore_point('keep')")
-            query(c, "drop table ops; create table later(i int); insert into later values(8)")
+            query(c, "drop table ops; create table later(i int); insert into later values(8); update wide set v = k * 4")
             scalar(c, "pg_switch_wal()")
             wait(lambda: int(scalar(c, "archived_count from pg_stat_archiver")) >= 3)
         a.stop()
@@ -220,6 +223,8 @@ def recovery():
                 options[-1] = "pause"
             r.start(None, *options)
             with connect(2) as restored:
+                times = 4 if target == "latest" else 3 if inclusive else 2
+                assert query(restored, f"select count(*), sum(v - k * {times}), sum(v) from wide").rows == [["6000", "0", str(297000 * times)]], target
                 if target == "latest":
                     assert scalar(restored, "i from later") == "8"
                     error(restored, "select * from ops", "42P01")
@@ -348,7 +353,7 @@ def streaming():
     with cluster() as (a, b, _):
         a.start()
         with connect(0) as c:
-            query(c, "create table s(i int primary key, v text); insert into s select i, repeat('x', 4000) from generate_series(1,50) i")
+            query(c, "create table s(i int primary key, v text); alter table s alter v set storage external; insert into s select i, repeat('x', 4000) from generate_series(1,50) i")
             stream_backup(0, "one")
             begin, stop = stream_backup(0, "two")
             query(c, "insert into s select i, repeat('y', 4000) from generate_series(51,400) i")
@@ -606,6 +611,9 @@ if __name__ == "__main__":
         out_of_order()
     if mode in ("local", "databases", "all"):
         databases()
+    if mode in ("local", "features", "all"):
+        import features
+        features.main()
     if mode in ("clients", "relay", "all"):
         if os.name == "nt":
             remote()

@@ -414,24 +414,18 @@ impl Engine {
         result
     }
 
-    pub(super) fn foreign_changes(&mut self, edits: &[trigger::Edit]) -> Result<(),SqlError> {
-        if edits.is_empty() { return Ok(()); }
-        let marker = 0u8;
-        let saved = self.stack;
-        self.stack = saved.enter(&marker)?;
-        let result = self.apply_changes(edits);
-        self.stack = saved;
-        result
-    }
-
-    /// Include statement and queued AFTER triggers in the same restricted
-    /// frame as the child write. Pop one frame even on errors and recursion.
+    /// Write the child with its owner's rights. What that leaves to do keeps
+    /// them, see `settle::Queue`.
     fn as_referencing_owner(&mut self, table:u32, action:impl FnOnce(&mut Engine) -> Result<(),SqlError>) -> Result<(),SqlError> {
-        self.as_owner(table,action)
+        self.as_owner(table,|db| {
+            // PostgreSQL's action is itself a trigger function.
+            db.settings.trigger_depth=db.settings.trigger_depth.saturating_add(1);
+            action(db)
+        })
     }
 
     /// Run `action` with the rights of the table's owner, and no way out of them.
-    fn as_owner<T>(&mut self, table:u32, action:impl FnOnce(&mut Engine) -> Result<T,SqlError>) -> Result<T,SqlError> {
+    pub(super) fn as_owner<T>(&mut self, table:u32, action:impl FnOnce(&mut Engine) -> Result<T,SqlError>) -> Result<T,SqlError> {
         let owner=self.owner_id(table);
         if !self.sec().roles.contains_key(&owner) { return Err(no_transaction()); }
         let saved=self.settings.clone();
@@ -440,8 +434,6 @@ impl Engine {
         self.settings.user=self.sec().name(owner).to_string();
         self.objects.security.mark(&mut self.settings,owner);
         self.settings.restricted=true;
-        // PostgreSQL's action is itself a trigger function.
-        self.settings.trigger_depth=self.settings.trigger_depth.saturating_add(1);
         self.settings.maintaining=false;
         let result=action(self);
         self.settings=saved;
@@ -502,104 +494,150 @@ impl Engine {
         all
     }
 
-    fn apply_changes(&mut self, edits: &[trigger::Edit]) -> Result<(),SqlError> {
-        let mut known = BTreeMap::new();
-        for trigger::Edit { table:oid,.. } in edits {
-            if known.contains_key(oid) { continue; }
-            let t = self.trigger_table(*oid)?;
-            let mut incoming = self.referring(t);
-            incoming.retain(|r| !t.settings.silent.contains(&(r.oid,true)));
-            known.insert(*oid,(t.clone(),incoming));
-        }
-        for trigger::Edit { table:oid,at:tid,old,fresh } in edits {
-            let (t,incoming) = known.get(oid).ok_or_else(no_transaction)?;
-            let new = match tid {
-                Some((oid,id)) => { let part = self.trigger_table(*oid)?; self.tx()?.get(*oid,*id)?.map(|r| part.completed(r)) }
-                None => None,
-            };
-            if let Some(prev) = old {
-                for Referring { parent,child,rule,key:f,.. } in incoming {
-                    let key = project(t,&f.keys,prev)?;
-                    if key.iter().any(Value::is_null) { continue; }
-                    let mut replacement = None;
-                    if let Some(row) = &new {
-                        let after = project(t,&f.keys,row)?;
-                        if same(&key,&after)? { continue; }
-                        replacement = Some(after);
-                    }
-                    let action = if new.is_some() { &f.update } else { &f.delete };
-                    if matches!(action,Action::NoAction) && !self.matches_key(parent,&f.keys,&key,true)?.is_empty() { continue; }
-                    let c = self.tables.get(child).ok_or_else(no_transaction)?.clone();
-                    if let Some(initial) = f.mode {
-                        if matches!(action,Action::NoAction) {
-                            let r = c.rules.iter().find(|r|&r.name==rule).ok_or_else(no_transaction)?;
-                            if self.timing.deferred(r.oid,initial) {
-                                self.timing.foreign(Some(t.oid),r.oid,initial,true,key);
-                                continue;
-                            }
-                        }
-                    }
-                    let delete = matches!(action,Action::Cascade) && new.is_none();
-                    let columns = match action {
-                        Action::SetNull(ids) | Action::SetDefault(ids) if !ids.is_empty() => ids.iter().map(|i| i.name.clone()).collect(),
-                        _ => f.columns.clone(),
-                    };
-                    let matches = if matches!(action,Action::NoAction | Action::Restrict) { self.matches_key(&c,&f.columns,&key,false)? }
-                        else { self.referrers(&c,&f.columns,&key,if delete { None } else { Some(columns.as_slice()) })? };
-                    if matches.is_empty() { continue; }
-                    let violation = self.referenced(t,&c,f,rule,&key)?;
-                    if matches!(action,Action::NoAction | Action::Restrict) { return Err(violation); }
-                    // Each action is a statement of its own.
-                    self.as_referencing_owner(c.oid, |db| db.writing(false, |db| {
-                        let mut events = db.referential_events(&c,if delete { "DELETE" } else { "UPDATE" },&columns)?;
-                        for (id,row) in matches {
-                            let mut next = row.clone();
-                            if !delete {
-                                for (n,i) in slots(&c,&columns)?.into_iter().enumerate() {
-                                    let col = c.columns.get(i).ok_or_else(no_transaction)?;
-                                    let value = match action {
-                                        Action::SetDefault(_) => eval(&Execution::new(db),&db.column_default(col)?,&[],&[])?,
-                                        Action::Cascade => {
-                                            let v = replacement.as_ref().and_then(|r| r.get(n)).ok_or_else(no_transaction)?;
-                                            let k = f.keys.get(n).ok_or_else(no_transaction)?;
-                                            let ty = t.columns.get(t.required_column(k)?).ok_or_else(no_transaction)?.ty;
-                                            types::cast_in(v,ty,col.ty,db.clock()?)?
-                                        }
-                                        _ => Value::Null,
-                                    };
-                                    *next.get_mut(i).ok_or_else(no_transaction)? = value;
-                                }
-                            }
-                            events.write(db,Some(id),Some(row),if delete { None } else { Some(next) })?;
-                        }
-                        events.fire(db)?;
-                        Ok(())
-                    }))?;
-                    if !self.matches_key(&c,&f.columns,&key,false)?.is_empty() &&
-                        self.matches_key(parent,&f.keys,&key,true)?.is_empty() { return Err(violation); }
-                }
+    /// Which changes of a row that is stored in `table` matter to foreign
+    /// keys, if any do.
+    pub(super) fn watch(&self, table: &Table, op: &str) -> Result<Option<Watch>,SqlError> {
+        let mut watch = Watch::default();
+        if op != "INSERT" {
+            for r in self.referring(table) {
+                if !table.settings.silent.contains(&(r.oid,true)) { watch.referenced.push(slots(table,&r.key.keys)?); }
             }
-            // A row that moved was checked in the partition it went to.
-            if let Some(row) = new.filter(|_| t.part.key.is_none()) {
-                for rule in &t.rules {
-                    if let Test::Foreign(f) = &rule.test {
-                        if t.settings.silent.contains(&(rule.oid,false)) { continue; }
-                        if let Some(prev) = old.as_ref().filter(|_| rule.valid || !fresh) {
-                            if same(&project(t,&f.columns,prev)?,&project(t,&f.columns,&row)?)? { continue; }
-                        }
-                        if let Some(mode) = f.mode {
-                            if self.timing.deferred(rule.oid,mode) {
-                                let key = project(t,&f.columns,&row)?;
-                                let on = Some(t.oid).filter(|_| old.is_none() || !key.iter().any(Value::is_null));
-                                self.timing.foreign(on,rule.oid,mode,false,key);
-                                continue;
-                            }
-                        }
-                        self.check_foreign(t,&row,f,&rule.name)?;
-                    }
+        }
+        if op != "DELETE" {
+            for rule in &table.rules {
+                if let Test::Foreign(f) = &rule.test {
+                    if !table.settings.silent.contains(&(rule.oid,false)) { watch.own.push(slots(table,&f.columns)?); }
                 }
             }
         }
+        Ok(if watch.referenced.is_empty() && watch.own.is_empty() { None } else { Some(watch) })
+    }
+
+    /// The foreign keys on both sides of a table, in the order of the names
+    /// that PostgreSQL gives their triggers: by the age of the constraint.
+    pub(super) fn known_keys(&self, oid: u32) -> Result<Known,SqlError> {
+        let table = self.trigger_table(oid)?.clone();
+        let mut incoming = Vec::new();
+        for r in self.referring(&table) {
+            if table.settings.silent.contains(&(r.oid,true)) { continue; }
+            let child = self.tables.get(&r.child).ok_or_else(no_transaction)?.clone();
+            let fires = |op: &str| self.objects.triggers.values()
+                .any(|(t,_)| !t.row && t.table_oid == child.oid && t.events.iter().any(|e| e == op));
+            let told = (fires("DELETE"),fires("UPDATE"));
+            incoming.push(Incoming { by:r,child,told });
+        }
+        incoming.sort_by_key(|i| i.by.oid);
+        let mut own = Vec::new();
+        for rule in &table.rules {
+            if let Test::Foreign(f) = &rule.test {
+                if !table.settings.silent.contains(&(rule.oid,false)) { own.push((rule.oid,rule.name.clone(),f.clone())); }
+            }
+        }
+        own.sort_by_key(|r| r.0);
+        Ok(Known { table,incoming,own })
+    }
+
+    /// Check the foreign keys for a changed row and run their actions, whose
+    /// own rows go to the end of the queue.
+    pub(super) fn check_edit(&mut self, queue: &mut settle::Queue, known: &Known, edit: &trigger::Edit) -> Result<(),SqlError> {
+        let t = &known.table;
+        if let Some(prev) = edit.old.as_ref().filter(|_| edit.at.is_none() || edit.new.is_some()) {
+            for r in &known.incoming { self.check_referenced(queue,t,r,prev,edit.new.as_deref())?; }
+        }
+        // A row that moved was checked in the partition it went to.
+        let Some((oid,tid)) = edit.at.filter(|_| t.part.key.is_none() && !known.own.is_empty()) else { return Ok(()); };
+        // One that was changed again has got another check for that.
+        let Some(row) = self.tx()?.get(oid,tid)?.map(|r| t.completed(r)) else { return Ok(()); };
+        for (rule,name,f) in &known.own {
+            if let Some(prev) = edit.old.as_ref().filter(|_| !edit.fresh) {
+                if same(&project(t,&f.columns,prev)?,&project(t,&f.columns,&row)?)? { continue; }
+            }
+            if let Some(mode) = f.mode {
+                if self.timing.deferred(*rule,mode) {
+                    let key = project(t,&f.columns,&row)?;
+                    let on = Some(t.oid).filter(|_| edit.old.is_none() || !key.iter().any(Value::is_null));
+                    self.timing.foreign(on,*rule,mode,false,key);
+                    continue;
+                }
+            }
+            self.check_foreign(t,&row,f,name)?;
+        }
+        Ok(())
+    }
+
+    /// What one foreign key that refers to `t` does about a row whose key
+    /// went, or became that of `new`.
+    fn check_referenced(&mut self, queue: &mut settle::Queue, t: &Table, r: &Incoming, prev: &Row, new: Option<&Row>) -> Result<(),SqlError> {
+        let (parent,f,c) = (&r.by.parent,&r.by.key,&r.child);
+        let key = project(t,&f.keys,prev)?;
+        if key.iter().any(Value::is_null) { return Ok(()); }
+        let next = match new { Some(row) => Some(project(t,&f.keys,row)?), None => None };
+        if let Some(next) = &next { if same(&key,next)? { return Ok(()); } }
+        let action = if next.is_some() { &f.update } else { &f.delete };
+        if matches!(action,Action::NoAction) {
+            if !self.matches_key(parent,&f.keys,&key,true)?.is_empty() { return Ok(()); }
+            if let Some(initial) = f.mode {
+                if self.timing.deferred(r.by.oid,initial) {
+                    self.timing.foreign(Some(t.oid),r.by.oid,initial,true,key);
+                    return Ok(());
+                }
+            }
+        }
+        if !matches!(action,Action::NoAction | Action::Restrict) {
+            self.act(queue,t,r,action,&key,next.as_ref())?;
+            // The default may be the key that went. As in PostgreSQL a row
+            // that a BEFORE trigger kept from the other actions stays.
+            if !matches!(action,Action::SetDefault(_)) || !self.matches_key(parent,&f.keys,&key,true)?.is_empty() { return Ok(()); }
+        }
+        if self.matches_key(c,&f.columns,&key,false)?.is_empty() { return Ok(()); }
+        Err(self.referenced(t,c,f,&r.by.rule,&key)?)
+    }
+
+    /// Run a CASCADE, SET NULL or SET DEFAULT. It is a statement of its own,
+    /// but shares the queue of the one that it belongs to.
+    fn act(&mut self, queue: &mut settle::Queue, t: &Table, r: &Incoming, action: &Action, key: &[Value], next: Option<&Row>) -> Result<(),SqlError> {
+        let (f,c) = (&r.by.key,&r.child);
+        let delete = matches!(action,Action::Cascade) && next.is_none();
+        let (op,told) = if delete { ("DELETE",r.told.0) } else { ("UPDATE",r.told.1) };
+        let columns = match action {
+            Action::SetNull(ids) | Action::SetDefault(ids) if !ids.is_empty() => ids.iter().map(|i| i.name.clone()).collect(),
+            _ => f.columns.clone(),
+        };
+        let written = if delete { None } else { Some(columns.as_slice()) };
+        // Statement triggers fire even if there is no row, and the first of
+        // them before the rows are looked for.
+        let mut rows = if told { Vec::new() } else { self.referrers(c,&f.columns,key,written)? };
+        if rows.is_empty() && !told { return Ok(()); }
+        let first = told && queue.begins(c.oid,op);
+        let mut rest = settle::Rest::default();
+        self.as_referencing_owner(c.oid,|db| db.writing(false,|db| {
+            let mut events = db.referential_events(c,op,&columns,first)?;
+            if told { rows = db.referrers(c,&f.columns,key,written)?; }
+            for (id,row) in std::mem::take(&mut rows) {
+                let mut changed = row.clone();
+                if !delete {
+                    for (n,i) in slots(c,&columns)?.into_iter().enumerate() {
+                        let col = c.columns.get(i).ok_or_else(no_transaction)?;
+                        let value = match action {
+                            Action::SetDefault(_) => eval(&Execution::new(db),&db.column_default(col)?,&[],&[])?,
+                            Action::Cascade => {
+                                let v = next.and_then(|r| r.get(n)).ok_or_else(no_transaction)?;
+                                let k = f.keys.get(n).ok_or_else(no_transaction)?;
+                                let ty = t.columns.get(t.required_column(k)?).ok_or_else(no_transaction)?.ty;
+                                types::cast_in(v,ty,col.ty,db.clock()?)?
+                            }
+                            _ => Value::Null,
+                        };
+                        *changed.get_mut(i).ok_or_else(no_transaction)? = value;
+                    }
+                }
+                events.write(db,Some(id),Some(row),if delete { None } else { Some(changed) })?;
+            }
+            db.rows_written();
+            rest = events.rest(db)?;
+            Ok(())
+        }))?;
+        self.enqueue(queue,rest,Some(c.oid));
         Ok(())
     }
 
@@ -823,6 +861,50 @@ impl Modes {
     }
 }
 
+/// A foreign key that refers to a table, with the table that has the key.
+pub(super) struct Incoming {
+    by: Referring,
+    child: Table,
+    /// Whether that one has statement triggers for a DELETE, and an UPDATE.
+    told: (bool,bool),
+}
+
+/// The foreign keys on both sides of a table.
+pub(super) struct Known {
+    table: Table,
+    incoming: Vec<Incoming>,
+    own: Vec<(u32,String,Foreign)>,
+}
+
+/// The columns of a table that foreign keys look at: those of each key that
+/// others refer to, and of each that refers to others.
+#[derive(Default)]
+pub(super) struct Watch {
+    referenced: Vec<Vec<usize>>,
+    own: Vec<Vec<usize>>,
+}
+
+impl Watch {
+    pub fn refers(&self) -> bool { !self.own.is_empty() }
+
+    /// Whether a change of a row has to be looked at for a key that others
+    /// refer to, and for one that refers to others. For `fresh` see
+    /// [`trigger::Edit`].
+    pub fn concerns(&self, old: Option<&Row>, new: Option<&Row>, fresh: bool) -> Result<(bool,bool),SqlError> {
+        let (Some(old),Some(new)) = (old,new) else { return Ok((old.is_some() && !self.referenced.is_empty(),new.is_some() && self.refers())); };
+        Ok((differs(&self.referenced,old,new)?,self.refers() && (fresh || differs(&self.own,old,new)?)))
+    }
+}
+
+/// Whether any of these keys is another in the new row.
+fn differs(keys: &[Vec<usize>], old: &Row, new: &Row) -> Result<bool,SqlError> {
+    for &i in keys.iter().flatten() {
+        let (Some(a),Some(b)) = (old.get(i),new.get(i)) else { return Err(no_transaction()); };
+        if !same(std::slice::from_ref(a),std::slice::from_ref(b))? { return Ok(true); }
+    }
+    Ok(false)
+}
+
 /// The checks that a transaction still has to make. They look at the rows as
 /// they are by then, so one that is not needed any more does no harm: a
 /// rollback to a savepoint or a passed `SET CONSTRAINTS` removes none.
@@ -832,10 +914,16 @@ struct Pending {
     constraints:BTreeMap<u32,bool>,
     // Parent removals and child writes need different diagnostics. Keep
     // keys instead of TIDs so later updates and repairs are visible.
-    foreign:BTreeMap<u32,Vec<(bool,Row)>>,
+    foreign:BTreeMap<u32,Vec<Kept>>,
+    /// How many keys have come to `foreign`.
+    count:u64,
     /// Unlike the checks, each of these has to fire exactly once.
     queue:constraint_triggers::Queue,
 }
+
+/// The key of a deferred check: its number in the order of the changes, and
+/// whether the row that had it was a parent.
+type Kept = (u64,bool,Row);
 
 /// The deferred constraints of a transaction, which the routines that a
 /// statement calls share with it.
@@ -924,7 +1012,9 @@ impl Timing {
         let mut state = self.state();
         if let Some(table) = table { state.queue.check(table,oid,initial); }
         state.constraints.insert(oid,initial);
-        state.foreign.entry(oid).or_default().push((parent,key));
+        let at = state.count;
+        state.count = at.saturating_add(1);
+        state.foreign.entry(oid).or_default().push((at,parent,key));
     }
 
     /// After the checks that were due have passed.
@@ -946,9 +1036,9 @@ impl Timing {
 
     /// Lend the keys of a foreign key. Its check may call functions, which
     /// can use the state themselves.
-    fn lend(&self,oid:u32) -> Vec<(bool,Row)> { self.state().foreign.remove(&oid).unwrap_or_default() }
+    fn lend(&self,oid:u32) -> Vec<Kept> { self.state().foreign.remove(&oid).unwrap_or_default() }
 
-    fn give_back(&self,oid:u32,mut keys:Vec<(bool,Row)>) {
+    fn give_back(&self,oid:u32,mut keys:Vec<Kept>) {
         if keys.is_empty() { return; }
         let mut state = self.state();
         if let Some(mut later) = state.foreign.remove(&oid) { keys.append(&mut later); }
@@ -960,6 +1050,7 @@ impl Timing {
         let mut state = self.state();
         state.constraints.clear();
         state.foreign.clear();
+        state.count = 0;
         state.queue = Default::default();
     }
 
@@ -1061,36 +1152,52 @@ impl Engine {
         Ok(())
     }
 
+    /// Make the checks that are due. Of several foreign keys that fail, the
+    /// one is named whose row changed first, as in PostgreSQL's queue.
     fn recheck_rows(&mut self,commit:bool) -> Result<(),SqlError> {
+        let mut lent = Vec::new();
         for oid in self.timing.due(commit) {
+            for t in self.tables.values() {
+                if let Some(x) = t.indexes.iter().find(|x|x.oid==oid) { x.validate_unique(self,t)?; }
+            }
             let keys = self.timing.lend(oid);
-            let result = self.recheck_one(oid,&keys);
-            self.timing.give_back(oid,keys);
-            result?;
+            if !keys.is_empty() { lent.push((oid,keys)); }
+        }
+        let result = self.recheck_keys(&lent);
+        for (oid,keys) in lent { self.timing.give_back(oid,keys); }
+        result
+    }
+
+    fn recheck_keys(&self,lent:&[(u32,Vec<Kept>)]) -> Result<(),SqlError> {
+        let mut rules = Vec::new();
+        for (oid,keys) in lent {
+            // A constraint that was dropped meanwhile has nothing to say.
+            let Some((t,r)) = self.tables.values().find_map(|t| t.rules.iter().find(|r| r.oid == *oid).map(|r| (t,r))) else { continue; };
+            let Test::Foreign(f) = &r.test else { continue; };
+            rules.push((t,r,f,self.tables.get(&f.parent).ok_or_else(no_transaction)?,keys));
+        }
+        let mut next: BTreeSet<(u64,usize,usize)> = rules.iter().enumerate().filter_map(|(n,r)| r.4.first().map(|k| (k.0,n,0))).collect();
+        while let Some((_,n,at)) = next.pop_first() {
+            self.check_cancel()?;
+            let Some((t,r,f,parent,keys)) = rules.get(n) else { continue; };
+            let Some((_,removed,key)) = keys.get(at) else { continue; };
+            let after = at.saturating_add(1);
+            if let Some(k) = keys.get(after) { next.insert((k.0,n,after)); }
+            self.recheck_key(t,r,f,parent,*removed,key)?;
         }
         Ok(())
     }
 
-    fn recheck_one(&self,oid:u32,keys:&[(bool,Row)]) -> Result<(),SqlError> {
-        for t in self.tables.values() {
-            if let Some(x) = t.indexes.iter().find(|x|x.oid==oid) {
-                x.validate_unique(self,t)?;
-            }
-            let Some(r) = t.rules.iter().find(|r|r.oid==oid) else { continue; };
-            let Test::Foreign(f) = &r.test else { continue; };
-            // NOT VALID may have pre-existing orphans. Only keys touched
-            // since the last check are pending.
-            let parent = self.tables.get(&f.parent).ok_or_else(no_transaction)?;
-            for (removed,key) in keys {
-                if key.iter().any(Value::is_null) {
-                    if !f.full || key.iter().all(Value::is_null) { continue; }
-                } else if !self.matches_key(parent,&f.keys,key,true)?.is_empty() { continue; }
-                let rows = self.matches_key(t,&f.columns,key,false)?;
-                if let Some(((oid,_),row)) = rows.first() {
-                    if *removed { return Err(self.referenced(parent,t,f,&r.name,key)?); }
-                    self.check_foreign(if *oid == t.oid { t } else { self.trigger_table(*oid)? },row,f,&r.name)?;
-                }
-            }
+    /// NOT VALID may have pre-existing orphans. Only keys touched since the
+    /// last check are pending.
+    fn recheck_key(&self,t:&Table,r:&Rule,f:&Foreign,parent:&Table,removed:bool,key:&Row) -> Result<(),SqlError> {
+        if key.iter().any(Value::is_null) {
+            if !f.full || key.iter().all(Value::is_null) { return Ok(()); }
+        } else if !self.matches_key(parent,&f.keys,key,true)?.is_empty() { return Ok(()); }
+        let rows = self.matches_key(t,&f.columns,key,false)?;
+        if let Some(((oid,_),row)) = rows.first() {
+            if removed { return Err(self.referenced(parent,t,f,&r.name,key)?); }
+            self.check_foreign(if *oid == t.oid { t } else { self.trigger_table(*oid)? },row,f,&r.name)?;
         }
         Ok(())
     }

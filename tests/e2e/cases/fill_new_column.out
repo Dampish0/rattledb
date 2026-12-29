@@ -1,0 +1,1402 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table fnc (id int primary key, k int, pad text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+create index fnc_k on fnc (k);
+--
+tag: CREATE INDEX
+
+=== #3 (line 4)
+insert into fnc select g, g % 10, 'p' || g from generate_series(1, 2000) g;
+--
+tag: INSERT 0 2000
+
+=== #4 (line 5)
+alter table fnc add c int;
+--
+tag: ALTER TABLE
+
+=== #5 (line 6)
+update fnc set c = 5;
+--
+tag: UPDATE 2000
+
+=== #6 (line 7)
+select c, count(*) from fnc group by c order by c;
+--
+columns: c (int4 23) | count (int8 20)
+row: 5 | 2000
+tag: SELECT 1
+
+=== #7 (line 8)
+select * from fnc where id in (1, 2000) order by id;
+--
+columns: id (int4 23) | k (int4 23) | pad (text 25) | c (int4 23)
+row: 1 | 1 | p1 | 5
+row: 2000 | 0 | p2000 | 5
+tag: SELECT 2
+
+=== #8 (line 9)
+select id, c from fnc where k = 3 order by id limit 2;
+--
+columns: id (int4 23) | c (int4 23)
+row: 3 | 5
+row: 13 | 5
+tag: SELECT 2
+
+=== #9 (line 10)
+select count(*), sum(c), min(c), max(c) from fnc where c = 5;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23)
+row: 2000 | 10000 | 5 | 5
+tag: SELECT 1
+
+=== #10 (line 12)
+select count(distinct xmin::text) from fnc;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #11 (line 14)
+update fnc set c = c + 1 where c is not null;
+--
+tag: UPDATE 2000
+
+=== #12 (line 15)
+update fnc set c = coalesce(c, 0) * 2;
+--
+tag: UPDATE 2000
+
+=== #13 (line 16)
+update fnc set c = null where c = 12;
+--
+tag: UPDATE 2000
+
+=== #14 (line 17)
+update fnc set c = 3 where c is null;
+--
+tag: UPDATE 2000
+
+=== #15 (line 18)
+update fnc set c = 4 where c is null;
+--
+tag: UPDATE 0
+
+=== #16 (line 19)
+select c, count(*) from fnc group by c order by c;
+--
+columns: c (int4 23) | count (int8 20)
+row: 3 | 2000
+tag: SELECT 1
+
+=== #17 (line 21)
+insert into fnc values (2001, 1, 'new', 9), (2002, 2, 'new', null);
+--
+tag: INSERT 0 2
+
+=== #18 (line 22)
+insert into fnc (id, k) values (2003, 3);
+--
+tag: INSERT 0 1
+
+=== #19 (line 23)
+update fnc set c = 1 where c is null;
+--
+tag: UPDATE 2
+
+=== #20 (line 24)
+select id, c from fnc where id > 1999 order by id;
+--
+columns: id (int4 23) | c (int4 23)
+row: 2000 | 3
+row: 2001 | 9
+row: 2002 | 1
+row: 2003 | 1
+tag: SELECT 4
+
+=== #21 (line 25)
+update fnc set c = c + 10;
+--
+tag: UPDATE 2003
+
+=== #22 (line 26)
+select c, count(*) from fnc group by c order by c;
+--
+columns: c (int4 23) | count (int8 20)
+row: 11 | 2
+row: 13 | 2000
+row: 19 | 1
+tag: SELECT 3
+
+=== #23 (line 27)
+update fnc set pad = 'single' where id = 7;
+--
+tag: UPDATE 1
+
+=== #24 (line 28)
+update fnc set c = 20 where c = 13;
+--
+tag: UPDATE 2000
+
+=== #25 (line 29)
+select id, pad, c from fnc where id in (6, 7, 2001, 2002) order by id;
+--
+columns: id (int4 23) | pad (text 25) | c (int4 23)
+row: 6 | p6 | 20
+row: 7 | single | 20
+row: 2001 | new | 19
+row: 2002 | new | 11
+tag: SELECT 4
+
+=== #26 (line 30)
+select count(*) from fnc a join fnc b on a.id = b.id where a.xmin = b.xmin and a.c is not distinct from b.c;
+--
+columns: count (int8 20)
+row: 2003
+tag: SELECT 1
+
+=== #27 (line 32)
+alter table fnc add t varchar(3), add n numeric(6,2), add s smallint, add b char(4), add a int[] default '{1}';
+--
+tag: ALTER TABLE
+
+=== #28 (line 33)
+update fnc set t = 'abc   ', n = 1.239, s = 7, b = 'x';
+--
+tag: UPDATE 2003
+
+=== #29 (line 34)
+select t, n, s, b, a, count(*) from fnc group by t, n, s, b, a order by 1;
+--
+columns: t (varchar 1043) | n (numeric 1700) | s (int2 21) | b (bpchar 1042) | a (? 1007) | count (int8 20)
+row: abc | 1.24 | 7 | "x   " | {1} | 2003
+tag: SELECT 1
+
+=== #30 (line 35)
+update fnc set t = 'abcd';
+--
+ERROR 22001 value too long for type character varying(3)
+
+=== #31 (line 36)
+update fnc set s = 40000;
+--
+ERROR 22003 smallint out of range
+
+=== #32 (line 37)
+update fnc set n = 99999;
+--
+ERROR 22003 numeric field overflow
+
+=== #33 (line 38)
+update fnc set n = 1 / 0;
+--
+ERROR 22012 division by zero
+
+=== #34 (line 39)
+update fnc set a = a || 2, t = null;
+--
+tag: UPDATE 2003
+
+=== #35 (line 40)
+update fnc set a[3] = 9;
+--
+tag: UPDATE 2003
+
+=== #36 (line 41)
+select t, n, s, b, a, count(*) from fnc group by t, n, s, b, a order by 1;
+--
+columns: t (varchar 1043) | n (numeric 1700) | s (int2 21) | b (bpchar 1042) | a (? 1007) | count (int8 20)
+row: NULL | 1.24 | 7 | "x   " | {1,2,9} | 2003
+tag: SELECT 1
+
+=== #37 (line 43)
+update fnc set k = k + 1 where id = 10;
+--
+tag: UPDATE 1
+
+=== #38 (line 44)
+delete from fnc where id = 11;
+--
+tag: DELETE 1
+
+=== #39 (line 45)
+select * from fnc where id between 9 and 12 order by id;
+--
+columns: id (int4 23) | k (int4 23) | pad (text 25) | c (int4 23) | t (varchar 1043) | n (numeric 1700) | s (int2 21) | b (bpchar 1042) | a (? 1007)
+row: 9 | 9 | p9 | 20 | NULL | 1.24 | 7 | "x   " | {1,2,9}
+row: 10 | 1 | p10 | 20 | NULL | 1.24 | 7 | "x   " | {1,2,9}
+row: 12 | 2 | p12 | 20 | NULL | 1.24 | 7 | "x   " | {1,2,9}
+tag: SELECT 3
+
+=== #40 (line 47)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #41 (line 48)
+alter table fnc add d int default 1;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #42 (line 49)
+update fnc set d = 2;
+--
+tag: UPDATE 2002
+transaction status: T
+
+=== #43 (line 50)
+select count(*) from fnc where d = 2 and xmin = pg_current_xact_id()::xid;
+--
+columns: count (int8 20)
+row: 2002
+tag: SELECT 1
+transaction status: T
+
+=== #44 (line 51)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #45 (line 52)
+update fnc set d = 3;
+--
+tag: UPDATE 2002
+transaction status: T
+
+=== #46 (line 53)
+select d, count(*) from fnc group by d;
+--
+columns: d (int4 23) | count (int8 20)
+row: 3 | 2002
+tag: SELECT 1
+transaction status: T
+
+=== #47 (line 54)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #48 (line 55)
+select d, count(*) from fnc group by d;
+--
+columns: d (int4 23) | count (int8 20)
+row: 2 | 2002
+tag: SELECT 1
+transaction status: T
+
+=== #49 (line 56)
+savepoint s2;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #50 (line 57)
+update fnc set d = 4 where id < 3;
+--
+tag: UPDATE 2
+transaction status: T
+
+=== #51 (line 58)
+update fnc set d = d + 10;
+--
+tag: UPDATE 2002
+transaction status: T
+
+=== #52 (line 59)
+select d, count(*) from fnc group by d order by d;
+--
+columns: d (int4 23) | count (int8 20)
+row: 12 | 2000
+row: 14 | 2
+tag: SELECT 2
+transaction status: T
+
+=== #53 (line 60)
+rollback to s2;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #54 (line 61)
+update fnc set d = d + 5;
+--
+tag: UPDATE 2002
+transaction status: T
+
+=== #55 (line 62)
+select d, count(*) from fnc group by d;
+--
+columns: d (int4 23) | count (int8 20)
+row: 7 | 2002
+tag: SELECT 1
+transaction status: T
+
+=== #56 (line 63)
+commit;
+--
+tag: COMMIT
+
+=== #57 (line 64)
+select d, count(*) from fnc group by d;
+--
+columns: d (int4 23) | count (int8 20)
+row: 7 | 2002
+tag: SELECT 1
+
+=== #58 (line 65)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #59 (line 66)
+update fnc set d = 8;
+--
+tag: UPDATE 2002
+transaction status: T
+
+=== #60 (line 67)
+select d, count(*) from fnc group by d;
+--
+columns: d (int4 23) | count (int8 20)
+row: 8 | 2002
+tag: SELECT 1
+transaction status: T
+
+=== #61 (line 68)
+rollback;
+--
+tag: ROLLBACK
+
+=== #62 (line 69)
+select d, count(*) from fnc group by d;
+--
+columns: d (int4 23) | count (int8 20)
+row: 7 | 2002
+tag: SELECT 1
+
+=== #63 (line 71)
+alter table fnc add w timestamptz, add v int;
+--
+tag: ALTER TABLE
+
+=== #64 (line 72)
+prepare fnc_p(int) as update fnc set v = $1;
+--
+tag: PREPARE
+
+=== #65 (line 73)
+execute fnc_p(6);
+--
+tag: UPDATE 2002
+
+=== #66 (line 74)
+execute fnc_p(7);
+--
+tag: UPDATE 2002
+
+=== #67 (line 75)
+prepare fnc_q(int) as select v from fnc where id = $1;
+--
+tag: PREPARE
+
+=== #68 (line 76)
+execute fnc_q(1);
+--
+columns: v (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #69 (line 77)
+execute fnc_p(8);
+--
+tag: UPDATE 2002
+
+=== #70 (line 78)
+execute fnc_q(1);
+--
+columns: v (int4 23)
+row: 8
+tag: SELECT 1
+
+=== #71 (line 79)
+update fnc set w = now();
+--
+tag: UPDATE 2002
+
+=== #72 (line 80)
+select count(distinct w), count(*) from fnc where w <= now();
+--
+columns: count (int8 20) | count (int8 20)
+row: 1 | 2002
+tag: SELECT 1
+
+=== #73 (line 82)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #74 (line 83)
+declare fnc_c cursor for select id, v from fnc order by id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #75 (line 84)
+fetch 2 from fnc_c;
+--
+columns: id (int4 23) | v (int4 23)
+row: 1 | 8
+row: 2 | 8
+tag: FETCH 2
+transaction status: T
+
+=== #76 (line 85)
+update fnc set v = 9;
+--
+tag: UPDATE 2002
+transaction status: T
+
+=== #77 (line 86)
+fetch 2 from fnc_c;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 8
+row: 4 | 8
+tag: FETCH 2
+transaction status: T
+
+=== #78 (line 87)
+update fnc set v = 10 where current of fnc_c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #79 (line 88)
+select v, count(*) from fnc group by v order by v;
+--
+columns: v (int4 23) | count (int8 20)
+row: 9 | 2001
+row: 10 | 1
+tag: SELECT 2
+transaction status: T
+
+=== #80 (line 89)
+rollback;
+--
+tag: ROLLBACK
+
+=== #81 (line 91)
+begin isolation level repeatable read;
+--
+tag: BEGIN
+transaction status: T
+
+=== #82 (line 92)
+update fnc set v = 11;
+--
+tag: UPDATE 2002
+transaction status: T
+
+=== #83 (line 93)
+select v, count(*) from fnc group by v;
+--
+columns: v (int4 23) | count (int8 20)
+row: 11 | 2002
+tag: SELECT 1
+transaction status: T
+
+=== #84 (line 94)
+commit;
+--
+tag: COMMIT
+
+=== #85 (line 95)
+begin isolation level serializable;
+--
+tag: BEGIN
+transaction status: T
+
+=== #86 (line 96)
+update fnc set v = 12;
+--
+tag: UPDATE 2002
+transaction status: T
+
+=== #87 (line 97)
+select v, count(*) from fnc group by v;
+--
+columns: v (int4 23) | count (int8 20)
+row: 12 | 2002
+tag: SELECT 1
+transaction status: T
+
+=== #88 (line 98)
+commit;
+--
+tag: COMMIT
+
+=== #89 (line 100)
+alter table fnc add e int constraint fnc_e check (e < 100), add f int not null default 0;
+--
+tag: ALTER TABLE
+
+=== #90 (line 101)
+update fnc set e = 100;
+--
+ERROR 23514 new row for relation "fnc" violates check constraint "fnc_e"
+
+=== #91 (line 102)
+update fnc set f = null;
+--
+ERROR 23502 null value in column "f" of relation "fnc" violates not-null constraint
+
+=== #92 (line 103)
+update fnc set e = 99, f = 1;
+--
+tag: UPDATE 2002
+
+=== #93 (line 104)
+alter table fnc add constraint fnc_ke check (k + e < 109);
+--
+tag: ALTER TABLE
+
+=== #94 (line 105)
+update fnc set e = 100;
+--
+ERROR 23514 new row for relation "fnc" violates check constraint "fnc_e"
+
+=== #95 (line 106)
+update fnc set e = 98;
+--
+tag: UPDATE 2002
+
+=== #96 (line 107)
+update fnc set e = 99;
+--
+tag: UPDATE 2002
+
+=== #97 (line 108)
+alter table fnc drop constraint fnc_ke;
+--
+tag: ALTER TABLE
+
+=== #98 (line 109)
+alter table fnc add constraint fnc_later check (id > 5) not valid;
+--
+tag: ALTER TABLE
+
+=== #99 (line 110)
+update fnc set e = 1;
+--
+ERROR 23514 new row for relation "fnc" violates check constraint "fnc_later"
+
+=== #100 (line 111)
+alter table fnc drop constraint fnc_later;
+--
+tag: ALTER TABLE
+
+=== #101 (line 112)
+select e, f, count(*) from fnc group by e, f;
+--
+columns: e (int4 23) | f (int4 23) | count (int8 20)
+row: 99 | 1 | 2002
+tag: SELECT 1
+
+=== #102 (line 114)
+alter table fnc add g int generated always as (k * 2) stored;
+--
+tag: ALTER TABLE
+
+=== #103 (line 115)
+alter table fnc add h int;
+--
+tag: ALTER TABLE
+
+=== #104 (line 116)
+update fnc set h = 1;
+--
+tag: UPDATE 2002
+
+=== #105 (line 117)
+alter table fnc add i int generated always as (h + 1) stored;
+--
+tag: ALTER TABLE
+
+=== #106 (line 118)
+update fnc set h = 2;
+--
+tag: UPDATE 2002
+
+=== #107 (line 119)
+select h, i, count(*) from fnc group by h, i;
+--
+columns: h (int4 23) | i (int4 23) | count (int8 20)
+row: 2 | 3 | 2002
+tag: SELECT 1
+
+=== #108 (line 120)
+alter table fnc drop i;
+--
+tag: ALTER TABLE
+
+=== #109 (line 122)
+alter table fnc add j int;
+--
+tag: ALTER TABLE
+
+=== #110 (line 123)
+create index fnc_j on fnc (j);
+--
+tag: CREATE INDEX
+
+=== #111 (line 124)
+update fnc set j = 1;
+--
+tag: UPDATE 2002
+
+=== #112 (line 125)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #113 (line 126)
+select count(*) from fnc where j = 1;
+--
+columns: count (int8 20)
+row: 2002
+tag: SELECT 1
+
+=== #114 (line 127)
+drop index fnc_j;
+--
+tag: DROP INDEX
+
+=== #115 (line 128)
+alter table fnc add l int;
+--
+tag: ALTER TABLE
+
+=== #116 (line 129)
+update fnc set l = 2;
+--
+tag: UPDATE 2002
+
+=== #117 (line 130)
+create index fnc_l on fnc (l) where l > 1;
+--
+tag: CREATE INDEX
+
+=== #118 (line 131)
+select count(*) from fnc where l = 2;
+--
+columns: count (int8 20)
+row: 2002
+tag: SELECT 1
+
+=== #119 (line 132)
+update fnc set l = 3;
+--
+tag: UPDATE 2002
+
+=== #120 (line 133)
+select count(*) from fnc where l = 3;
+--
+columns: count (int8 20)
+row: 2002
+tag: SELECT 1
+
+=== #121 (line 134)
+select count(*) from fnc where l = 2;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #122 (line 135)
+reset enable_seqscan;
+--
+tag: RESET
+
+=== #123 (line 137)
+update fnc set l = 4 where id < 3 returning id, l;
+--
+columns: id (int4 23) | l (int4 23)
+row: 1 | 4
+row: 2 | 4
+tag: UPDATE 2
+
+=== #124 (line 138)
+alter table fnc add m int;
+--
+tag: ALTER TABLE
+
+=== #125 (line 139)
+with u as (update fnc set m = 1 returning m) select count(*), (select count(m) from fnc) from u;
+--
+columns: count (int8 20) | count (int8 20)
+row: 2002 | 0
+tag: SELECT 1
+
+=== #126 (line 140)
+with u as (update fnc set m = 2) select m, count(*) from fnc group by m;
+--
+columns: m (int4 23) | count (int8 20)
+row: 1 | 2002
+tag: SELECT 1
+
+=== #127 (line 141)
+select m, count(*) from fnc group by m;
+--
+columns: m (int4 23) | count (int8 20)
+row: 2 | 2002
+tag: SELECT 1
+
+=== #128 (line 142)
+create table fnc_log (n int, m int);
+--
+tag: CREATE TABLE
+
+=== #129 (line 143)
+create function fnc_note() returns trigger language plpgsql as $$ begin insert into fnc_log select count(*), max(m) from fnc; return null; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #130 (line 144)
+create trigger fnc_after after update on fnc for each statement execute function fnc_note();
+--
+tag: CREATE TRIGGER
+
+=== #131 (line 145)
+update fnc set m = 3;
+--
+tag: UPDATE 2002
+
+=== #132 (line 146)
+select * from fnc_log;
+--
+columns: n (int4 23) | m (int4 23)
+row: 2002 | 3
+tag: SELECT 1
+
+=== #133 (line 147)
+drop trigger fnc_after on fnc;
+--
+tag: DROP TRIGGER
+
+=== #134 (line 148)
+create trigger fnc_after after update on fnc referencing old table as o new table as n for each statement execute function fnc_note();
+--
+tag: CREATE TRIGGER
+
+=== #135 (line 149)
+update fnc set m = 4;
+--
+tag: UPDATE 2002
+
+=== #136 (line 150)
+drop trigger fnc_after on fnc;
+--
+tag: DROP TRIGGER
+
+=== #137 (line 151)
+create function fnc_row() returns trigger language plpgsql as $$ begin new.m := new.id % 2; return new; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #138 (line 152)
+create trigger fnc_before before update on fnc for each row execute function fnc_row();
+--
+tag: CREATE TRIGGER
+
+=== #139 (line 153)
+update fnc set m = 5;
+--
+tag: UPDATE 2002
+
+=== #140 (line 154)
+drop trigger fnc_before on fnc;
+--
+tag: DROP TRIGGER
+
+=== #141 (line 155)
+select m, count(*) from fnc group by m order by m;
+--
+columns: m (int4 23) | count (int8 20)
+row: 0 | 1001
+row: 1 | 1001
+tag: SELECT 2
+
+=== #142 (line 156)
+select * from fnc_log;
+--
+columns: n (int4 23) | m (int4 23)
+row: 2002 | 3
+row: 2002 | 4
+tag: SELECT 2
+
+=== #143 (line 157)
+do $$ declare n int; begin update fnc set m = 6; get diagnostics n = row_count; raise notice '% rows, m is %', n, (select max(m) from fnc); update fnc set m = 7; end $$;
+--
+notice: NOTICE 00000 2002 rows, m is 6
+tag: DO
+
+=== #144 (line 158)
+create function fnc_fill(new int) returns bigint language plpgsql as $$ declare r record; n bigint; begin
+  for r in select m from fnc order by id loop update fnc set m = new; exit; end loop; get diagnostics n = row_count; return n; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #145 (line 160)
+select fnc_fill(8);
+--
+columns: fnc_fill (int8 20)
+row: 2002
+tag: SELECT 1
+
+=== #146 (line 161)
+select m, count(*) from fnc group by m;
+--
+columns: m (int4 23) | count (int8 20)
+row: 8 | 2002
+tag: SELECT 1
+
+=== #147 (line 163)
+create table fnc_parent (id int primary key);
+--
+tag: CREATE TABLE
+
+=== #148 (line 164)
+insert into fnc_parent values (1), (2);
+--
+tag: INSERT 0 2
+
+=== #149 (line 165)
+alter table fnc add o int references fnc_parent;
+--
+tag: ALTER TABLE
+
+=== #150 (line 166)
+update fnc set o = 1;
+--
+tag: UPDATE 2002
+
+=== #151 (line 167)
+update fnc set o = 3;
+--
+ERROR 23503 insert or update on table "fnc" violates foreign key constraint "fnc_o_fkey"
+
+=== #152 (line 168)
+delete from fnc_parent where id = 1;
+--
+ERROR 23503 update or delete on table "fnc_parent" violates foreign key constraint "fnc_o_fkey" on table "fnc"
+
+=== #153 (line 169)
+delete from fnc_parent where id = 2;
+--
+tag: DELETE 1
+
+=== #154 (line 170)
+create table fnc_child (id int references fnc);
+--
+tag: CREATE TABLE
+
+=== #155 (line 171)
+insert into fnc_child values (1);
+--
+tag: INSERT 0 1
+
+=== #156 (line 172)
+alter table fnc add p int;
+--
+tag: ALTER TABLE
+
+=== #157 (line 173)
+update fnc set p = 1;
+--
+tag: UPDATE 2002
+
+=== #158 (line 174)
+delete from fnc where id = 1;
+--
+ERROR 23503 update or delete on table "fnc" violates foreign key constraint "fnc_child_id_fkey" on table "fnc_child"
+
+=== #159 (line 175)
+delete from fnc where id = 2;
+--
+tag: DELETE 1
+
+=== #160 (line 177)
+create view fnc_view as select id, p from fnc where p = 1;
+--
+tag: CREATE VIEW
+
+=== #161 (line 178)
+update fnc_view set p = 2;
+--
+tag: UPDATE 2001
+
+=== #162 (line 179)
+select p, count(*) from fnc group by p;
+--
+columns: p (int4 23) | count (int8 20)
+row: 2 | 2001
+tag: SELECT 1
+
+=== #163 (line 180)
+merge into fnc using (values (1)) v on true when matched then update set p = 3;
+--
+tag: MERGE 2001
+
+=== #164 (line 181)
+select p, count(*) from fnc group by p;
+--
+columns: p (int4 23) | count (int8 20)
+row: 3 | 2001
+tag: SELECT 1
+
+=== #165 (line 182)
+create role fnc_role;
+--
+tag: CREATE ROLE
+
+=== #166 (line 183)
+grant select, update on fnc to fnc_role;
+--
+tag: GRANT
+
+=== #167 (line 184)
+create policy fnc_policy on fnc using (id % 2 = 0);
+--
+tag: CREATE POLICY
+
+=== #168 (line 185)
+alter table fnc enable row level security;
+--
+tag: ALTER TABLE
+
+=== #169 (line 186)
+set role fnc_role;
+--
+tag: SET
+
+=== #170 (line 187)
+update fnc set p = 4;
+--
+tag: UPDATE 1000
+
+=== #171 (line 188)
+select p, count(*) from fnc group by p;
+--
+columns: p (int4 23) | count (int8 20)
+row: 4 | 1000
+tag: SELECT 1
+
+=== #172 (line 189)
+reset role;
+--
+tag: RESET
+
+=== #173 (line 190)
+select p, count(*) from fnc group by p order by p;
+--
+columns: p (int4 23) | count (int8 20)
+row: 3 | 1001
+row: 4 | 1000
+tag: SELECT 2
+
+=== #174 (line 191)
+alter table fnc disable row level security;
+--
+tag: ALTER TABLE
+
+=== #175 (line 193)
+alter table fnc add q int;
+--
+tag: ALTER TABLE
+
+=== #176 (line 194)
+update fnc set q = 1;
+--
+tag: UPDATE 2001
+
+=== #177 (line 195)
+alter table fnc drop c, drop e;
+--
+tag: ALTER TABLE
+
+=== #178 (line 196)
+update fnc set q = q + 1;
+--
+tag: UPDATE 2001
+
+=== #179 (line 197)
+alter table fnc alter q type bigint;
+--
+tag: ALTER TABLE
+
+=== #180 (line 198)
+vacuum full fnc;
+--
+tag: VACUUM
+
+=== #181 (line 199)
+cluster fnc using fnc_pkey;
+--
+tag: CLUSTER
+
+=== #182 (line 200)
+analyze fnc;
+--
+tag: ANALYZE
+
+=== #183 (line 201)
+select n_distinct, null_frac from pg_stats where tablename = 'fnc' and attname = 'q';
+--
+columns: n_distinct (float4 700) | null_frac (float4 700)
+row: 1 | 0
+tag: SELECT 1
+
+=== #184 (line 202)
+select q, count(*) from fnc group by q;
+--
+columns: q (int8 20) | count (int8 20)
+row: 2 | 2001
+tag: SELECT 1
+
+=== #185 (line 203)
+alter table fnc rename q to qq;
+--
+tag: ALTER TABLE
+
+=== #186 (line 204)
+update fnc set qq = 5;
+--
+tag: UPDATE 2001
+
+=== #187 (line 205)
+select id, qq from fnc order by id desc limit 1;
+--
+columns: id (int4 23) | qq (int8 20)
+row: 2003 | 5
+tag: SELECT 1
+
+=== #188 (line 206)
+create table fnc_copy as select id, qq from fnc;
+--
+tag: SELECT 2001
+
+=== #189 (line 207)
+select qq, count(*) from fnc_copy group by qq;
+--
+columns: qq (int8 20) | count (int8 20)
+row: 5 | 2001
+tag: SELECT 1
+
+=== #190 (line 208)
+select attname, atthasmissing, attmissingval from pg_attribute where attrelid = 'fnc'::regclass and attname in ('qq', 'p') order by 1;
+--
+columns: attname (name 19) | atthasmissing (bool 16) | attmissingval (? 2277)
+row: p | f | NULL
+row: qq | f | NULL
+tag: SELECT 2
+
+=== #191 (line 210)
+create temp table fnc_temp as select g as id from generate_series(1, 2000) g;
+--
+tag: SELECT 2000
+
+=== #192 (line 211)
+alter table fnc_temp add c int;
+--
+tag: ALTER TABLE
+
+=== #193 (line 212)
+update fnc_temp set c = 1;
+--
+tag: UPDATE 2000
+
+=== #194 (line 213)
+select c, count(*) from fnc_temp group by c;
+--
+columns: c (int4 23) | count (int8 20)
+row: 1 | 2000
+tag: SELECT 1
+
+=== #195 (line 214)
+create table fnc_part (id int, k int) partition by range (id);
+--
+tag: CREATE TABLE
+
+=== #196 (line 215)
+create table fnc_part1 partition of fnc_part for values from (0) to (1001);
+--
+tag: CREATE TABLE
+
+=== #197 (line 216)
+create table fnc_part2 partition of fnc_part for values from (1001) to (3000);
+--
+tag: CREATE TABLE
+
+=== #198 (line 217)
+insert into fnc_part select g, g from generate_series(1, 2000) g;
+--
+tag: INSERT 0 2000
+
+=== #199 (line 218)
+alter table fnc_part add c int;
+--
+tag: ALTER TABLE
+
+=== #200 (line 219)
+update fnc_part set c = 1;
+--
+tag: UPDATE 2000
+
+=== #201 (line 220)
+update fnc_part1 set c = 2;
+--
+tag: UPDATE 1000
+
+=== #202 (line 221)
+select tableoid::regclass, c, count(*) from fnc_part group by 1, 2 order by 1, 2;
+--
+columns: tableoid (? 2205) | c (int4 23) | count (int8 20)
+row: fnc_part1 | 2 | 1000
+row: fnc_part2 | 1 | 1000
+tag: SELECT 2
+
+=== #203 (line 222)
+create table fnc_base (id int);
+--
+tag: CREATE TABLE
+
+=== #204 (line 223)
+create table fnc_heir () inherits (fnc_base);
+--
+tag: CREATE TABLE
+
+=== #205 (line 224)
+insert into fnc_base select g from generate_series(1, 2000) g;
+--
+tag: INSERT 0 2000
+
+=== #206 (line 225)
+insert into fnc_heir select g from generate_series(1, 2000) g;
+--
+tag: INSERT 0 2000
+
+=== #207 (line 226)
+alter table fnc_base add c int;
+--
+tag: ALTER TABLE
+
+=== #208 (line 227)
+update only fnc_base set c = 1;
+--
+tag: UPDATE 2000
+
+=== #209 (line 228)
+select tableoid::regclass, c, count(*) from fnc_base group by 1, 2 order by 1, 2;
+--
+columns: tableoid (? 2205) | c (int4 23) | count (int8 20)
+row: fnc_base | 1 | 2000
+row: fnc_heir | NULL | 2000
+tag: SELECT 2
+
+=== #210 (line 229)
+update fnc_base set c = 2;
+--
+tag: UPDATE 4000
+
+=== #211 (line 230)
+select tableoid::regclass, c, count(*) from fnc_base group by 1, 2 order by 1, 2;
+--
+columns: tableoid (? 2205) | c (int4 23) | count (int8 20)
+row: fnc_base | 2 | 2000
+row: fnc_heir | 2 | 2000
+tag: SELECT 2
+
+=== #212 (line 231)
+create domain fnc_domain as int check (value < 10);
+--
+tag: CREATE DOMAIN
+
+=== #213 (line 232)
+create type fnc_enum as enum ('a', 'b');
+--
+tag: CREATE TYPE
+
+=== #214 (line 233)
+create table fnc_types as select g as id from generate_series(1, 2000) g;
+--
+tag: SELECT 2000
+
+=== #215 (line 234)
+alter table fnc_types add d fnc_domain, add e fnc_enum, add j jsonb, add r int4range;
+--
+tag: ALTER TABLE
+
+=== #216 (line 235)
+update fnc_types set d = 11;
+--
+ERROR 23514 value for domain fnc_domain violates check constraint "fnc_domain_check"
+
+=== #217 (line 236)
+update fnc_types set d = 9;
+--
+tag: UPDATE 2000
+
+=== #218 (line 237)
+update fnc_types set e = 'b';
+--
+tag: UPDATE 2000
+
+=== #219 (line 238)
+update fnc_types set j = '{"a": 1}', r = '[1,5)';
+--
+tag: UPDATE 2000
+
+=== #220 (line 239)
+update fnc_types set j = j || '{"b": 2}';
+--
+tag: UPDATE 2000
+
+=== #221 (line 240)
+update fnc_types set j['c'] = '3';
+--
+tag: UPDATE 2000
+
+=== #222 (line 241)
+select d, e::text, j, r, count(*) from fnc_types group by d, e, j, r;
+--
+columns: d (int4 23) | e (text 25) | j (? 3802) | r (? 3904) | count (int8 20)
+row: 9 | b | "{\"a\": 1, \"b\": 2, \"c\": 3}" | [1,5) | 2000
+tag: SELECT 1
+
+=== #223 (line 242)
+update fnc_types set id = 0, j = null;
+--
+tag: UPDATE 2000
+
+=== #224 (line 243)
+select id, count(j), count(*) from fnc_types group by id;
+--
+columns: id (int4 23) | count (int8 20) | count (int8 20)
+row: 0 | 0 | 2000
+tag: SELECT 1
+
+=== #225 (line 245)
+drop table fnc_types, fnc_heir, fnc_base, fnc_part, fnc_temp, fnc_copy, fnc_child cascade;
+--
+tag: DROP TABLE
+
+=== #226 (line 246)
+drop view fnc_view;
+--
+tag: DROP VIEW
+
+=== #227 (line 247)
+drop table fnc, fnc_parent, fnc_log;
+--
+tag: DROP TABLE
+
+=== #228 (line 248)
+drop type fnc_enum;
+--
+tag: DROP TYPE
+
+=== #229 (line 249)
+drop domain fnc_domain;
+--
+tag: DROP DOMAIN
+
+=== #230 (line 250)
+drop function fnc_note, fnc_row, fnc_fill;
+--
+tag: DROP FUNCTION
+
+=== #231 (line 251)
+drop role fnc_role;
+--
+tag: DROP ROLE
+
+=== #232 (line 253)
+CREATE TABLE fnc_each (id int);
+--
+tag: CREATE TABLE
+
+=== #233 (line 254)
+INSERT INTO fnc_each SELECT g FROM generate_series(1, 3000) g;
+--
+tag: INSERT 0 3000
+
+=== #234 (line 255)
+CREATE SEQUENCE fnc_seq;
+--
+tag: CREATE SEQUENCE
+
+=== #235 (line 256)
+ALTER TABLE fnc_each ADD COLUMN r float8, ADD COLUMN n bigint, ADD COLUMN u uuid, ADD COLUMN w timestamptz, ADD COLUMN k int;
+--
+tag: ALTER TABLE
+
+=== #236 (line 257)
+UPDATE fnc_each SET r = random();
+--
+tag: UPDATE 3000
+
+=== #237 (line 258)
+UPDATE fnc_each SET n = nextval('fnc_seq');
+--
+tag: UPDATE 3000
+
+=== #238 (line 259)
+UPDATE fnc_each SET u = gen_random_uuid();
+--
+tag: UPDATE 3000
+
+=== #239 (line 260)
+UPDATE fnc_each SET w = clock_timestamp();
+--
+tag: UPDATE 3000
+
+=== #240 (line 261)
+SELECT count(DISTINCT r) > 2900, count(DISTINCT n), count(DISTINCT u), count(DISTINCT w) > 1 FROM fnc_each;
+--
+columns: ?column? (bool 16) | count (int8 20) | count (int8 20) | ?column? (bool 16)
+row: t | 3000 | 3000 | t
+tag: SELECT 1
+
+=== #241 (line 262)
+UPDATE fnc_each SET k = (random() * 1000)::int;
+--
+tag: UPDATE 3000
+
+=== #242 (line 263)
+SELECT count(DISTINCT k) > 500 FROM fnc_each;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #243 (line 264)
+DROP TABLE fnc_each;
+--
+tag: DROP TABLE
+
+=== #244 (line 265)
+DROP SEQUENCE fnc_seq;
+--
+tag: DROP SEQUENCE

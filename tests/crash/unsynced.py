@@ -5,8 +5,9 @@
 A killed server leaves all that it has written, synced or not, so a kill alone never shows an answer that came too
 early. Here the kernel hands every fdatasync of the server to this program (seccomp, x86-64 only). A sync of the log
 takes up to MS milliseconds, and this notes how far the log was written when it began. After each kill the log is cut
-off there. The sessions, and what is checked, are those of group.py. They run twice: with images of the tables, and
-without, when a transaction that changes definitions would hold up all others. RATTLED names the server.
+off there. The sessions, and what is checked, are those of group.py. They run three times: with images of the tables,
+without, when one transaction at a time writes, and with a table that leaves no room for images, when snapshots read
+the store. In the last two a transaction that changes definitions would hold up all others. RATTLED names the server.
 """
 import ctypes
 import fcntl
@@ -30,6 +31,8 @@ FDATASYNC, SECCOMP = 75, 317
 RECEIVE, SEND = 0xC0502100, 0xC0182101  # SECCOMP_IOCTL_NOTIF_RECV and _SEND
 CONTINUE = 1
 MOST = 40
+BALLAST = ("create table ballast(id int primary key, t text)",
+           "insert into ballast select i, repeat(md5(i::text), 8) from generate_series(1, 14000) i")
 LOST = []
 
 
@@ -56,9 +59,7 @@ class Server(reopen.Server):
     """Loses what was not synced when it is killed."""
 
     def start(self):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = reopen.free_port()
         self.lock, self.synced, self.dead = threading.Lock(), None, False
         ours, theirs = socket.socketpair()
         command = [reopen.BINARY, "--listen", f"127.0.0.1:{self.port}", "--data", self.data, *self.options()]
@@ -135,12 +136,12 @@ def main():
         print("skipped: only for x86-64")
         return
     reopen.Server = Server
-    for budget in (None, "0"):
+    for name, budget in (("with images:", None), ("without images:", "0"), ("without room:", str(1 << 20))):
         if budget:
-            os.environ["RATTLEDB_SNAPSHOT_BYTES"] = budget
+            os.environ["RATTLEDB_SNAPSHOT_BYTES"] = os.environ["RATTLEDB_SNAPSHOT_SCRATCH_BYTES"] = budget
         LOST.clear()
-        group.main(rounds, seconds, define=not budget, often=False)
-        print("without images:" if budget else "with images:", "bytes of log lost after each kill", LOST, flush=True)
+        group.main(rounds, seconds, define=not budget, more=BALLAST if name == "without room:" else ())
+        print(name, "bytes of log lost after each kill", LOST, flush=True)
         assert any(LOST), "nothing was ever lost, so this tests no more than a kill"
 
 

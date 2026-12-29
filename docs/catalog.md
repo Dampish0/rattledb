@@ -236,6 +236,7 @@ data comes after that of the first byte:
 |---:|---|
 | 1 | Foreign keys that `DISABLE TRIGGER ALL` turned off on this table: a u16 count of (u32 constraint OID, u8 1 on the referenced table, 0 on the referencing one). `ENABLE TRIGGER ALL` removes them |
 | 2 | Columns that older rows lack: a u32 length and an encoded row with the values of the last columns. A stored row that ends before them has these values there. The next change that writes all rows again removes it |
+| 4 | Which of those values an UPDATE put there ([dml.md](fills.md#the-same-value-in-a-new-column)): for each a u32 transaction ID, or 0 for one of ADD COLUMN. Rows that lack the column show the newest such ID among the columns that they lack as their `xmin`. Only with flag 2, and not all 0. The control file has the bit for fills from before the first such record on |
 
 Older servers refuse such a record with `XX001`.
 
@@ -367,7 +368,7 @@ the OIDs of range, multirange and subtype, then each range's flags and its two
 bounds as a row. 53 is [`xml`](xml.md): its length
 and text. 57 is `pg_lsn` and 58 `xid8`: the number in eight bytes, little
 endian. 59 is `pg_snapshot` and 60 `txid_snapshot`: a length, then the bytes
-of the type's binary format.
+of the type's binary format. 61 is a [packed long value](store.md#packed-values).
 A server from before a tag refuses a row that holds it.
 
 ## Query execution
@@ -385,9 +386,9 @@ The [operations views](backup.md) pg_stat_activity, pg_stat_replication,
 pg_stat_wal_receiver, pg_stat_archiver and pg_replication_slots take live samples. Their rows
 are independent of transaction snapshots. No new catalog record tags
 are required. The [WAL upgrade](wal.md) retains the legacy commit reader.
-krait.control is version 2 since the operations work; the first start
-upgrades it and earlier builds then refuse the directory (no downgrade,
-see [control file versions](wal.md#control-file-versions)).
+krait.control is version 3, or 4 once a feature is used; the first start
+upgrades an older one, and the builds that wrote it then refuse the directory
+(see [control file versions](wal.md#control-file-versions)).
 
 `pg_constraint` exposes PRIMARY KEY, UNIQUE, btree exclusion, CHECK and foreign keys,
 and the CHECKs and NOT NULL of domains. A domain's constraint has the OID

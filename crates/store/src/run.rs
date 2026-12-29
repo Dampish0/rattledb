@@ -4,6 +4,7 @@
 //! page is logged once and carries one undo record. A statement on the
 //! serialized path that gathers its rows writes them the same way.
 use super::*;
+use crate::images::{Making, Target};
 use crate::private::Change;
 use crate::recovery;
 use crate::txn::{heap, KeySource, Step};
@@ -37,6 +38,8 @@ pub struct Moved {
     each: BTreeMap<(u32, Tid), Tid>,
     /// Rows that went in together, in the order of their names.
     pub(crate) runs: Vec<Together>,
+    /// Indexes that have a new file with all that the set does to them.
+    pub(crate) laid: std::collections::BTreeSet<u32>,
 }
 
 #[derive(Clone)]
@@ -96,6 +99,7 @@ impl Records<'_> {
         let (start, end) = self.db.wal.append_at(&Record::new(self.tx.xid, prev, before.logical()))?;
         self.tx.last = end;
         self.tx.steps.push(Step::page(start, prev, before));
+        self.tx.told(self.state)?;
         self.logged = true;
         Ok(())
     }
@@ -112,7 +116,7 @@ impl Records<'_> {
 impl RunLog for Records<'_> {
     fn filled(&mut self, n: u32, slots: u16, used: &[u16], op: &PageOp) -> Result<u64, SqlError> {
         self.undo(n, slots, used)?;
-        let end = self.db.wal.append(&Record::new(0, 0, recovery::page_record(self.phys, n, op)))?;
+        let end = self.db.wal.append(&self.db.page_change(self.phys, n, op))?;
         self.state.dirty.entry((self.phys, n)).or_insert(end);
         Ok(end)
     }
@@ -120,7 +124,7 @@ impl RunLog for Records<'_> {
     fn added(&mut self, first: u32, parts: &[Part<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> {
         let mut pages = Vec::with_capacity(parts.len());
         let work: Vec<(u32, Part<'_>)> = (first..).zip(parts.iter().copied()).collect();
-        let all = build(self.tx.helpers, self.phys, &work, built);
+        let all = build(self.db.making(self.tx.helpers), self.phys, &work, built);
         for (n, made) in (first..).zip(all) {
             let (image, frame) = made?;
             let end = self.page(n, &frame)?;
@@ -133,20 +137,26 @@ impl RunLog for Records<'_> {
 /// A new page and its log record.
 pub(crate) type Built = Result<(Box<Page>, PageFrame), SqlError>;
 
-pub(crate) fn built(phys: u32, job: &(u32, Part<'_>)) -> Built {
+pub(crate) fn built(to: Target, job: &(u32, Part<'_>)) -> Built {
     let image = heap_page::filled(job.1)?;
-    let frame = PageFrame::new(phys, job.0, ops::IMAGE, image.as_slice())?;
+    let frame = to.frame(job.0, ops::IMAGE, &image)?;
     Ok((image, frame))
 }
 
-fn share<J, T>(phys: u32, jobs: &[J], make: fn(u32, &J) -> T, slots: &mut [Option<T>]) {
-    for (job, slot) in jobs.iter().zip(slots) { *slot = Some(make(phys, job)); }
+fn share<A: Copy, J, T>(to: A, jobs: &[J], make: fn(A, &J) -> T, slots: &mut [Option<T>]) {
+    for (job, slot) in jobs.iter().zip(slots) { *slot = Some(make(to, job)); }
 }
 
 /// Make new pages of a file, one for each job. Most of the work is their
-/// checksums, so up to `helpers` threads take a share each.
-pub(crate) fn build<J: Sync, T: Send>(helpers: usize, phys: u32, work: &[J], make: fn(u32, &J) -> T) -> Vec<T> {
-    let shares = helpers.min(work.len() / SHARE).saturating_add(1);
+/// checksums, and packing them, so the helpers take a share each.
+pub(crate) fn build<J: Sync, T: Send>(with: Making, file: u32, work: &[J], make: fn(Target, &J) -> T) -> Vec<T> {
+    divided(with.helpers, SHARE, Target { file, packs: with.packs }, work, make)
+}
+
+/// The same for any work, of which `least` jobs are worth another thread.
+/// All of them are told `to`.
+pub(crate) fn divided<A: Copy + Send, J: Sync, T: Send>(helpers: usize, least: usize, to: A, work: &[J], make: fn(A, &J) -> T) -> Vec<T> {
+    let shares = helpers.min(work.len() / least.max(1)).saturating_add(1);
     let size = work.len().div_ceil(shares).max(1);
     let mut made: Vec<Option<T>> = Vec::with_capacity(work.len());
     for _ in work { made.push(None); }
@@ -155,11 +165,11 @@ pub(crate) fn build<J: Sync, T: Send>(helpers: usize, phys: u32, work: &[J], mak
         let own = shares.next();
         for (jobs, slots) in shares {
             // What a thread that can't be had leaves out is done below.
-            let _ = std::thread::Builder::new().spawn_scoped(s, move || share(phys, jobs, make, slots));
+            let _ = std::thread::Builder::new().spawn_scoped(s, move || share(to, jobs, make, slots));
         }
-        if let Some((jobs, slots)) = own { share(phys, jobs, make, slots); }
+        if let Some((jobs, slots)) = own { share(to, jobs, make, slots); }
     });
-    work.iter().zip(made).map(|(job, slot)| slot.unwrap_or_else(|| make(phys, job))).collect()
+    work.iter().zip(made).map(|(job, slot)| slot.unwrap_or_else(|| make(to, job))).collect()
 }
 
 /// The run of new rows, with their pairs, that starts at `n` and ends before
@@ -232,11 +242,12 @@ impl Txn {
     pub(super) fn insert_run(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
         let xmin = self.row_xid()?;
         let mut tids = Vec::with_capacity(rows.len());
+        let number = self.last_fill(rel)?;
         let mut left = rows.into_iter();
         loop {
             let mut new = Vec::with_capacity(left.len().min(TOGETHER));
             let kept = self.private.kept.contains(&rel);
-            for row in left.by_ref().take(TOGETHER) { new.push(if kept { row } else { codec::restamp(&row, xmin)? }); }
+            for row in left.by_ref().take(TOGETHER) { new.push(codec::numbered(&if kept { row } else { codec::restamp(&row, xmin)? }, number)?); }
             if new.is_empty() { return Ok(tids); }
             let found = self.put_run(rel, &new)?;
             self.note_rows(rel, &found, new);
@@ -265,13 +276,13 @@ impl Txn {
         new.sort_by(|a, b| a.0.bytes().cmp(b.0.bytes()));
         let (phys, tree) = self.tree(rel)?;
         let new = Sorted::new(phys, tree.specification(), new)?;
-        self.pair_sorted(rel, new, Default::default(), true)
+        self.pair_sorted(rel, new, None, true)
     }
 
-    /// The same for pairs in the order of the index. `ready` has leaves for
-    /// them in case that it is written as a whole. Without `journal` the
+    /// The same for pairs in the order of the index. `ahead` has leaves for
+    /// them if it was to be written as a whole. Without `journal` the
     /// caller tells the image about them.
-    pub(crate) fn pair_sorted(&mut self, rel: u32, run: Sorted, ready: crate::index::ReadyLeaves, journal: bool)
+    pub(crate) fn pair_sorted(&mut self, rel: u32, run: Sorted, ahead: Option<crate::index::Ahead>, journal: bool)
         -> Result<bool, SqlError> {
         if !run.distinct { return Ok(false); }
         let (_, tree) = self.tree(rel)?;
@@ -280,25 +291,46 @@ impl Txn {
         // its last page is there, the index has none of them, and taking back
         // a missing pair is harmless.
         let few = run.pairs.len() / FEW;
-        let whole = run.pairs.len() >= BUILD && tree.room_to_fill(few)?.is_some();
+        let whole = run.pairs.len() >= BUILD && (ahead.is_some() || tree.room_to_fill(few)?.is_some());
         let db = self.shared()?;
         let mut left = run.pairs.as_slice();
+        let mut counts = Vec::with_capacity(run.parts.len());
         for Portion { count, undo, from } in run.parts {
             let (pairs, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
             left = rest;
             let mut s = db.lock()?;
             let prev = self.last;
-            let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: undo.clone() }))?;
+            let record = Record::new(self.xid, prev, Kind::Logical { payload: undo });
+            let (start, end) = db.wal.append_at(&record)?;
+            let Kind::Logical { payload: undo } = record.kind else { return Err(corrupt()); };
             self.last = end;
-            self.steps.push(Step::pairs(start, prev, Arc::new(undo), KeySource::Each(from)));
+            self.steps.push(Step::pairs(start, prev, Arc::new(undo), from));
+            self.told(&s)?;
             s.active = Some((self.xid, self.last));
-            if !whole && !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
+            if !whole && !crate::index::put_pairs(&db, &mut s, &tree, pairs, self.helpers)? { return Ok(false); }
+            counts.push(count);
         }
         if journal { self.note_pairs(rel, &run.pairs)?; }
         if whole {
             let mut s = db.lock()?;
             let helpers = self.helpers;
-            return tree.fill(&run.pairs, few, &mut crate::index::Building { db: &db, state: &mut s, helpers, ready, check: &mut || Ok(()) });
+            let mut ready = crate::index::ReadyLeaves::new();
+            if let Some(crate::index::Ahead { first, old, mut leaves, frames }) = ahead {
+                let building = crate::index::Building { db: &db, state: &mut s, helpers, ready: Default::default(), check: &mut || Ok(()) };
+                let mut pages = crate::index::Logging { building, frames: frames.into_iter() };
+                if tree.refill(first, &old, &mut leaves, &mut pages)? { return Ok(true); }
+                // Others have written to it. Some of the leaves may still be right.
+                for (made, frame) in leaves.into_iter().zip(pages.frames) { ready.push_back((made.block(), Ok((made.into_page(), frame)))); }
+            }
+            if tree.room_to_fill(few)?.is_some() {
+                return tree.fill(&run.pairs, few, &mut crate::index::Building { db: &db, state: &mut s, helpers, ready, check: &mut || Ok(()) });
+            }
+            let mut left = run.pairs.as_slice();
+            for count in counts {
+                let (pairs, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
+                left = rest;
+                if !crate::index::put_pairs(&db, &mut s, &tree, pairs, helpers)? { return Ok(false); }
+            }
         }
         Ok(true)
     }
@@ -313,14 +345,86 @@ pub(crate) struct Sorted {
     distinct: bool,
 }
 
+/// How many of these pairs one undo record takes.
+fn portion(left: &[NewPair]) -> usize {
+    let mut size = 0usize;
+    left.iter().take(TOGETHER).take_while(|p| {
+        size = size.saturating_add(p.bytes().len()).saturating_add(2);
+        size <= KEYS
+    }).count().max(1)
+}
+
 /// The pairs that one record has.
 struct Portion {
     count: usize,
     undo: Vec<u8>,
-    from: Vec<(Tid, Arc<Vec<Value>>)>,
+    from: KeySource,
+}
+
+impl Portion {
+    /// The same for rows that are somewhere else.
+    fn moved(self, find: &dyn Fn(Tid) -> Result<Tid, SqlError>) -> Result<KeySource, SqlError> {
+        Ok(match self.from {
+            KeySource::Rows(columns) => KeySource::Rows(columns),
+            KeySource::Each(all) => {
+                let mut new = Vec::with_capacity(all.len());
+                for (tid, values) in all { new.push((find(tid)?, values)); }
+                KeySource::Each(new)
+            }
+        })
+    }
 }
 
 impl Sorted {
+    /// Of pairs in order that have their undo records already.
+    pub(crate) fn of(made: Vec<crate::bulk::Placed>) -> Result<Sorted, SqlError> {
+        let mut pairs = Vec::with_capacity(made.iter().fold(0usize, |n, m| n.saturating_add(m.0.len())));
+        let mut parts = Vec::with_capacity(made.len());
+        for (some, undo, from) in made {
+            parts.push(Portion { count: some.len(), undo, from });
+            pairs.extend(some);
+        }
+        let distinct = btree::distinct(&pairs)?;
+        Ok(Sorted { pairs, parts, distinct })
+    }
+
+    /// The same pairs in the order of the index, if the addresses of their
+    /// rows don't rise as they were expected to.
+    pub(crate) fn again(self, phys: u32, spec: &btree::Spec, columns: &Arc<Vec<usize>>) -> Result<Sorted, SqlError> {
+        let mut pairs = self.pairs;
+        pairs.sort_by(|a, b| a.bytes().cmp(b.bytes()));
+        let mut parts = Vec::new();
+        let mut left = pairs.as_slice();
+        while !left.is_empty() {
+            let count = portion(left);
+            let (some, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
+            left = rest;
+            let undo = crate::index::run(phys, spec, some.iter().map(|p| p.bytes()))?;
+            parts.push(Portion { count, undo, from: KeySource::Rows(columns.clone()) });
+        }
+        let distinct = btree::distinct(&pairs)?;
+        Ok(Sorted { pairs, parts, distinct })
+    }
+
+    /// The same pairs for rows that are where `find` says, in the same order.
+    pub(crate) fn moved(self, phys: u32, spec: &btree::Spec, find: &dyn Fn(Tid) -> Result<Tid, SqlError>) -> Result<Sorted, SqlError> {
+        let mut pairs = Vec::with_capacity(self.pairs.len());
+        for pair in self.pairs {
+            let to = find(pair.parts()?.1)?;
+            pairs.push(pair.moved(to));
+        }
+        let mut parts = Vec::with_capacity(self.parts.len());
+        let mut left = pairs.as_slice();
+        for part in self.parts {
+            let count = part.count;
+            let (some, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
+            left = rest;
+            let undo = crate::index::run(phys, spec, some.iter().map(|p| p.bytes()))?;
+            parts.push(Portion { count, undo, from: part.moved(find)? });
+        }
+        Ok(Sorted { pairs, parts, distinct: self.distinct })
+    }
+
     pub(crate) fn new(phys: u32, spec: &btree::Spec, run: Vec<Pair>) -> Result<Sorted, SqlError> {
         let mut all = Vec::with_capacity(run.len());
         let mut from = Vec::with_capacity(run.len());
@@ -332,24 +436,15 @@ impl Sorted {
         let mut from = from.into_iter();
         let mut left = all.as_slice();
         while !left.is_empty() {
-            let mut size = 0usize;
-            let count = left.iter().take(TOGETHER).take_while(|p| {
-                size = size.saturating_add(p.bytes().len()).saturating_add(2);
-                size <= KEYS
-            }).count().max(1);
+            let count = portion(left);
             let (some, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
             left = rest;
             let undo = crate::index::run(phys, spec, some.iter().map(|p| p.bytes()))?;
-            parts.push(Portion { count, undo, from: from.by_ref().take(count).collect() });
+            parts.push(Portion { count, undo, from: KeySource::Each(from.by_ref().take(count).collect()) });
         }
         let distinct = btree::distinct(&all)?;
         Ok(Sorted { pairs: all, parts, distinct })
     }
 
     pub(crate) fn pairs(&self) -> &[NewPair] { &self.pairs }
-
-    /// The pairs with where their rows are.
-    pub(crate) fn apart(self) -> impl Iterator<Item = Pair> {
-        self.pairs.into_iter().zip(self.parts.into_iter().flat_map(|p| p.from)).map(|(p, (tid, values))| (p, tid, values))
-    }
 }

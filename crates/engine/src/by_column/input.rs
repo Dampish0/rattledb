@@ -284,13 +284,15 @@ impl<'b> Input<'b> {
         };
         let length = |bytes,x: &'b Bound| {
             if !matches!(x.ty,Type::Text | Type::Varchar) { return None; }
+            // It may be known without the texts.
+            if let Some(n) = slot(x,width) { return Some(Input::Slot(n.saturating_add(if bytes { store::BYTES } else { store::LETTERS }))); }
             Some(Input::Length(bytes,Box::new(Input::of(engine,x,outer,width,depth)?)))
         };
         match &b.kind {
             Kind::Cast { operand, .. } if b.ty == Type::Float8 && number(operand.ty) =>
                 Some(Input::Real(Box::new(Input::of(engine,operand,outer,width,depth)?))),
             Kind::Func(bind::Func::Length,args) => length(false,args.first()?),
-            Kind::Cast { operand, truncate: None } if widens(operand.ty,b.ty) => Input::of(engine,operand,outer,width,depth),
+            Kind::Cast { operand, truncate: None, .. } if widens(operand.ty,b.ty) => Input::of(engine,operand,outer,width,depth),
             Kind::Arith(op,x,y) if number(b.ty) && number(x.ty) && number(y.ty) => two(match op {
                 types::ArithmeticOp::Add => Math::Add,
                 types::ArithmeticOp::Sub => Math::Sub,
@@ -329,7 +331,7 @@ impl<'b> Input<'b> {
     /// where another branch has one. Together they have all values.
     pub fn apart(engine: &Execution, b: &'b Bound, outer: &[Value], width: usize, depth: usize) -> Option<Vec<Input<'b>>> {
         let mut b = b;
-        while let Kind::Cast { operand, truncate: None } = &b.kind { if widens(operand.ty,b.ty) { b = operand; } else { return None; } }
+        while let Kind::Cast { operand, truncate: None, .. } = &b.kind { if widens(operand.ty,b.ty) { b = operand; } else { return None; } }
         let count = Input::branches(engine,b,outer,width,depth)?.len();
         let mut out = Vec::with_capacity(count);
         for n in 0..count {

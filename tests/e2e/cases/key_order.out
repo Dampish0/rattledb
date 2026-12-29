@@ -1,0 +1,1670 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 4)
+CREATE FUNCTION kor_say() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE o text; n text; BEGIN IF tg_level = 'ROW' THEN IF tg_op <> 'INSERT' THEN o = to_jsonb(old)::text; END IF; IF tg_op <> 'DELETE' THEN n = to_jsonb(new)::text; END IF; END IF; RAISE NOTICE '% % % % % old % new % depth %', tg_table_name, tg_name, tg_when, tg_op, tg_level, o, n, pg_trigger_depth(); IF tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #2 (line 6)
+CREATE TABLE kor_p (a int PRIMARY KEY, b int UNIQUE, c int UNIQUE, UNIQUE (a, b));
+--
+tag: CREATE TABLE
+
+=== #3 (line 7)
+CREATE TABLE kor_check_first (a int REFERENCES kor_p, b int REFERENCES kor_p(b) ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #4 (line 8)
+CREATE TABLE kor_check_last (b int REFERENCES kor_p(b) ON DELETE CASCADE, a int REFERENCES kor_p);
+--
+tag: CREATE TABLE
+
+=== #5 (line 9)
+INSERT INTO kor_p SELECT i, i, i FROM generate_series(1,5) i;
+--
+tag: INSERT 0 5
+
+=== #6 (line 10)
+INSERT INTO kor_check_first VALUES (1,1);
+--
+tag: INSERT 0 1
+
+=== #7 (line 11)
+INSERT INTO kor_check_last VALUES (2,2);
+--
+tag: INSERT 0 1
+
+=== #8 (line 12)
+DELETE FROM kor_p WHERE a = 1;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_check_first_a_fkey" on table "kor_check_first"
+
+=== #9 (line 13)
+DELETE FROM kor_p WHERE a = 2;
+--
+tag: DELETE 1
+
+=== #10 (line 14)
+SELECT * FROM kor_p ORDER BY a;
+--
+columns: a (int4 23) | b (int4 23) | c (int4 23)
+row: 1 | 1 | 1
+row: 3 | 3 | 3
+row: 4 | 4 | 4
+row: 5 | 5 | 5
+tag: SELECT 4
+
+=== #11 (line 15)
+SELECT * FROM kor_check_first ORDER BY a;
+--
+columns: a (int4 23) | b (int4 23)
+row: 1 | 1
+tag: SELECT 1
+
+=== #12 (line 16)
+SELECT * FROM kor_check_last ORDER BY a;
+--
+columns: b (int4 23) | a (int4 23)
+tag: SELECT 0
+
+=== #13 (line 17)
+DROP TABLE kor_check_first, kor_check_last;
+--
+tag: DROP TABLE
+
+=== #14 (line 19)
+CREATE TABLE kor_null (a int REFERENCES kor_p, b int, FOREIGN KEY (a, b) REFERENCES kor_p (a, b) ON DELETE SET NULL (a));
+--
+tag: CREATE TABLE
+
+=== #15 (line 20)
+CREATE TABLE kor_null_last (a int, b int, FOREIGN KEY (a, b) REFERENCES kor_p (a, b) ON DELETE SET NULL (a), FOREIGN KEY (a) REFERENCES kor_p);
+--
+tag: CREATE TABLE
+
+=== #16 (line 21)
+CREATE TABLE kor_default (a int DEFAULT 5 REFERENCES kor_p ON DELETE RESTRICT, b int DEFAULT 5, FOREIGN KEY (a, b) REFERENCES kor_p (a, b) ON DELETE SET DEFAULT);
+--
+tag: CREATE TABLE
+
+=== #17 (line 22)
+CREATE TABLE kor_default_last (a int DEFAULT 5, b int DEFAULT 5, FOREIGN KEY (a, b) REFERENCES kor_p (a, b) ON DELETE SET DEFAULT, FOREIGN KEY (a) REFERENCES kor_p ON DELETE RESTRICT);
+--
+tag: CREATE TABLE
+
+=== #18 (line 23)
+INSERT INTO kor_null VALUES (1,1);
+--
+tag: INSERT 0 1
+
+=== #19 (line 24)
+DELETE FROM kor_p WHERE a = 1;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_null_a_fkey" on table "kor_null"
+
+=== #20 (line 25)
+DELETE FROM kor_null;
+--
+tag: DELETE 1
+
+=== #21 (line 26)
+INSERT INTO kor_null_last VALUES (1,1);
+--
+tag: INSERT 0 1
+
+=== #22 (line 27)
+DELETE FROM kor_p WHERE a = 1;
+--
+tag: DELETE 1
+
+=== #23 (line 28)
+SELECT * FROM kor_null_last;
+--
+columns: a (int4 23) | b (int4 23)
+row: NULL | 1
+tag: SELECT 1
+
+=== #24 (line 29)
+DELETE FROM kor_null_last;
+--
+tag: DELETE 1
+
+=== #25 (line 30)
+INSERT INTO kor_default VALUES (3,3);
+--
+tag: INSERT 0 1
+
+=== #26 (line 31)
+DELETE FROM kor_p WHERE a = 3;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_default_a_fkey" on table "kor_default"
+
+=== #27 (line 32)
+DELETE FROM kor_default;
+--
+tag: DELETE 1
+
+=== #28 (line 33)
+INSERT INTO kor_default_last VALUES (3,3);
+--
+tag: INSERT 0 1
+
+=== #29 (line 34)
+DELETE FROM kor_p WHERE a = 3;
+--
+tag: DELETE 1
+
+=== #30 (line 35)
+SELECT * FROM kor_default_last;
+--
+columns: a (int4 23) | b (int4 23)
+row: 5 | 5
+tag: SELECT 1
+
+=== #31 (line 36)
+DELETE FROM kor_default_last;
+--
+tag: DELETE 1
+
+=== #32 (line 37)
+DROP TABLE kor_null, kor_null_last, kor_default, kor_default_last;
+--
+tag: DROP TABLE
+
+=== #33 (line 40)
+TRUNCATE kor_p CASCADE;
+--
+tag: TRUNCATE TABLE
+
+=== #34 (line 41)
+INSERT INTO kor_p SELECT i, i, i FROM generate_series(1,5) i;
+--
+tag: INSERT 0 5
+
+=== #35 (line 42)
+CREATE TABLE kor_two (a int, b int, c int);
+--
+tag: CREATE TABLE
+
+=== #36 (line 43)
+ALTER TABLE kor_two ADD CONSTRAINT z FOREIGN KEY (a) REFERENCES kor_p;
+--
+tag: ALTER TABLE
+
+=== #37 (line 44)
+ALTER TABLE kor_two ADD CONSTRAINT m FOREIGN KEY (c) REFERENCES kor_p(c);
+--
+tag: ALTER TABLE
+
+=== #38 (line 45)
+ALTER TABLE kor_two ADD CONSTRAINT a FOREIGN KEY (b) REFERENCES kor_p(b);
+--
+tag: ALTER TABLE
+
+=== #39 (line 46)
+CREATE TABLE kor_another (a int REFERENCES kor_p);
+--
+tag: CREATE TABLE
+
+=== #40 (line 47)
+INSERT INTO kor_two VALUES (1,1,1),(2,2,2);
+--
+tag: INSERT 0 2
+
+=== #41 (line 48)
+INSERT INTO kor_another VALUES (1),(3);
+--
+tag: INSERT 0 2
+
+=== #42 (line 49)
+DELETE FROM kor_p WHERE a = 1;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "z" on table "kor_two"
+
+=== #43 (line 50)
+DELETE FROM kor_p WHERE a = 3;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_another_a_fkey" on table "kor_another"
+
+=== #44 (line 51)
+UPDATE kor_p SET a = a + 10, b = b + 10, c = c + 10 WHERE a = 2;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "z" on table "kor_two"
+
+=== #45 (line 52)
+UPDATE kor_p SET b = b + 10, c = c + 10 WHERE a = 2;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "m" on table "kor_two"
+
+=== #46 (line 53)
+INSERT INTO kor_two VALUES (99,98,97);
+--
+ERROR 23503 insert or update on table "kor_two" violates foreign key constraint "z"
+
+=== #47 (line 54)
+INSERT INTO kor_two VALUES (1,98,97);
+--
+ERROR 23503 insert or update on table "kor_two" violates foreign key constraint "m"
+
+=== #48 (line 55)
+INSERT INTO kor_two VALUES (1,98,1),(99,1,1);
+--
+ERROR 23503 insert or update on table "kor_two" violates foreign key constraint "a"
+
+=== #49 (line 56)
+UPDATE kor_two SET a = 99, b = 98, c = 97;
+--
+ERROR 23503 insert or update on table "kor_two" violates foreign key constraint "z"
+
+=== #50 (line 57)
+DROP TABLE kor_two, kor_another;
+--
+tag: DROP TABLE
+
+=== #51 (line 59)
+CREATE TABLE kor_mid (id int PRIMARY KEY, a int REFERENCES kor_p ON DELETE CASCADE ON UPDATE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #52 (line 60)
+CREATE TABLE kor_leaf (id int PRIMARY KEY, mid int REFERENCES kor_mid);
+--
+tag: CREATE TABLE
+
+=== #53 (line 61)
+INSERT INTO kor_mid VALUES (10,1),(20,2);
+--
+tag: INSERT 0 2
+
+=== #54 (line 62)
+INSERT INTO kor_leaf VALUES (100,10);
+--
+tag: INSERT 0 1
+
+=== #55 (line 63)
+DELETE FROM kor_p WHERE a = 1;
+--
+ERROR 23503 update or delete on table "kor_mid" violates foreign key constraint "kor_leaf_mid_fkey" on table "kor_leaf"
+
+=== #56 (line 64)
+DELETE FROM kor_p WHERE a IN (1,2);
+--
+ERROR 23503 update or delete on table "kor_mid" violates foreign key constraint "kor_leaf_mid_fkey" on table "kor_leaf"
+
+=== #57 (line 65)
+DELETE FROM kor_p WHERE a = 2;
+--
+tag: DELETE 1
+
+=== #58 (line 66)
+SELECT * FROM kor_mid ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23)
+row: 10 | 1
+tag: SELECT 1
+
+=== #59 (line 68)
+ALTER TABLE kor_leaf ADD a int REFERENCES kor_p ON DELETE CASCADE;
+--
+tag: ALTER TABLE
+
+=== #60 (line 69)
+UPDATE kor_leaf SET a = 1;
+--
+tag: UPDATE 1
+
+=== #61 (line 70)
+DELETE FROM kor_p WHERE a = 1;
+--
+tag: DELETE 1
+
+=== #62 (line 71)
+SELECT count(*) FROM kor_mid;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #63 (line 72)
+SELECT count(*) FROM kor_leaf;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #64 (line 73)
+DROP TABLE kor_leaf, kor_mid;
+--
+tag: DROP TABLE
+
+=== #65 (line 75)
+TRUNCATE kor_p;
+--
+tag: TRUNCATE TABLE
+
+=== #66 (line 76)
+INSERT INTO kor_p SELECT i, i, i FROM generate_series(1,6) i;
+--
+tag: INSERT 0 6
+
+=== #67 (line 77)
+CREATE TABLE kor_mid (id int PRIMARY KEY, a int REFERENCES kor_p ON DELETE CASCADE ON UPDATE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #68 (line 78)
+CREATE TABLE kor_leaf (id int PRIMARY KEY, mid int REFERENCES kor_mid ON DELETE CASCADE ON UPDATE CASCADE, a int REFERENCES kor_p ON DELETE SET NULL ON UPDATE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #69 (line 79)
+CREATE TRIGGER say_before BEFORE INSERT OR UPDATE OR DELETE ON kor_p FOR EACH ROW EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #70 (line 80)
+CREATE TRIGGER say_after AFTER INSERT OR UPDATE OR DELETE ON kor_p FOR EACH ROW EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #71 (line 81)
+CREATE TRIGGER "A_after" AFTER INSERT OR UPDATE OR DELETE ON kor_p FOR EACH ROW EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #72 (line 82)
+CREATE TRIGGER say_begin BEFORE INSERT OR UPDATE OR DELETE ON kor_p FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #73 (line 83)
+CREATE TRIGGER say_end AFTER INSERT OR UPDATE OR DELETE ON kor_p FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #74 (line 84)
+CREATE TRIGGER say_before BEFORE UPDATE OR DELETE ON kor_mid FOR EACH ROW EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #75 (line 85)
+CREATE TRIGGER say_after AFTER UPDATE OR DELETE ON kor_mid FOR EACH ROW EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #76 (line 86)
+CREATE TRIGGER "A_after" AFTER UPDATE OR DELETE ON kor_mid FOR EACH ROW EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #77 (line 87)
+CREATE TRIGGER say_begin BEFORE UPDATE OR DELETE ON kor_mid FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #78 (line 88)
+CREATE TRIGGER say_end AFTER UPDATE OR DELETE ON kor_mid FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #79 (line 89)
+CREATE TRIGGER say_before BEFORE UPDATE OR DELETE ON kor_leaf FOR EACH ROW EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #80 (line 90)
+CREATE TRIGGER say_after AFTER UPDATE OR DELETE ON kor_leaf FOR EACH ROW EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #81 (line 91)
+CREATE TRIGGER say_begin BEFORE UPDATE OR DELETE ON kor_leaf FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #82 (line 92)
+CREATE TRIGGER say_end AFTER UPDATE OR DELETE ON kor_leaf FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #83 (line 93)
+INSERT INTO kor_mid VALUES (10,1),(20,2),(30,3);
+--
+tag: INSERT 0 3
+
+=== #84 (line 94)
+INSERT INTO kor_leaf VALUES (100,10,1),(200,20,2),(300,30,1);
+--
+tag: INSERT 0 3
+
+=== #85 (line 95)
+DELETE FROM kor_p WHERE a <= 2;
+--
+notice: NOTICE 00000 kor_p say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_p say_before BEFORE DELETE ROW old {"a": 1, "b": 1, "c": 1} new <NULL> depth 1
+notice: NOTICE 00000 kor_p say_before BEFORE DELETE ROW old {"a": 2, "b": 2, "c": 2} new <NULL> depth 1
+notice: NOTICE 00000 kor_p A_after AFTER DELETE ROW old {"a": 1, "b": 1, "c": 1} new <NULL> depth 1
+notice: NOTICE 00000 kor_mid say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_mid say_before BEFORE DELETE ROW old {"a": 1, "id": 10} new <NULL> depth 2
+notice: NOTICE 00000 kor_leaf say_begin BEFORE UPDATE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_leaf say_before BEFORE UPDATE ROW old {"a": 1, "id": 100, "mid": 10} new {"a": null, "id": 100, "mid": 10} depth 2
+notice: NOTICE 00000 kor_leaf say_before BEFORE UPDATE ROW old {"a": 1, "id": 300, "mid": 30} new {"a": null, "id": 300, "mid": 30} depth 2
+notice: NOTICE 00000 kor_p say_after AFTER DELETE ROW old {"a": 1, "b": 1, "c": 1} new <NULL> depth 1
+notice: NOTICE 00000 kor_p A_after AFTER DELETE ROW old {"a": 2, "b": 2, "c": 2} new <NULL> depth 1
+notice: NOTICE 00000 kor_mid say_before BEFORE DELETE ROW old {"a": 2, "id": 20} new <NULL> depth 2
+notice: NOTICE 00000 kor_leaf say_before BEFORE UPDATE ROW old {"a": 2, "id": 200, "mid": 20} new {"a": null, "id": 200, "mid": 20} depth 2
+notice: NOTICE 00000 kor_p say_after AFTER DELETE ROW old {"a": 2, "b": 2, "c": 2} new <NULL> depth 1
+notice: NOTICE 00000 kor_p say_end AFTER DELETE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_mid A_after AFTER DELETE ROW old {"a": 1, "id": 10} new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_leaf say_before BEFORE DELETE ROW old {"a": null, "id": 100, "mid": 10} new <NULL> depth 2
+notice: NOTICE 00000 kor_mid say_after AFTER DELETE ROW old {"a": 1, "id": 10} new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_after AFTER UPDATE ROW old {"a": 1, "id": 100, "mid": 10} new {"a": null, "id": 100, "mid": 10} depth 1
+notice: NOTICE 00000 kor_leaf say_after AFTER UPDATE ROW old {"a": 1, "id": 300, "mid": 30} new {"a": null, "id": 300, "mid": 30} depth 1
+notice: NOTICE 00000 kor_mid A_after AFTER DELETE ROW old {"a": 2, "id": 20} new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_before BEFORE DELETE ROW old {"a": null, "id": 200, "mid": 20} new <NULL> depth 2
+notice: NOTICE 00000 kor_mid say_after AFTER DELETE ROW old {"a": 2, "id": 20} new <NULL> depth 1
+notice: NOTICE 00000 kor_mid say_end AFTER DELETE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_after AFTER UPDATE ROW old {"a": 2, "id": 200, "mid": 20} new {"a": null, "id": 200, "mid": 20} depth 1
+notice: NOTICE 00000 kor_leaf say_end AFTER UPDATE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_after AFTER DELETE ROW old {"a": null, "id": 100, "mid": 10} new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_after AFTER DELETE ROW old {"a": null, "id": 200, "mid": 20} new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_end AFTER DELETE STATEMENT old <NULL> new <NULL> depth 1
+tag: DELETE 2
+
+=== #86 (line 96)
+SELECT * FROM kor_leaf ORDER BY id;
+--
+columns: id (int4 23) | mid (int4 23) | a (int4 23)
+row: 300 | 30 | NULL
+tag: SELECT 1
+
+=== #87 (line 97)
+UPDATE kor_p SET a = a + 10, b = 0 WHERE a = 3;
+--
+notice: NOTICE 00000 kor_p say_begin BEFORE UPDATE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_p say_before BEFORE UPDATE ROW old {"a": 3, "b": 3, "c": 3} new {"a": 13, "b": 0, "c": 3} depth 1
+notice: NOTICE 00000 kor_p A_after AFTER UPDATE ROW old {"a": 3, "b": 3, "c": 3} new {"a": 13, "b": 0, "c": 3} depth 1
+notice: NOTICE 00000 kor_mid say_begin BEFORE UPDATE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_mid say_before BEFORE UPDATE ROW old {"a": 3, "id": 30} new {"a": 13, "id": 30} depth 2
+notice: NOTICE 00000 kor_leaf say_begin BEFORE UPDATE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_p say_after AFTER UPDATE ROW old {"a": 3, "b": 3, "c": 3} new {"a": 13, "b": 0, "c": 3} depth 1
+notice: NOTICE 00000 kor_p say_end AFTER UPDATE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_mid A_after AFTER UPDATE ROW old {"a": 3, "id": 30} new {"a": 13, "id": 30} depth 1
+notice: NOTICE 00000 kor_mid say_after AFTER UPDATE ROW old {"a": 3, "id": 30} new {"a": 13, "id": 30} depth 1
+notice: NOTICE 00000 kor_mid say_end AFTER UPDATE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_end AFTER UPDATE STATEMENT old <NULL> new <NULL> depth 1
+tag: UPDATE 1
+
+=== #88 (line 98)
+UPDATE kor_mid SET id = id + 1;
+--
+notice: NOTICE 00000 kor_mid say_begin BEFORE UPDATE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_mid say_before BEFORE UPDATE ROW old {"a": 13, "id": 30} new {"a": 13, "id": 31} depth 1
+notice: NOTICE 00000 kor_mid A_after AFTER UPDATE ROW old {"a": 13, "id": 30} new {"a": 13, "id": 31} depth 1
+notice: NOTICE 00000 kor_leaf say_begin BEFORE UPDATE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_leaf say_before BEFORE UPDATE ROW old {"a": null, "id": 300, "mid": 30} new {"a": null, "id": 300, "mid": 31} depth 2
+notice: NOTICE 00000 kor_mid say_after AFTER UPDATE ROW old {"a": 13, "id": 30} new {"a": 13, "id": 31} depth 1
+notice: NOTICE 00000 kor_mid say_end AFTER UPDATE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_after AFTER UPDATE ROW old {"a": null, "id": 300, "mid": 30} new {"a": null, "id": 300, "mid": 31} depth 1
+notice: NOTICE 00000 kor_leaf say_end AFTER UPDATE STATEMENT old <NULL> new <NULL> depth 1
+tag: UPDATE 1
+
+=== #89 (line 99)
+SELECT * FROM kor_mid ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23)
+row: 31 | 13
+tag: SELECT 1
+
+=== #90 (line 100)
+SELECT * FROM kor_leaf ORDER BY id;
+--
+columns: id (int4 23) | mid (int4 23) | a (int4 23)
+row: 300 | 31 | NULL
+tag: SELECT 1
+
+=== #91 (line 101)
+DELETE FROM kor_p WHERE a = 6;
+--
+notice: NOTICE 00000 kor_p say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_p say_before BEFORE DELETE ROW old {"a": 6, "b": 6, "c": 6} new <NULL> depth 1
+notice: NOTICE 00000 kor_p A_after AFTER DELETE ROW old {"a": 6, "b": 6, "c": 6} new <NULL> depth 1
+notice: NOTICE 00000 kor_mid say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_leaf say_begin BEFORE UPDATE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_p say_after AFTER DELETE ROW old {"a": 6, "b": 6, "c": 6} new <NULL> depth 1
+notice: NOTICE 00000 kor_p say_end AFTER DELETE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_mid say_end AFTER DELETE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_leaf say_end AFTER UPDATE STATEMENT old <NULL> new <NULL> depth 1
+tag: DELETE 1
+
+=== #92 (line 102)
+DROP TABLE kor_leaf, kor_mid, kor_p;
+--
+tag: DROP TABLE
+
+=== #93 (line 104)
+CREATE TABLE kor_self (id int PRIMARY KEY, up int REFERENCES kor_self ON DELETE CASCADE ON UPDATE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #94 (line 105)
+CREATE TRIGGER say_after AFTER UPDATE OR DELETE ON kor_self FOR EACH ROW EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #95 (line 106)
+CREATE TRIGGER say_begin BEFORE UPDATE OR DELETE ON kor_self FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #96 (line 107)
+CREATE TRIGGER say_end AFTER UPDATE OR DELETE ON kor_self FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #97 (line 108)
+INSERT INTO kor_self VALUES (1,NULL),(2,1),(3,2),(4,1),(5,5);
+--
+tag: INSERT 0 5
+
+=== #98 (line 109)
+UPDATE kor_self SET id = id + 10 WHERE id = 1;
+--
+notice: NOTICE 00000 kor_self say_begin BEFORE UPDATE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 1, "up": null} new {"id": 11, "up": null} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 2, "up": 1} new {"id": 2, "up": 11} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 4, "up": 1} new {"id": 4, "up": 11} depth 1
+notice: NOTICE 00000 kor_self say_end AFTER UPDATE STATEMENT old <NULL> new <NULL> depth 1
+tag: UPDATE 1
+
+=== #99 (line 110)
+TRUNCATE kor_self;
+--
+tag: TRUNCATE TABLE
+
+=== #100 (line 111)
+INSERT INTO kor_self VALUES (1,NULL),(2,1),(3,2),(4,1),(5,5);
+--
+tag: INSERT 0 5
+
+=== #101 (line 112)
+UPDATE kor_self SET id = id + 100;
+--
+notice: NOTICE 00000 kor_self say_begin BEFORE UPDATE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 1, "up": null} new {"id": 101, "up": null} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 2, "up": 1} new {"id": 102, "up": 1} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 3, "up": 2} new {"id": 103, "up": 2} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 4, "up": 1} new {"id": 104, "up": 1} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 5, "up": 5} new {"id": 105, "up": 5} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 102, "up": 1} new {"id": 102, "up": 101} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 104, "up": 1} new {"id": 104, "up": 101} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 103, "up": 2} new {"id": 103, "up": 102} depth 1
+notice: NOTICE 00000 kor_self say_after AFTER UPDATE ROW old {"id": 105, "up": 5} new {"id": 105, "up": 105} depth 1
+notice: NOTICE 00000 kor_self say_end AFTER UPDATE STATEMENT old <NULL> new <NULL> depth 1
+tag: UPDATE 5
+
+=== #102 (line 113)
+SELECT * FROM kor_self ORDER BY id;
+--
+columns: id (int4 23) | up (int4 23)
+row: 101 | NULL
+row: 102 | 101
+row: 103 | 102
+row: 104 | 101
+row: 105 | 105
+tag: SELECT 5
+
+=== #103 (line 114)
+DELETE FROM kor_self WHERE up IS NULL;
+--
+notice: NOTICE 00000 kor_self say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_self say_after AFTER DELETE ROW old {"id": 101, "up": null} new <NULL> depth 1
+notice: NOTICE 00000 kor_self say_after AFTER DELETE ROW old {"id": 102, "up": 101} new <NULL> depth 1
+notice: NOTICE 00000 kor_self say_after AFTER DELETE ROW old {"id": 104, "up": 101} new <NULL> depth 1
+notice: NOTICE 00000 kor_self say_after AFTER DELETE ROW old {"id": 103, "up": 102} new <NULL> depth 1
+notice: NOTICE 00000 kor_self say_end AFTER DELETE STATEMENT old <NULL> new <NULL> depth 1
+tag: DELETE 1
+
+=== #104 (line 115)
+SELECT * FROM kor_self ORDER BY id;
+--
+columns: id (int4 23) | up (int4 23)
+row: 105 | 105
+tag: SELECT 1
+
+=== #105 (line 116)
+DELETE FROM kor_self;
+--
+notice: NOTICE 00000 kor_self say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 1
+notice: NOTICE 00000 kor_self say_after AFTER DELETE ROW old {"id": 105, "up": 105} new <NULL> depth 1
+notice: NOTICE 00000 kor_self say_end AFTER DELETE STATEMENT old <NULL> new <NULL> depth 1
+tag: DELETE 1
+
+=== #106 (line 117)
+DROP TABLE kor_self;
+--
+tag: DROP TABLE
+
+=== #107 (line 118)
+CREATE TABLE kor_self (id int PRIMARY KEY, up int REFERENCES kor_self, next int REFERENCES kor_self ON DELETE CASCADE ON UPDATE SET NULL);
+--
+tag: CREATE TABLE
+
+=== #108 (line 119)
+INSERT INTO kor_self VALUES (1,NULL,NULL),(2,1,1),(3,NULL,1),(4,3,3);
+--
+tag: INSERT 0 4
+
+=== #109 (line 120)
+DELETE FROM kor_self WHERE id = 1;
+--
+ERROR 23503 update or delete on table "kor_self" violates foreign key constraint "kor_self_up_fkey" on table "kor_self"
+
+=== #110 (line 121)
+DELETE FROM kor_self WHERE id IN (1,2);
+--
+ERROR 23503 update or delete on table "kor_self" violates foreign key constraint "kor_self_up_fkey" on table "kor_self"
+
+=== #111 (line 122)
+DELETE FROM kor_self WHERE id = 3;
+--
+ERROR 23503 update or delete on table "kor_self" violates foreign key constraint "kor_self_up_fkey" on table "kor_self"
+
+=== #112 (line 123)
+UPDATE kor_self SET id = id + 10;
+--
+ERROR 23503 update or delete on table "kor_self" violates foreign key constraint "kor_self_up_fkey" on table "kor_self"
+
+=== #113 (line 124)
+UPDATE kor_self SET id = id + 10, up = NULL;
+--
+tag: UPDATE 4
+
+=== #114 (line 125)
+SELECT * FROM kor_self ORDER BY id;
+--
+columns: id (int4 23) | up (int4 23) | next (int4 23)
+row: 11 | NULL | NULL
+row: 12 | NULL | NULL
+row: 13 | NULL | NULL
+row: 14 | NULL | NULL
+tag: SELECT 4
+
+=== #115 (line 126)
+UPDATE kor_self SET id = 50, up = 50, next = 51 WHERE id = 11;
+--
+ERROR 23503 insert or update on table "kor_self" violates foreign key constraint "kor_self_next_fkey"
+
+=== #116 (line 127)
+DELETE FROM kor_self;
+--
+tag: DELETE 4
+
+=== #117 (line 128)
+DROP TABLE kor_self;
+--
+tag: DROP TABLE
+
+=== #118 (line 130)
+CREATE TABLE kor_self (id int PRIMARY KEY, up int REFERENCES kor_self ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #119 (line 131)
+CREATE INDEX ON kor_self (up);
+--
+tag: CREATE INDEX
+
+=== #120 (line 132)
+INSERT INTO kor_self SELECT i, nullif(i - 1, 0) FROM generate_series(1,20000) i;
+--
+tag: INSERT 0 20000
+
+=== #121 (line 133)
+DELETE FROM kor_self WHERE id = 1;
+--
+tag: DELETE 1
+
+=== #122 (line 134)
+SELECT count(*) FROM kor_self;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #123 (line 135)
+DROP TABLE kor_self;
+--
+tag: DROP TABLE
+
+=== #124 (line 138)
+CREATE TABLE kor_other (id int PRIMARY KEY);
+--
+tag: CREATE TABLE
+
+=== #125 (line 139)
+CREATE TABLE kor_self (id int, n int, up int REFERENCES kor_other ON DELETE SET NULL, CONSTRAINT kor_n UNIQUE (n) DEFERRABLE, CONSTRAINT kor_id PRIMARY KEY (id) DEFERRABLE);
+--
+tag: CREATE TABLE
+
+=== #126 (line 140)
+INSERT INTO kor_other VALUES (1);
+--
+tag: INSERT 0 1
+
+=== #127 (line 141)
+INSERT INTO kor_self VALUES (1,1,1),(2,2,1);
+--
+tag: INSERT 0 2
+
+=== #128 (line 142)
+UPDATE kor_self SET n = 3 - n;
+--
+tag: UPDATE 2
+
+=== #129 (line 143)
+UPDATE kor_self SET id = 3 - id;
+--
+tag: UPDATE 2
+
+=== #130 (line 144)
+UPDATE kor_self SET n = 1;
+--
+ERROR 23505 duplicate key value violates unique constraint "kor_n" [DETAIL: Key (n)=(1) already exists.]
+
+=== #131 (line 145)
+UPDATE kor_self SET n = 1, up = 9;
+--
+ERROR 23503 insert or update on table "kor_self" violates foreign key constraint "kor_self_up_fkey"
+
+=== #132 (line 146)
+UPDATE kor_self SET id = 1;
+--
+ERROR 23505 duplicate key value violates unique constraint "kor_id" [DETAIL: Key (id)=(1) already exists.]
+
+=== #133 (line 147)
+DELETE FROM kor_other;
+--
+tag: DELETE 1
+
+=== #134 (line 148)
+SELECT * FROM kor_self ORDER BY id;
+--
+columns: id (int4 23) | n (int4 23) | up (int4 23)
+row: 1 | 1 | NULL
+row: 2 | 2 | NULL
+tag: SELECT 2
+
+=== #135 (line 149)
+DROP TABLE kor_self, kor_other;
+--
+tag: DROP TABLE
+
+=== #136 (line 151)
+CREATE TABLE kor_other (id int PRIMARY KEY);
+--
+tag: CREATE TABLE
+
+=== #137 (line 152)
+CREATE TABLE kor_self (id int PRIMARY KEY, up int REFERENCES kor_self ON UPDATE CASCADE, other int REFERENCES kor_other);
+--
+tag: CREATE TABLE
+
+=== #138 (line 153)
+INSERT INTO kor_other VALUES (1);
+--
+tag: INSERT 0 1
+
+=== #139 (line 154)
+INSERT INTO kor_self VALUES (1,NULL,1),(2,1,1),(3,2,1);
+--
+tag: INSERT 0 3
+
+=== #140 (line 155)
+UPDATE kor_self SET id = id + 10, other = 999 WHERE id <= 2;
+--
+ERROR 23503 insert or update on table "kor_self" violates foreign key constraint "kor_self_other_fkey"
+
+=== #141 (line 156)
+UPDATE kor_self SET id = id + 10, other = CASE WHEN id = 2 THEN 999 ELSE 1 END;
+--
+ERROR 23503 insert or update on table "kor_self" violates foreign key constraint "kor_self_other_fkey"
+
+=== #142 (line 157)
+SELECT * FROM kor_self ORDER BY id;
+--
+columns: id (int4 23) | up (int4 23) | other (int4 23)
+row: 1 | NULL | 1
+row: 2 | 1 | 1
+row: 3 | 2 | 1
+tag: SELECT 3
+
+=== #143 (line 158)
+DROP TABLE kor_self, kor_other;
+--
+tag: DROP TABLE
+
+=== #144 (line 160)
+CREATE TABLE kor_p (a int PRIMARY KEY, b int UNIQUE);
+--
+tag: CREATE TABLE
+
+=== #145 (line 161)
+CREATE TABLE kor_c (id int PRIMARY KEY, a int REFERENCES kor_p DEFERRABLE INITIALLY DEFERRED, b int REFERENCES kor_p(b) ON DELETE CASCADE ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED);
+--
+tag: CREATE TABLE
+
+=== #146 (line 162)
+CREATE TABLE kor_d (id int REFERENCES kor_c DEFERRABLE);
+--
+tag: CREATE TABLE
+
+=== #147 (line 163)
+INSERT INTO kor_p VALUES (1,1),(2,2),(3,3);
+--
+tag: INSERT 0 3
+
+=== #148 (line 164)
+INSERT INTO kor_c VALUES (1,1,1),(2,2,3),(3,3,2);
+--
+tag: INSERT 0 3
+
+=== #149 (line 165)
+INSERT INTO kor_d VALUES (3);
+--
+tag: INSERT 0 1
+
+=== #150 (line 166)
+DELETE FROM kor_p WHERE a = 1;
+--
+tag: DELETE 1
+
+=== #151 (line 167)
+SELECT * FROM kor_c ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | b (int4 23)
+row: 2 | 2 | 3
+row: 3 | 3 | 2
+tag: SELECT 2
+
+=== #152 (line 168)
+DELETE FROM kor_p WHERE a = 2;
+--
+ERROR 23503 update or delete on table "kor_c" violates foreign key constraint "kor_d_id_fkey" on table "kor_d"
+
+=== #153 (line 169)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #154 (line 170)
+SET CONSTRAINTS ALL DEFERRED;
+--
+tag: SET CONSTRAINTS
+transaction status: T
+
+=== #155 (line 171)
+DELETE FROM kor_p WHERE a = 2;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #156 (line 172)
+SELECT * FROM kor_c ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | b (int4 23)
+row: 2 | 2 | 3
+tag: SELECT 1
+transaction status: T
+
+=== #157 (line 173)
+SET CONSTRAINTS kor_d_id_fkey IMMEDIATE;
+--
+ERROR 23503 update or delete on table "kor_c" violates foreign key constraint "kor_d_id_fkey" on table "kor_d"
+transaction status: E
+
+=== #158 (line 174)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #159 (line 175)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #160 (line 176)
+SET CONSTRAINTS ALL DEFERRED;
+--
+tag: SET CONSTRAINTS
+transaction status: T
+
+=== #161 (line 177)
+DELETE FROM kor_p WHERE a = 2;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #162 (line 178)
+DELETE FROM kor_d;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #163 (line 179)
+COMMIT;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_c_a_fkey" on table "kor_c"
+
+=== #164 (line 180)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #165 (line 181)
+SET CONSTRAINTS ALL DEFERRED;
+--
+tag: SET CONSTRAINTS
+transaction status: T
+
+=== #166 (line 182)
+DELETE FROM kor_p;
+--
+tag: DELETE 2
+transaction status: T
+
+=== #167 (line 183)
+DELETE FROM kor_d;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #168 (line 184)
+COMMIT;
+--
+tag: COMMIT
+
+=== #169 (line 185)
+DROP TABLE kor_d, kor_c, kor_p;
+--
+tag: DROP TABLE
+
+=== #170 (line 187)
+CREATE TABLE kor_p (a int PRIMARY KEY, b int UNIQUE);
+--
+tag: CREATE TABLE
+
+=== #171 (line 188)
+CREATE TABLE kor_c (a int REFERENCES kor_p DEFERRABLE INITIALLY DEFERRED, b int REFERENCES kor_p(b) DEFERRABLE INITIALLY DEFERRED);
+--
+tag: CREATE TABLE
+
+=== #172 (line 189)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #173 (line 190)
+INSERT INTO kor_c VALUES (NULL,7);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #174 (line 191)
+INSERT INTO kor_c VALUES (8,NULL);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #175 (line 192)
+COMMIT;
+--
+ERROR 23503 insert or update on table "kor_c" violates foreign key constraint "kor_c_b_fkey"
+
+=== #176 (line 193)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #177 (line 194)
+INSERT INTO kor_c VALUES (8,7);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #178 (line 195)
+COMMIT;
+--
+ERROR 23503 insert or update on table "kor_c" violates foreign key constraint "kor_c_a_fkey"
+
+=== #179 (line 196)
+DROP TABLE kor_c, kor_p;
+--
+tag: DROP TABLE
+
+=== #180 (line 198)
+CREATE TABLE kor_p (a int PRIMARY KEY, b int UNIQUE);
+--
+tag: CREATE TABLE
+
+=== #181 (line 199)
+CREATE TABLE kor_c (id int PRIMARY KEY, a int REFERENCES kor_p, b int REFERENCES kor_p(b) ON DELETE CASCADE ON UPDATE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #182 (line 200)
+CREATE TABLE kor_d (id int REFERENCES kor_c ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #183 (line 201)
+CREATE INDEX ON kor_c (a);
+--
+tag: CREATE INDEX
+
+=== #184 (line 202)
+CREATE INDEX ON kor_c (b);
+--
+tag: CREATE INDEX
+
+=== #185 (line 203)
+CREATE INDEX ON kor_d (id);
+--
+tag: CREATE INDEX
+
+=== #186 (line 204)
+INSERT INTO kor_p SELECT i, i FROM generate_series(1,3000) i;
+--
+tag: INSERT 0 3000
+
+=== #187 (line 205)
+INSERT INTO kor_c SELECT i, CASE WHEN i = 2500 THEN i END, i FROM generate_series(1,3000) i;
+--
+tag: INSERT 0 3000
+
+=== #188 (line 206)
+INSERT INTO kor_d SELECT i FROM generate_series(1,3000) i;
+--
+tag: INSERT 0 3000
+
+=== #189 (line 207)
+DELETE FROM kor_p;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_c_a_fkey" on table "kor_c"
+
+=== #190 (line 208)
+DELETE FROM kor_p WHERE a <= 2499;
+--
+tag: DELETE 2499
+
+=== #191 (line 209)
+SELECT count(*), min(a) FROM kor_p;
+--
+columns: count (int8 20) | min (int4 23)
+row: 501 | 2500
+tag: SELECT 1
+
+=== #192 (line 210)
+SELECT count(*), min(id) FROM kor_c;
+--
+columns: count (int8 20) | min (int4 23)
+row: 501 | 2500
+tag: SELECT 1
+
+=== #193 (line 211)
+SELECT count(*), min(id) FROM kor_d;
+--
+columns: count (int8 20) | min (int4 23)
+row: 501 | 2500
+tag: SELECT 1
+
+=== #194 (line 212)
+UPDATE kor_p SET b = b + 10000;
+--
+tag: UPDATE 501
+
+=== #195 (line 213)
+SELECT count(*), min(b) FROM kor_c;
+--
+columns: count (int8 20) | min (int4 23)
+row: 501 | 12500
+tag: SELECT 1
+
+=== #196 (line 214)
+UPDATE kor_p SET a = a + 10000, b = b + 10000;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_c_a_fkey" on table "kor_c"
+
+=== #197 (line 215)
+UPDATE kor_c SET a = NULL;
+--
+tag: UPDATE 501
+
+=== #198 (line 216)
+DELETE FROM kor_p;
+--
+tag: DELETE 501
+
+=== #199 (line 217)
+SELECT count(*) FROM kor_c;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #200 (line 218)
+SELECT count(*) FROM kor_d;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #201 (line 219)
+DROP TABLE kor_d, kor_c, kor_p;
+--
+tag: DROP TABLE
+
+=== #202 (line 221)
+CREATE TABLE kor_p (a int PRIMARY KEY);
+--
+tag: CREATE TABLE
+
+=== #203 (line 222)
+CREATE TABLE kor_c (a int REFERENCES kor_p ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #204 (line 223)
+CREATE FUNCTION kor_left() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %: % left', tg_name, old.a, (SELECT string_agg(a::text, ',' ORDER BY a) FROM kor_c); RETURN NULL; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #205 (line 224)
+CREATE TRIGGER "Early" AFTER DELETE ON kor_p FOR EACH ROW EXECUTE FUNCTION kor_left();
+--
+tag: CREATE TRIGGER
+
+=== #206 (line 225)
+CREATE TRIGGER late AFTER DELETE ON kor_p FOR EACH ROW EXECUTE FUNCTION kor_left();
+--
+tag: CREATE TRIGGER
+
+=== #207 (line 226)
+INSERT INTO kor_p VALUES (1),(2),(3);
+--
+tag: INSERT 0 3
+
+=== #208 (line 227)
+INSERT INTO kor_c VALUES (1),(2),(3);
+--
+tag: INSERT 0 3
+
+=== #209 (line 228)
+DELETE FROM kor_p;
+--
+notice: NOTICE 00000 Early 1: 1,2,3 left
+notice: NOTICE 00000 late 1: 2,3 left
+notice: NOTICE 00000 Early 2: 2,3 left
+notice: NOTICE 00000 late 2: 3 left
+notice: NOTICE 00000 Early 3: 3 left
+notice: NOTICE 00000 late 3: <NULL> left
+tag: DELETE 3
+
+=== #210 (line 229)
+DROP TABLE kor_c;
+--
+tag: DROP TABLE
+
+=== #211 (line 231)
+CREATE TABLE kor_c (a int REFERENCES kor_p);
+--
+tag: CREATE TABLE
+
+=== #212 (line 232)
+CREATE FUNCTION kor_help() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM kor_c WHERE a = old.a; RETURN NULL; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #213 (line 233)
+CREATE TRIGGER help AFTER DELETE ON kor_p FOR EACH ROW EXECUTE FUNCTION kor_help();
+--
+tag: CREATE TRIGGER
+
+=== #214 (line 234)
+INSERT INTO kor_p VALUES (1),(2);
+--
+tag: INSERT 0 2
+
+=== #215 (line 235)
+INSERT INTO kor_c VALUES (1),(2);
+--
+tag: INSERT 0 2
+
+=== #216 (line 236)
+DELETE FROM kor_p;
+--
+notice: NOTICE 00000 Early 1: 1,2 left
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_c_a_fkey" on table "kor_c"
+
+=== #217 (line 237)
+DROP TRIGGER help ON kor_p;
+--
+tag: DROP TRIGGER
+
+=== #218 (line 238)
+CREATE TRIGGER "Help" AFTER DELETE ON kor_p FOR EACH ROW EXECUTE FUNCTION kor_help();
+--
+tag: CREATE TRIGGER
+
+=== #219 (line 239)
+DELETE FROM kor_p;
+--
+notice: NOTICE 00000 Early 1: 1,2 left
+notice: NOTICE 00000 late 1: 2 left
+notice: NOTICE 00000 Early 2: 2 left
+notice: NOTICE 00000 late 2: <NULL> left
+tag: DELETE 2
+
+=== #220 (line 240)
+SELECT count(*) FROM kor_c;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #221 (line 241)
+DROP TABLE kor_c, kor_p;
+--
+tag: DROP TABLE
+
+=== #222 (line 243)
+CREATE TABLE kor_p (a int PRIMARY KEY);
+--
+tag: CREATE TABLE
+
+=== #223 (line 244)
+CREATE TABLE kor_c (a int REFERENCES kor_p ON DELETE CASCADE ON UPDATE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #224 (line 245)
+CREATE FUNCTION kor_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #225 (line 246)
+CREATE TRIGGER keep BEFORE DELETE OR UPDATE ON kor_c FOR EACH ROW EXECUTE FUNCTION kor_keep();
+--
+tag: CREATE TRIGGER
+
+=== #226 (line 247)
+INSERT INTO kor_p VALUES (1),(2);
+--
+tag: INSERT 0 2
+
+=== #227 (line 248)
+INSERT INTO kor_c VALUES (1),(2);
+--
+tag: INSERT 0 2
+
+=== #228 (line 249)
+DELETE FROM kor_p WHERE a = 1;
+--
+tag: DELETE 1
+
+=== #229 (line 250)
+UPDATE kor_p SET a = 3 WHERE a = 2;
+--
+tag: UPDATE 1
+
+=== #230 (line 251)
+SELECT * FROM kor_p ORDER BY a;
+--
+columns: a (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #231 (line 252)
+SELECT * FROM kor_c ORDER BY a;
+--
+columns: a (int4 23)
+row: 1
+row: 2
+tag: SELECT 2
+
+=== #232 (line 253)
+DROP TABLE kor_c, kor_p;
+--
+tag: DROP TABLE
+
+=== #233 (line 255)
+CREATE TABLE kor_p (a int PRIMARY KEY);
+--
+tag: CREATE TABLE
+
+=== #234 (line 256)
+CREATE TABLE kor_c (a int DEFAULT 1 REFERENCES kor_p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT);
+--
+tag: CREATE TABLE
+
+=== #235 (line 257)
+INSERT INTO kor_p VALUES (1),(2);
+--
+tag: INSERT 0 2
+
+=== #236 (line 258)
+INSERT INTO kor_c VALUES (1),(2);
+--
+tag: INSERT 0 2
+
+=== #237 (line 259)
+DELETE FROM kor_p WHERE a = 1;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_c_a_fkey" on table "kor_c"
+
+=== #238 (line 260)
+DELETE FROM kor_p;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_c_a_fkey" on table "kor_c"
+
+=== #239 (line 261)
+UPDATE kor_p SET a = 7 WHERE a = 1;
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_c_a_fkey" on table "kor_c"
+
+=== #240 (line 262)
+DELETE FROM kor_p WHERE a = 2;
+--
+tag: DELETE 1
+
+=== #241 (line 263)
+SELECT * FROM kor_c;
+--
+columns: a (int4 23)
+row: 1
+row: 1
+tag: SELECT 2
+
+=== #242 (line 264)
+DROP TABLE kor_c, kor_p;
+--
+tag: DROP TABLE
+
+=== #243 (line 266)
+CREATE TABLE kor_p (a int PRIMARY KEY);
+--
+tag: CREATE TABLE
+
+=== #244 (line 267)
+CREATE TABLE kor_c (id int PRIMARY KEY, a int REFERENCES kor_p ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #245 (line 268)
+CREATE TABLE kor_d (id int PRIMARY KEY, c int REFERENCES kor_c ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #246 (line 269)
+CREATE FUNCTION kor_gone() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% % %: %', tg_table_name, tg_name, tg_level, (SELECT string_agg(g::text, ' ' ORDER BY g::text) FROM gone g); RETURN NULL; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #247 (line 270)
+CREATE TRIGGER of_all AFTER DELETE ON kor_p REFERENCING OLD TABLE AS gone FOR EACH STATEMENT EXECUTE FUNCTION kor_gone();
+--
+tag: CREATE TRIGGER
+
+=== #248 (line 271)
+CREATE TRIGGER of_all AFTER DELETE ON kor_c REFERENCING OLD TABLE AS gone FOR EACH STATEMENT EXECUTE FUNCTION kor_gone();
+--
+tag: CREATE TRIGGER
+
+=== #249 (line 272)
+CREATE TRIGGER of_all AFTER DELETE ON kor_d REFERENCING OLD TABLE AS gone FOR EACH STATEMENT EXECUTE FUNCTION kor_gone();
+--
+tag: CREATE TRIGGER
+
+=== #250 (line 273)
+CREATE TRIGGER say_begin BEFORE DELETE ON kor_c FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #251 (line 274)
+CREATE TRIGGER say_begin BEFORE DELETE ON kor_d FOR EACH STATEMENT EXECUTE FUNCTION kor_say();
+--
+tag: CREATE TRIGGER
+
+=== #252 (line 275)
+INSERT INTO kor_p VALUES (1),(2),(3);
+--
+tag: INSERT 0 3
+
+=== #253 (line 276)
+INSERT INTO kor_c VALUES (10,1),(20,2),(21,2);
+--
+tag: INSERT 0 3
+
+=== #254 (line 277)
+INSERT INTO kor_d VALUES (100,10),(200,20),(201,20);
+--
+tag: INSERT 0 3
+
+=== #255 (line 278)
+DELETE FROM kor_p;
+--
+notice: NOTICE 00000 kor_c say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_p of_all STATEMENT: (1) (2) (3)
+notice: NOTICE 00000 kor_d say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_c of_all STATEMENT: (10,1) (20,2) (21,2)
+notice: NOTICE 00000 kor_d of_all STATEMENT: (100,10) (200,20) (201,20)
+tag: DELETE 3
+
+=== #256 (line 279)
+INSERT INTO kor_p VALUES (1),(2),(3);
+--
+tag: INSERT 0 3
+
+=== #257 (line 280)
+INSERT INTO kor_c VALUES (10,1),(20,2),(21,2);
+--
+tag: INSERT 0 3
+
+=== #258 (line 281)
+INSERT INTO kor_d VALUES (100,10),(200,20),(201,20);
+--
+tag: INSERT 0 3
+
+=== #259 (line 282)
+CREATE TRIGGER of_row AFTER DELETE ON kor_c REFERENCING OLD TABLE AS gone FOR EACH ROW EXECUTE FUNCTION kor_gone();
+--
+tag: CREATE TRIGGER
+
+=== #260 (line 283)
+DELETE FROM kor_p;
+--
+notice: NOTICE 00000 kor_c say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_p of_all STATEMENT: (1) (2) (3)
+notice: NOTICE 00000 kor_d say_begin BEFORE DELETE STATEMENT old <NULL> new <NULL> depth 2
+notice: NOTICE 00000 kor_c of_row ROW: (10,1) (20,2) (21,2)
+notice: NOTICE 00000 kor_c of_row ROW: (10,1) (20,2) (21,2)
+notice: NOTICE 00000 kor_c of_row ROW: (10,1) (20,2) (21,2)
+notice: NOTICE 00000 kor_c of_all STATEMENT: (10,1) (20,2) (21,2)
+notice: NOTICE 00000 kor_d of_all STATEMENT: (100,10) (200,20) (201,20)
+tag: DELETE 3
+
+=== #261 (line 284)
+DROP TABLE kor_d, kor_c, kor_p;
+--
+tag: DROP TABLE
+
+=== #262 (line 286)
+CREATE TABLE kor_p (a int PRIMARY KEY, b int UNIQUE);
+--
+tag: CREATE TABLE
+
+=== #263 (line 287)
+CREATE TABLE kor_c (a int REFERENCES kor_p, b int REFERENCES kor_p(b) ON DELETE CASCADE ON UPDATE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #264 (line 288)
+INSERT INTO kor_p VALUES (1,1),(2,2),(3,3);
+--
+tag: INSERT 0 3
+
+=== #265 (line 289)
+INSERT INTO kor_c VALUES (1,1),(NULL,2);
+--
+tag: INSERT 0 2
+
+=== #266 (line 290)
+WITH x AS (DELETE FROM kor_p WHERE a = 1) DELETE FROM kor_c WHERE a = 1;
+--
+tag: DELETE 1
+
+=== #267 (line 291)
+INSERT INTO kor_p VALUES (1,1);
+--
+tag: INSERT 0 1
+
+=== #268 (line 292)
+INSERT INTO kor_c VALUES (1,1);
+--
+tag: INSERT 0 1
+
+=== #269 (line 293)
+WITH x AS (DELETE FROM kor_c WHERE a = 1 RETURNING a) DELETE FROM kor_p USING x WHERE kor_p.a = x.a;
+--
+tag: DELETE 1
+
+=== #270 (line 294)
+INSERT INTO kor_p VALUES (1,1);
+--
+tag: INSERT 0 1
+
+=== #271 (line 295)
+INSERT INTO kor_c VALUES (1,1);
+--
+tag: INSERT 0 1
+
+=== #272 (line 296)
+MERGE INTO kor_p USING (VALUES (1),(2),(4)) v(a) ON kor_p.a = v.a WHEN MATCHED AND v.a = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET b = 20 WHEN NOT MATCHED THEN INSERT VALUES (4,4);
+--
+ERROR 23503 update or delete on table "kor_p" violates foreign key constraint "kor_c_a_fkey" on table "kor_c"
+
+=== #273 (line 297)
+UPDATE kor_c SET a = NULL;
+--
+tag: UPDATE 2
+
+=== #274 (line 298)
+MERGE INTO kor_p USING (VALUES (1),(2),(4)) v(a) ON kor_p.a = v.a WHEN MATCHED AND v.a = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET b = 20 WHEN NOT MATCHED THEN INSERT VALUES (4,4);
+--
+tag: MERGE 3
+
+=== #275 (line 299)
+SELECT * FROM kor_c;
+--
+columns: a (int4 23) | b (int4 23)
+row: NULL | 20
+tag: SELECT 1
+
+=== #276 (line 300)
+INSERT INTO kor_p VALUES (2,2) ON CONFLICT (a) DO UPDATE SET b = 21;
+--
+tag: INSERT 0 1
+
+=== #277 (line 301)
+SELECT * FROM kor_c;
+--
+columns: a (int4 23) | b (int4 23)
+row: NULL | 21
+tag: SELECT 1
+
+=== #278 (line 302)
+DROP TABLE kor_c, kor_p;
+--
+tag: DROP TABLE
+
+=== #279 (line 304)
+CREATE TABLE kor_p (a int PRIMARY KEY, b int, UNIQUE (a, b)) PARTITION BY LIST (a);
+--
+tag: CREATE TABLE
+
+=== #280 (line 305)
+CREATE TABLE kor_p1 PARTITION OF kor_p FOR VALUES IN (1,2);
+--
+tag: CREATE TABLE
+
+=== #281 (line 306)
+CREATE TABLE kor_p2 PARTITION OF kor_p DEFAULT;
+--
+tag: CREATE TABLE
+
+=== #282 (line 307)
+CREATE TABLE kor_c (id int, a int REFERENCES kor_p ON UPDATE CASCADE, x int, y int, FOREIGN KEY (x, y) REFERENCES kor_p (a, b) ON DELETE CASCADE ON UPDATE CASCADE) PARTITION BY LIST (id);
+--
+tag: CREATE TABLE
+
+=== #283 (line 308)
+CREATE TABLE kor_c1 PARTITION OF kor_c FOR VALUES IN (1);
+--
+tag: CREATE TABLE
+
+=== #284 (line 309)
+CREATE TABLE kor_c2 PARTITION OF kor_c DEFAULT;
+--
+tag: CREATE TABLE
+
+=== #285 (line 310)
+INSERT INTO kor_p VALUES (1,1),(2,2),(3,3);
+--
+tag: INSERT 0 3
+
+=== #286 (line 311)
+INSERT INTO kor_c VALUES (1,1,1,1),(2,NULL,2,2),(3,NULL,3,3);
+--
+tag: INSERT 0 3
+
+=== #287 (line 312)
+DELETE FROM kor_p WHERE a = 1;
+--
+ERROR 23503 update or delete on table "kor_p1" violates foreign key constraint "kor_c_a_fkey1" on table "kor_c"
+
+=== #288 (line 313)
+DELETE FROM kor_p WHERE a = 2;
+--
+tag: DELETE 1
+
+=== #289 (line 314)
+UPDATE kor_p SET a = 5, b = 6 WHERE a = 1;
+--
+tag: UPDATE 1
+
+=== #290 (line 315)
+SELECT * FROM kor_c ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | x (int4 23) | y (int4 23)
+row: 1 | 5 | 5 | 6
+row: 3 | NULL | 3 | 3
+tag: SELECT 2
+
+=== #291 (line 316)
+DROP TABLE kor_c, kor_p;
+--
+tag: DROP TABLE
+
+=== #292 (line 318)
+-- setup
+DROP FUNCTION kor_say(), kor_left(), kor_help(), kor_keep(), kor_gone();
+--
+(setup: output not checked)

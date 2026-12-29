@@ -18,6 +18,8 @@ pub struct Maker {
     keys: Vec<Plain>,
     /// How the store takes whole pages of them, if it does.
     layer: Option<store::Layer>,
+    /// See `Table::plain`.
+    plain: Vec<bool>,
 }
 
 /// An index of whole columns that has every row.
@@ -125,11 +127,11 @@ impl Maker {
             keys.push(Plain { oid: x.oid,columns: x.keys.clone(),spec: x.spec.clone(),clash: (x.unique(),x.extra.options.nulls_equal) });
         }
         let columns = table.columns.iter().map(|c| (c.max_length,c.small,c.not_null)).collect();
-        Ok(Some(Maker { columns,slots: slots.to_vec(),empty,keys,layer: None }))
+        Ok(Some(Maker { columns,slots: slots.to_vec(),empty,keys,layer: None,plain: table.plain() }))
     }
 
     pub fn start(&self) -> Ready {
-        Ready { rows: Rows::Flat(store::Flat::default()),keys: self.keys.iter().map(Keys::of).collect() }
+        Ready { rows: Rows::Flat(store::Flat::of(&self.plain)),keys: self.keys.iter().map(Keys::of).collect() }
     }
 
     /// Has long runs of rows become pages in the threads that make them.
@@ -271,7 +273,7 @@ impl Table {
         let latest = tx.constraint_view(self.oid)?;
         let view = latest.as_ref().unwrap_or(tx);
         for keys in order {
-            let mut mine: Vec<&Vec<u8>> = keys.all.iter().filter(|(_,_,alone)| alone.is_some()).map(|(bytes,_,_)| bytes).collect();
+            let mut mine: Vec<&[u8]> = keys.all.iter().filter(|(_,_,alone)| alone.is_some()).map(|(bytes,_,_)| bytes.as_slice()).collect();
             // Most data comes in the order of a key.
             mine.sort();
             if mine.windows(2).any(|w| matches!(w,[a,b] if a == b)) || !view.lacks_keys(keys.oid,&mine)? { return Ok(false); }

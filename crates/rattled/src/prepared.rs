@@ -14,6 +14,8 @@ const MAX_GID: usize = 200;
 pub struct State {
     /// The identifier that the transaction is being prepared under.
     pub preparing: Option<String>,
+    /// Whether that PREPARE got as far as its record.
+    pub begun: bool,
     /// A COMMIT PREPARED is committing; the SSI transaction of its PREPARE.
     pub resolving: Option<Option<u64>>,
     /// That commit is durable.
@@ -75,6 +77,7 @@ impl<'a> Batch<'a> {
     /// prepared or rolled back.
     pub fn prepare_transaction(&mut self, gid: &str, stream: &Arc<TcpStream>) -> Result<(), SqlError> {
         self.two_phase.preparing = Some(gid.to_string());
+        self.two_phase.begun = false;
         self.finish(true, Some(stream))
     }
 
@@ -154,6 +157,7 @@ impl<'a> Batch<'a> {
             self.space.locks.ssi.stage_commit(id, writes).map_err(|e| { self.sxid = None; e })?;
         }
         let image = self.space.locks.latest()?;
+        self.space.locks.unfold(pid)?;
         let held = store::export_locks(self.space.locks.held(pid), image.as_ref(), &|rel| db.unique_indexes(rel))?;
         let record = PreparedRecord { gid: gid.to_string(), owner: db.role_oid(), database: self.space.oid,
             at: engine::micros()?, xid, serialized: physical, log, locks: held };
@@ -163,6 +167,7 @@ impl<'a> Batch<'a> {
         engine::hand_over_exclusion(pid, reservation.holder);
         self.two_phase.heir = Some(reservation.holder);
         // A physical writer gives its changes back before the record.
+        self.two_phase.begun = true;
         db.end_batch(false)?;
         let mut tx = self.space.store.begin()?;
         let written = tx.put_prepared(&record).and_then(|keys| tx.commit().map(|_| keys));

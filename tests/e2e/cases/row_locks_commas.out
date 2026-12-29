@@ -1,0 +1,458 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema rlc;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path=rlc;
+--
+tag: SET
+
+=== #3 (line 4)
+create table la(id int, v int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+create table lb(id int, a int, w text);
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+create table lc(id int primary key, b int);
+--
+tag: CREATE TABLE
+
+=== #6 (line 7)
+insert into la select g, g % 3 from generate_series(1, 4) g;
+--
+tag: INSERT 0 4
+
+=== #7 (line 8)
+insert into lb select g, g % 5, 'w' || g from generate_series(1, 10) g;
+--
+tag: INSERT 0 10
+
+=== #8 (line 9)
+insert into lc select g, g % 11 from generate_series(1, 30) g;
+--
+tag: INSERT 0 30
+
+=== #9 (line 11)
+select la.id, g from la, generate_series(1, la.id) g order by 1, 2 for update of la;
+--
+columns: id (int4 23) | g (int4 23)
+row: 1 | 1
+row: 2 | 1
+row: 2 | 2
+row: 3 | 1
+row: 3 | 2
+row: 3 | 3
+row: 4 | 1
+row: 4 | 2
+row: 4 | 3
+row: 4 | 4
+tag: SELECT 10
+
+=== #10 (line 12)
+select la.id, g from la, generate_series(1, la.id) g where g > la.v order by 1, 2 for update;
+--
+columns: id (int4 23) | g (int4 23)
+row: 3 | 1
+row: 3 | 2
+row: 3 | 3
+row: 4 | 2
+row: 4 | 3
+row: 4 | 4
+tag: SELECT 6
+
+=== #11 (line 13)
+select la.id, l.* from la, lateral (select * from lb where lb.a = la.id) l order by 1, 2 for update;
+--
+columns: id (int4 23) | id (int4 23) | a (int4 23) | w (text 25)
+row: 1 | 1 | 1 | w1
+row: 1 | 6 | 1 | w6
+row: 2 | 2 | 2 | w2
+row: 2 | 7 | 2 | w7
+row: 3 | 3 | 3 | w3
+row: 3 | 8 | 3 | w8
+row: 4 | 4 | 4 | w4
+row: 4 | 9 | 4 | w9
+tag: SELECT 8
+
+=== #12 (line 14)
+select la.id, l.* from la, lateral (select * from lb where lb.a = la.id offset 0) l order by 1, 2 for update of la;
+--
+columns: id (int4 23) | id (int4 23) | a (int4 23) | w (text 25)
+row: 1 | 1 | 1 | w1
+row: 1 | 6 | 1 | w6
+row: 2 | 2 | 2 | w2
+row: 2 | 7 | 2 | w7
+row: 3 | 3 | 3 | w3
+row: 3 | 8 | 3 | w8
+row: 4 | 4 | 4 | w4
+row: 4 | 9 | 4 | w9
+tag: SELECT 8
+
+=== #13 (line 15)
+select la.id, l.* from la, lateral (select * from lb where lb.a = la.id) l join lb x on x.id = l.id order by 1, 2 for update;
+--
+columns: id (int4 23) | id (int4 23) | a (int4 23) | w (text 25)
+row: 1 | 1 | 1 | w1
+row: 1 | 6 | 1 | w6
+row: 2 | 2 | 2 | w2
+row: 2 | 7 | 2 | w7
+row: 3 | 3 | 3 | w3
+row: 3 | 8 | 3 | w8
+row: 4 | 4 | 4 | w4
+row: 4 | 9 | 4 | w9
+tag: SELECT 8
+
+=== #14 (line 16)
+select la.id, l.* from la, (lb x join lateral (select * from lb where lb.a = la.id and lb.id = x.id) l on true) order by 1, 2 for update;
+--
+columns: id (int4 23) | id (int4 23) | a (int4 23) | w (text 25)
+row: 1 | 1 | 1 | w1
+row: 1 | 6 | 1 | w6
+row: 2 | 2 | 2 | w2
+row: 2 | 7 | 2 | w7
+row: 3 | 3 | 3 | w3
+row: 3 | 8 | 3 | w8
+row: 4 | 4 | 4 | w4
+row: 4 | 9 | 4 | w9
+tag: SELECT 8
+
+=== #15 (line 17)
+select la.id, l.id from la, (lb x join lateral (select * from lb where lb.id = x.id) l on true) where x.a = la.id order by 1, 2 for update;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 1 | 6
+row: 2 | 2
+row: 2 | 7
+row: 3 | 3
+row: 3 | 8
+row: 4 | 4
+row: 4 | 9
+tag: SELECT 8
+
+=== #16 (line 18)
+select la.id, l.id from la, (lb x join lateral (select * from lb where lb.id = x.id offset 0) l on true) where x.a = la.id order by 1, 2 for update of x;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 1 | 6
+row: 2 | 2
+row: 2 | 7
+row: 3 | 3
+row: 3 | 8
+row: 4 | 4
+row: 4 | 9
+tag: SELECT 8
+
+=== #17 (line 19)
+select la.id, l.id, m.id from la, lateral (select * from lb where lb.a = la.id) l, lateral (select * from lc where lc.b = l.id and lc.id > la.v + 10) m order by 1, 2, 3 for update;
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+row: 1 | 1 | 12
+row: 1 | 1 | 23
+row: 1 | 6 | 17
+row: 1 | 6 | 28
+row: 2 | 2 | 13
+row: 2 | 2 | 24
+row: 2 | 7 | 18
+row: 2 | 7 | 29
+row: 3 | 3 | 14
+row: 3 | 3 | 25
+row: 3 | 8 | 19
+row: 3 | 8 | 30
+row: 4 | 4 | 15
+row: 4 | 4 | 26
+row: 4 | 9 | 20
+tag: SELECT 15
+
+=== #18 (line 20)
+select o.id, (select sum(n) from (select l.id n from lb, lateral (select * from lc where lc.b = lb.id and lb.a = o.id) l for update of l) s) from la o order by 1;
+--
+columns: id (int4 23) | sum (int8 20)
+row: 1 | 87
+row: 2 | 93
+row: 3 | 99
+row: 4 | 74
+tag: SELECT 4
+
+=== #19 (line 22)
+select la.id, x.id from la, lb x, la y where x.a = y.id and y.v = la.v order by 1, 2 for update;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 1 | 4
+row: 1 | 6
+row: 1 | 9
+row: 2 | 2
+row: 2 | 7
+row: 3 | 3
+row: 3 | 8
+row: 4 | 1
+row: 4 | 4
+row: 4 | 6
+row: 4 | 9
+tag: SELECT 12
+
+=== #20 (line 23)
+select la.id, lb.id, lc.id from la, lb, lc where la.id = lc.b and lc.id = lb.id order by 1, 2, 3 for update;
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+row: 1 | 1 | 1
+row: 2 | 2 | 2
+row: 3 | 3 | 3
+row: 4 | 4 | 4
+tag: SELECT 4
+
+=== #21 (line 24)
+select la.id, lb.id, lc.id from la, lb, lc where la.id = lc.b and lc.id = lb.id order by 1, 2, 3 for update of lb;
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+row: 1 | 1 | 1
+row: 2 | 2 | 2
+row: 3 | 3 | 3
+row: 4 | 4 | 4
+tag: SELECT 4
+
+=== #22 (line 25)
+select la.id, lb.id, lc.id from la, lb, lc where la.id < 3 and lb.w = 'w' || (la.id * 2) and lc.id between lb.id and lb.id + 1 order by 1, 2, 3 for share;
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+row: 1 | 2 | 2
+row: 1 | 2 | 3
+row: 2 | 4 | 4
+row: 2 | 4 | 5
+tag: SELECT 4
+
+=== #23 (line 26)
+select la.id, lb.id from la, lb where lb.a = 2 order by 1, 2 for update;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 2
+row: 1 | 7
+row: 2 | 2
+row: 2 | 7
+row: 3 | 2
+row: 3 | 7
+row: 4 | 2
+row: 4 | 7
+tag: SELECT 8
+
+=== #24 (line 27)
+select la.id, lb.id from la, lb where false for update;
+--
+columns: id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #25 (line 28)
+select la.id, lb.id from la, lb where la.id = 1 and null for update;
+--
+columns: id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #26 (line 29)
+select count(*) from (select la.id from la, lb for update) s;
+--
+columns: count (int8 20)
+row: 40
+tag: SELECT 1
+
+=== #27 (line 30)
+select la.id, lb.id from la, lb where la.id = 9 order by 1, 2 for update;
+--
+columns: id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #28 (line 31)
+select la.id, x.id, y.id from la left join lb x on x.a = la.id, lb y where y.id = x.id order by 1, 2, 3 for update of la, y;
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+row: 1 | 1 | 1
+row: 1 | 6 | 6
+row: 2 | 2 | 2
+row: 2 | 7 | 7
+row: 3 | 3 | 3
+row: 3 | 8 | 8
+row: 4 | 4 | 4
+row: 4 | 9 | 9
+tag: SELECT 8
+
+=== #29 (line 32)
+select la.id, x.id, y.id from la left join lb x on x.a = la.id and x.id > 5, lc y where y.id = coalesce(x.id, 30) order by 1, 2, 3 for update of la, y;
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+row: 1 | 6 | 6
+row: 2 | 7 | 7
+row: 3 | 8 | 8
+row: 4 | 9 | 9
+tag: SELECT 4
+
+=== #30 (line 33)
+select la.id, x.id, y.id from lc y, la full join lb x on x.a = la.id where y.id = x.id + 20 and la.id is null order by 1, 2, 3 for update of y;
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+row: NULL | 5 | 25
+row: NULL | 10 | 30
+tag: SELECT 2
+
+=== #31 (line 34)
+select la.id, lb.id from la, lb where (la.id = lb.a or la.v = lb.id) and la.id + lb.id < 8 order by 1, 2 for no key update;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 1 | 6
+row: 2 | 2
+row: 3 | 3
+row: 4 | 1
+tag: SELECT 5
+
+=== #32 (line 35)
+select la.id, lb.id from la, lb where la.id = lb.a and 10 / (lb.id - 6) > 1 order by 1, 2 for update;
+--
+ERROR 22012 division by zero
+
+=== #33 (line 36)
+select la.id, lb.id from la, lb where la.id = lb.a and exists (select 1 from lc where lc.b = lb.id and lc.id > la.id + 15) order by 1, 2 for update;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 1 | 6
+row: 2 | 2
+row: 2 | 7
+row: 3 | 3
+row: 3 | 8
+row: 4 | 4
+row: 4 | 9
+tag: SELECT 8
+
+=== #34 (line 37)
+select la.id, v.x from la, (values (1), (3)) v(x) where v.x = la.id order by 1 for update of la;
+--
+columns: id (int4 23) | x (int4 23)
+row: 1 | 1
+row: 3 | 3
+tag: SELECT 2
+
+=== #35 (line 38)
+with q as (select id from lb where a = 1) select la.id, q.id from la, q where q.id = la.id order by 1 for update of la;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+tag: SELECT 1
+
+=== #36 (line 39)
+select o.id from lb o where exists (select 1 from la, lc where la.id = o.a and lc.id = o.id for update) order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+row: 6
+row: 7
+row: 8
+row: 9
+tag: SELECT 8
+
+=== #37 (line 40)
+prepare two(int, int) as select la.id, lb.id, lc.id from la, lb, lc where la.id = $1 and lb.a = la.id and lc.id = lb.id + $2 order by 1, 2, 3 for update;
+--
+tag: PREPARE
+
+=== #38 (line 41)
+execute two(1, 0);
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+row: 1 | 1 | 1
+row: 1 | 6 | 6
+tag: SELECT 2
+
+=== #39 (line 42)
+execute two(4, 2);
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+row: 4 | 4 | 6
+row: 4 | 9 | 11
+tag: SELECT 2
+
+=== #40 (line 43)
+execute two(null, 2);
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #41 (line 44)
+deallocate two;
+--
+tag: DEALLOCATE
+
+=== #42 (line 46)
+create table many(w int, i int, q int, primary key (w, i));
+--
+tag: CREATE TABLE
+
+=== #43 (line 47)
+create table other(k int primary key, i int, w int);
+--
+tag: CREATE TABLE
+
+=== #44 (line 48)
+insert into many select w, i, i % 90 from generate_series(1, 2) w, generate_series(1, 20000) i;
+--
+tag: INSERT 0 40000
+
+=== #45 (line 49)
+insert into other select g, g * 7, 1 + g % 2 from generate_series(1, 20000) g;
+--
+tag: INSERT 0 20000
+
+=== #46 (line 50)
+select k, many.i, q from other, many where many.w = 2 and many.i = other.i and k < 6 order by 1 for update;
+--
+columns: k (int4 23) | i (int4 23) | q (int4 23)
+row: 1 | 7 | 7
+row: 2 | 14 | 14
+row: 3 | 21 | 21
+row: 4 | 28 | 28
+row: 5 | 35 | 35
+tag: SELECT 5
+
+=== #47 (line 51)
+select k, many.i, q from other, many where many.w = other.w and many.i = other.i and q = 13 and k < 400 order by 1 for update of many;
+--
+columns: k (int4 23) | i (int4 23) | q (int4 23)
+row: 79 | 553 | 13
+row: 169 | 1183 | 13
+row: 259 | 1813 | 13
+row: 349 | 2443 | 13
+tag: SELECT 4
+
+=== #48 (line 52)
+select count(*), sum(x) from (select many.i x from other, many where many.q = 1 and other.i = many.i + 1 for update) s;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 64 | 636544
+tag: SELECT 1
+
+=== #49 (line 53)
+select k, a.i, b.q from other, many a, many b where a.w = 1 and b.w = 2 and b.i = a.i and a.i = other.k and other.k between 100 and 102 order by 1 for update;
+--
+columns: k (int4 23) | i (int4 23) | q (int4 23)
+row: 100 | 100 | 10
+row: 101 | 101 | 11
+row: 102 | 102 | 12
+tag: SELECT 3
+
+=== #50 (line 54)
+drop schema rlc cascade;
+--
+notice: NOTICE 00000 drop cascades to 5 other objects
+tag: DROP SCHEMA

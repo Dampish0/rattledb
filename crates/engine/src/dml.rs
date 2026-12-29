@@ -2,9 +2,6 @@
 
 use super::*;
 
-/// How much memory the rows of INSERT … SELECT take that are written together.
-const TOGETHER: usize = 1 << 20;
-
 /// The defaults of a table's columns that a statement has bound, by column.
 #[derive(Default)]
 pub(crate) struct Defaults {
@@ -335,9 +332,17 @@ impl Engine {
         // What a query or an expression calls before a row is written may write.
         if together {
             match plan {
-                InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { self.insert_waiting(&mut events,row,&[])?; },
+                InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { self.insert_waiting(&mut events,row,&[],None)?; },
                 InsertPlan::Select(plan,bound) => {
-                    for input in self.beside_rows(true,|| plan.execute(&Execution::new(self),&[]))? { self.insert_waiting(&mut events,bound,&input)?; }
+                    let passed = self.beside_rows(true,|| match events.unread(self)? {
+                        Some(read) => plan.passing(self,Some(bound),events.target(self)?,&read),
+                        None => Ok(None),
+                    })?;
+                    if let Some(rows) = passed {
+                        for (input,kept) in rows { self.insert_waiting(&mut events,bound,&input,kept)?; }
+                    } else {
+                        for input in self.beside_rows(true,|| plan.execute(&Execution::new(self),&[]))? { self.insert_waiting(&mut events,bound,&input,None)?; }
+                    }
                 }
             }
             events.flush(self)?;
@@ -369,11 +374,18 @@ impl Engine {
         if bound.iter().any(Bound::can_call) { self.beside_rows(true,make) } else { make() }
     }
 
-    /// Make a row that waits to be written together with others.
-    fn insert_waiting(&mut self, events: &mut trigger::Events, bound: &[Bound], input: &[Value]) -> Result<(),SqlError> {
+    /// Make a row that waits to be written together with others. It gets the
+    /// values of `kept` as they are.
+    fn insert_waiting(&mut self, events: &mut trigger::Events, bound: &[Bound], input: &[Value], kept: Option<store::Kept>) -> Result<(),SqlError> {
         self.check_cancel()?;
         let done = match self.new_row(bound,input) {
-            Ok(row) => events.gather(self,0,crate::memory::row_bytes(&row),TOGETHER,row),
+            Ok(row) => {
+                let size = crate::memory::row_bytes(&row).saturating_add(kept.as_ref().map_or(0,|k| k.size()));
+                {
+                    let share = events.share(self);
+                    events.gather(self,0,size,share,(row,kept))
+                }
+            }
             Err(e) => Err(e),
         };
         match done {
@@ -532,7 +544,13 @@ impl Engine {
         let execution = Execution::new(self);
         let (_,mut inputs) = join::bind_from(self,&Scope::default(),from,None)?;
         let mut pending = Vec::new();
-        let mut plan = self.finding(|| access::Path::over(&execution,table,filter.as_ref(),&[],target.only))?;
+        let system = if system_columns::carried(table,target.system_columns) { target.system_columns } else { 0 };
+        let mut blank = vec![Value::Null; table.columns.len()];
+        if system != 0 { system_columns::absent(&mut blank); }
+        let ahead = blank.len();
+        // What the joined tables are read by may say something of the target.
+        let more = if from.is_empty() { None } else { join::target::narrowed(&execution,&inputs,filter.as_ref(),ahead)? };
+        let mut plan = self.finding(|| access::Path::over(&execution,table,more.as_ref().or(filter.as_ref()),&[],target.only))?;
         if at { plan.assured(); }
         self.lock_parts(table,plan.divided())?;
         let calls = filter.as_ref().map_or(false, Bound::can_call) ||
@@ -543,7 +561,6 @@ impl Engine {
         // Only a call can write through the transaction that a scan reads.
         let calls = calls && (!self.objects.functions.is_empty() || filter.as_ref().map_or(false, Bound::writes_large)
             || assignments.map_or(false, |a| a.iter().any(|(_,b)| b.writes_large())));
-        let system = if system_columns::carried(table,target.system_columns) { target.system_columns } else { 0 };
         // The target's row as the statement's expressions read it.
         let read_row = |old: &Row, part: &Table, tid: Option<store::Tid>| -> Result<Row,SqlError> {
             let mut input = old.clone();
@@ -555,15 +572,16 @@ impl Engine {
             }
             Ok(input)
         };
-        let mut blank = vec![Value::Null; table.columns.len()];
-        if system != 0 { system_columns::absent(&mut blank); }
-        let ahead = blank.len();
         let all = filter.iter().chain(assignments.into_iter().flatten().map(|(_,b)| b))
             .map(|b| (ahead,b)).chain(events.returned(table.columns.len())).collect();
         query::unread::leave_out(self,&mut inputs,all);
         let mut sources = self.finding(|| join::scan(&execution,&inputs,&[],filter.as_ref(),ahead,Vec::new()))?;
         for source in &mut sources { source.drain(..ahead.min(source.len())); }
         let width = sources.first().map_or(0,Vec::len);
+        if !from.is_empty() && !at && table.view.is_none() {
+            let found = self.finding(|| join::target::found(&execution,table,filter.as_ref(),ahead,target.only,&plan,&sources))?;
+            if let Some(tids) = found { plan.replace(tids); }
+        }
         let lookup = join::Lookup::new(&execution,filter.as_ref(),&[],&[],ahead,width,&sources)?;
         let mut key = Vec::new();
         let tables = self.members(table,target.only);
@@ -573,19 +591,59 @@ impl Engine {
             ix.unique() && ix.eligible() && values.iter().any(|(i,_)|events.beneath(*i).map_or(false,|i| ix.keys.contains(&m.slot(i)))))));
         let mode = if key_change { locks::UPDATE } else { locks::NO_KEY };
         if let Some(values) = assignments.filter(|_| !calls && !at && system == 0 && policy.is_none() && read.is_none() && below.is_empty()) {
-            let checks = if tables.len() == 1 && plan.spacious() { events.renews(self,table,filter.as_ref(),values)? } else { None };
-            if let Some((checks,values)) = checks {
-                self.finding(|| plan.settle(&execution,table))?;
-                if plan.whole() {
-                    let renewal = trigger::Renewal::of(&events,table,filter.as_ref(),&values,&checks);
-                    let found = self.finding(|| {
-                        let packed = renewal.find(&execution,&plan,(&lookup,&sources))?;
-                        renewal.lock(&execution,packed,(&lookup,&sources))
-                    })?;
+            if from.is_empty() && tables.len() == 1 {
+                if let Some(fill) = events.fills(self,table,filter.as_ref(),values)? {
                     self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
-                    events.renew(self,found)?;
+                    events.fill(self,fill)?;
                     return events.finish(self);
                 }
+                if events.arrays(self,table,filter.as_ref(),values)? { return events.finish(self); }
+            }
+            let checks = if tables.len() == 1 && plan.spacious() { events.rekeys(self,table,filter.as_ref(),values)? } else { None };
+            if let Some((checks,values,turns)) = checks {
+                self.finding(|| plan.settle(&execution,table))?;
+                if plan.whole() {
+                    let wanted = plan.wanted.clone();
+                    let mut renewal = trigger::Renewal::of(&events,table,filter.as_ref(),&values,&checks).turning(&turns,mode);
+                    let alone = matches!(sources.as_slice(),[s] if s.is_empty());
+                    if alone { renewal.leave(&mut plan)?; }
+                    let ready = if renewal.few(self,&plan)? { None } else { self.finding(|| renewal.ready(&execution,&plan,(&lookup,&sources)))? };
+                    plan.wanted = wanted;
+                    match ready {
+                        Some(trigger::Locked::Few(tids)) => if alone { plan.found(tids); },
+                        Some(ready) => {
+                            self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
+                            events.turn(self,ready,&turns)?;
+                            return events.finish(self);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if assignments.is_none() && from.is_empty() && tables.len() == 1 && !calls && !at && system == 0 && policy.is_none() && read.is_none()
+            && below.is_empty() && plan.spacious() {
+            if let Some(erasing) = events.erases(self,table,filter.as_ref())? {
+                self.finding(|| plan.settle(&execution,table))?;
+                if plan.whole() {
+                    let helpers = query::parallel::helpers(&execution,table,None);
+                    let tids = self.finding(|| erasing.find(&execution,&mut plan))?;
+                    if erasing.pays(self,tids.len())? {
+                        let tids = self.finding(|| erasing.lock(&execution,tids))?;
+                        let keys = erasing.keys();
+                        self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
+                        let gone = self.finding(|| keys.lock(self,tids,helpers))?;
+                        events.erase(self,gone)?;
+                        return events.finish(self);
+                    }
+                    plan.found(tids);
+                }
+            }
+        }
+        if assignments.is_none() && policy.is_none() && read.is_none() && below.is_empty() {
+            // Nobody has to see the rest of a row to delete it.
+            if let Some(mut own) = events.forgets(self,table) {
+                if filter.as_ref().map_or(true,|f| query::mark_columns(f,&mut own)) { plan.only(own); }
             }
         }
         let ahead = policy.as_ref().or(read.as_ref()).map_or(Vec::new(),|f| f.ahead(self,&access::terms(filter.as_ref()),table.columns.len()));

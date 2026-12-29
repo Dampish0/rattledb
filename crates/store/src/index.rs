@@ -3,25 +3,99 @@
 //! as the tree stores them. PageRedo 43 carries the same inverse across
 //! restart until the quiescent startup checkpoint.
 use crate::{codec::Input, corrupt, decode_row, encode_row, Shared, State, Tid};
+use crate::images::Target;
 use crate::run::{build, Built};
 use btree::{Btree, BtreeOp, Column, Leaf, NewPages, Spec, LEAF};
 use storage::{BufferPool, Page};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use types::{SqlError, Type, Value};
 use wal::{Kind, PageFrame, Record};
 
 pub(super) fn append(db: &Shared, s: &mut State, rel: u32, page_no: u32, op: &BtreeOp)
     -> Result<u64, SqlError> {
-    let mut payload = Vec::new();
-    op.encode(&mut payload);
-    let kind = Kind::PageRedo { rel, page_no, payload };
-    let end = db.wal.append(&Record::new(0, 0, kind))?;
+    let end = log(db, rel, page_no, op)?;
     s.dirty.entry((rel, page_no)).or_insert(end);
     Ok(end)
 }
 
+/// The part of `append` that needs no lock on the state.
+fn log(db: &Shared, rel: u32, page_no: u32, op: &BtreeOp) -> Result<u64, SqlError> {
+    let mut payload = Vec::new();
+    op.encode(&mut payload);
+    if op.is_image() { db.shorten(&mut payload); }
+    db.wal.append(&Record::new(0, 0, Kind::PageRedo { rel, page_no, payload }))
+}
+
+/// The pages that several threads changed, each with the end of its record.
+/// Whoever has them do it holds the state, and takes these in afterwards: a
+/// checkpoint can't look at it before.
+#[derive(Default)]
+struct Dirty(Mutex<Vec<((u32, u32), u64)>>);
+
+impl Dirty {
+    fn append(&self, db: &Shared, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> {
+        let end = log(db, rel, n, op)?;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(((rel, n), end));
+        Ok(end)
+    }
+
+    fn settle(self, s: &mut State) {
+        for (page, end) in self.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            let first = s.dirty.entry(page).or_insert(end);
+            *first = end.min(*first);
+        }
+    }
+}
+
+/// Add pairs in rising order to an index, with up to `helpers` more threads.
+/// False if one of them can't be there (`Btree::insert_run`).
+pub(crate) fn put_pairs(db: &Shared, s: &mut State, tree: &Btree, pairs: &[btree::NewPair], helpers: usize) -> Result<bool, SqlError> {
+    if helpers == 0 { return tree.insert_run(pairs, &mut |r, n, op| append(db, s, r, n, op)); }
+    let dirty = Dirty::default();
+    let done = tree.insert_run_by(pairs, helpers, &|r, n, op| dirty.append(db, r, n, op));
+    dirty.settle(s);
+    done
+}
+
+/// Take pairs out of an index in the same way. Returns how many were there.
+pub(crate) fn take_pairs(db: &Shared, s: &mut State, tree: &Btree, keys: &[&[u8]], helpers: usize) -> Result<usize, SqlError> {
+    if helpers == 0 { return tree.delete_run(keys, &mut |r, n, op| append(db, s, r, n, op)); }
+    let dirty = Dirty::default();
+    let done = tree.delete_run_by(keys, helpers, &|r, n, op| dirty.append(db, r, n, op));
+    dirty.settle(s);
+    done
+}
+
 /// Made leaves of a tree that is still to be filled.
 pub(crate) type ReadyLeaves = std::collections::VecDeque<(u32, Built)>;
+
+/// The leaves of an index that is written as a whole with many new pairs, made
+/// before anybody had a lock.
+pub(crate) struct Ahead {
+    /// The first block that the file had not, and the pairs that were there.
+    pub first: u32,
+    pub old: Vec<btree::NewPair>,
+    pub leaves: Vec<btree::Made>,
+    /// The record of each of them.
+    pub frames: Vec<PageFrame>,
+}
+
+/// Logs leaves whose records are made, and the pages above them.
+pub(crate) struct Logging<'a> {
+    pub building: Building<'a>,
+    pub frames: std::vec::IntoIter<PageFrame>,
+}
+
+impl NewPages for Logging<'_> {
+    fn append(&mut self, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> { self.building.append(rel, n, op) }
+
+    fn leaves(&mut self, rel: u32, leaves: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> { self.building.leaves(rel, leaves) }
+
+    fn made(&mut self, rel: u32, block: u32) -> Result<u64, SqlError> {
+        let frame = self.frames.next().ok_or_else(corrupt)?;
+        self.building.log(rel, block, &frame)
+    }
+}
 
 /// Logs the pages of a new index.
 pub(super) struct Building<'a> {
@@ -35,9 +109,9 @@ pub(super) struct Building<'a> {
     pub check: &'a mut dyn FnMut() -> Result<(), SqlError>,
 }
 
-pub(crate) fn leaf(rel: u32, leaf: &Leaf<'_>) -> Built {
+pub(crate) fn leaf(to: Target, leaf: &Leaf<'_>) -> Built {
     let image = leaf.page()?;
-    let frame = PageFrame::new(rel, leaf.block(), LEAF, image.as_slice())?;
+    let frame = to.frame(leaf.block(), LEAF, &image)?;
     Ok((image, frame))
 }
 
@@ -69,7 +143,7 @@ impl NewPages for Building<'_> {
             if !fits { break; }
             all.extend(self.ready.pop_front().map(|(_, made)| made));
         }
-        all.extend(build(self.helpers, rel, leaves.get(all.len()..).unwrap_or_default(), leaf));
+        all.extend(build(self.db.making(self.helpers), rel, leaves.get(all.len()..).unwrap_or_default(), leaf));
         for (new, made) in leaves.iter().zip(all) {
             let (image, frame) = made?;
             let end = self.log(rel, new.block(), &frame)?;
@@ -108,7 +182,7 @@ fn put_spec(bytes: &mut Vec<u8>, spec: &Spec) {
     bytes.push(spec.columns.len() as u8);
     for c in &spec.columns {
         bytes.extend_from_slice(&c.ty.oid().to_le_bytes());
-        bytes.push(c.desc as u8 | ((c.nulls_first as u8) << 1));
+        bytes.push(c.form());
     }
 }
 
@@ -121,9 +195,7 @@ fn get_spec(input: &mut Input<'_>, rel: u32) -> Result<Spec, SqlError> {
         // Any other OID is a user's type: an enum, a composite or a range.
         let oid = input.word()?;
         let ty = Type::scalar(oid).or_else(|| Type::extended(oid)).unwrap_or(Type::Named(oid));
-        let flags = input.byte()?;
-        if flags > 3 { return Err(corrupt()); }
-        columns.push(Column { ty, desc: flags & 1 != 0, nulls_first: flags & 2 != 0 });
+        columns.push(Column::formed(ty, input.byte()?).ok_or_else(corrupt)?);
     }
     Ok(Spec { name: rel.to_string(), unique: unique != 0, columns })
 }
@@ -275,4 +347,45 @@ pub(super) fn restore(db: &Shared, inverses: Vec<Vec<u8>>) -> Result<(), SqlErro
     // Reopen with catalog names for diagnostics.
     s.trees.clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The description of an index in an undo record comes back as it was, and
+    /// damaged bytes are an error or another description, never a panic.
+    #[test]
+    fn descriptions_of_indexes() {
+        let mut columns = Vec::new();
+        for (ty, forms) in [(Type::Date, 8u8), (Type::Int4, 4), (Type::Timestamptz, 8), (Type::Interval, 4), (Type::Named(70000), 4)] {
+            columns.extend((0..forms).filter_map(|form| Column::formed(ty, form)));
+        }
+        assert!(columns.len() == 28);
+        let spec = Spec { name: "77".to_string(), unique: true, columns };
+        let mut good = Vec::new();
+        put_spec(&mut good, &spec);
+        assert!(get_spec(&mut Input(&good), 77).ok() == Some(spec));
+        let mut seed = 99u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let mut refused = 0;
+        for _ in 0..20_000 {
+            let mut bad = good.clone();
+            for _ in 0..=next(3) { let at = next(bad.len()); if let Some(b) = bad.get_mut(at) { *b ^= next(256) as u8; } }
+            if next(4) == 0 { bad.truncate(next(good.len())); }
+            let mut input = Input(&bad);
+            match get_spec(&mut input, 77) {
+                Ok(spec) => {
+                    let mut again = Vec::new();
+                    put_spec(&mut again, &spec);
+                    assert!(bad.starts_with(&again));
+                }
+                Err(e) => { refused += 1; assert!(e.code == "XX001"); }
+            }
+        }
+        assert!(refused > 1000);
+    }
 }

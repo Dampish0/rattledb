@@ -14,7 +14,7 @@ pub(crate) fn scratch(name: &str) -> String {
 
 pub(crate) fn open(path: &str) -> Store {
     ok(Store::open(path, Options { frames: 2, segment_size: 4096,
-        checkpoint_bytes: 0, synchronous_commit: true }))
+        checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
 }
 
 fn row(n: i32) -> Vec<Value> {
@@ -46,7 +46,7 @@ fn cancel_and_undo_index_work() {
     assert!(matches!(tx.scan_checked(rel, || Err(cancelled())), Err(e) if e.code == "57014"));
     let spec = btree::Spec {
         name: "idx".to_string(), unique: true,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }],
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }],
     };
     let entries = vec![(vec![Value::Int4(1)], tid)];
     let start = tx.mark();
@@ -83,7 +83,7 @@ fn a_small_pool_undoes_many_pairs() {
     let (rel, first) = setup(&db);
     let spec = btree::Spec {
         name: "idx".to_string(), unique: true,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }],
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }],
     };
     let mut tx = ok(db.begin());
     let index = ok(tx.build_index(spec.clone(), &[(vec![Value::Int4(1)], first)]));
@@ -100,7 +100,7 @@ fn a_small_pool_undoes_many_pairs() {
     ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
     drop(tx);
     drop(db);
-    let small = Options { frames: 2, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true };
+    let small = Options { frames: 2, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open(&dir, small));
     assert!(ok(db.inner.wal.sync_count()) < 60);
     let mut tx = ok(db.begin());
@@ -115,7 +115,7 @@ fn undo_keys_of_user_types() {
     let dir = scratch("enum_undo");
     let db = open(&dir);
     let (rel, tid) = setup(&db);
-    let column = |ty| btree::Column { ty, desc: false, nulls_first: false };
+    let column = |ty| btree::Column { ty, desc: false, nulls_first: false, short: false };
     let spec = btree::Spec {
         name: "idx".to_string(), unique: true,
         columns: vec![column(types::Type::Named(16999)), column(types::Type::Int4.array())],
@@ -150,7 +150,7 @@ fn undo_keys_of_user_types() {
 fn stamped_rows() {
     let values = row(7);
     let old = ok(encode_row(&values));
-    let new = ok(crate::codec::encode_stamped(&values, 41));
+    let new = ok(crate::codec::encode_stamped(&values, 41, &[]));
     assert!(ok(crate::codec::stamp(&old)) == crate::codec::FROZEN_XID);
     assert!(ok(crate::codec::stamp(&new)) == 41);
     assert!(ok(decode_row(&old)) == values && ok(decode_row(&new)) == values);
@@ -245,7 +245,7 @@ fn abort_move_reuse_and_catalog() {
     let db = open(&scratch("abort"));
     let (rel, tid) = setup(&db);
     let mut tx = ok(db.begin());
-    let big = vec![Value::Text("b".repeat(6000))];
+    let big = vec![Value::Text(noise(6000))];
     ok(tx.insert(rel, &big));
     let moved = ok(tx.update(rel, tid, &big));
     assert!(moved.0 != tid.0);
@@ -263,7 +263,7 @@ fn savepoint_and_line_pointer_space() {
     let db = open(&dir);
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
-    let big = vec![Value::Text("a".repeat(8150))];
+    let big = vec![Value::Text(noise(8150))];
     let tid = ok(tx.insert(rel, &big));
     let mark = tx.mark();
     ok(tx.update(rel, tid, &row(2)));
@@ -406,7 +406,7 @@ fn restart_dies_between_two_pages() {
 #[test]
 fn prune_waits_for_the_checkpoint() {
     let dir = scratch("prune");
-    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 0, synchronous_commit: true };
+    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open_managed(&dir, options, || Ok(None)));
     let (rel, tid) = setup(&db);
     let fill = || { let mut tx = ok(db.begin()); for n in 0..200 { ok(tx.insert(rel, &row(n))); } ok(tx.commit()); };
@@ -436,7 +436,7 @@ fn prune_waits_for_the_checkpoint() {
 #[test]
 fn a_fuzzy_checkpoint_puts_nothing_off() {
     let dir = scratch("put-off");
-    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 8192, synchronous_commit: true };
+    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 8192, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open_managed(&dir, options, || Ok(None)));
     let (rel, _) = setup(&db);
     while ok(db.tend()) {}
@@ -538,7 +538,7 @@ fn pages_newer_than_the_log_are_told() {
 #[test]
 fn checkpoints_beside_writers() {
     let dir = scratch("tended");
-    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 30_000, synchronous_commit: true };
+    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 30_000, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open(&dir, options));
     assert!(!ok(db.tend()));
     let (rel, tid) = setup(&db);
@@ -805,7 +805,7 @@ fn databases_copy_isolate_and_drop() {
     let (rel, tid) = setup(&db);
     let spec = btree::Spec {
         name: "idx".to_string(), unique: true,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }],
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }],
     };
     let mut tx = ok(db.begin());
     let index = ok(tx.build_index(spec.clone(), &[(vec![Value::Int4(1)], tid)]));
@@ -1025,7 +1025,7 @@ fn own_rows_by_key() {
     let (rel, first) = setup(&db);
     let spec = btree::Spec {
         name: "own".to_string(), unique: true,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }],
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }],
     };
     let mut tx = ok(db.begin());
     let second = ok(tx.insert(rel, &row(2)));
@@ -1119,7 +1119,7 @@ fn private_definitions() {
     ok(tx.catalog_put(rel, b"new table"));
     let first = ok(tx.insert(rel, &row(1)));
     let spec = btree::Spec { name: "key".to_string(), unique: true,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let index = ok(tx.index_heap(rel, spec.clone(), &[(vec![Value::Int4(1)], first)], || Ok(())));
     assert!(tx.created(rel) && tx.created(index) && !tx.created(old));
     let mark = tx.mark();
@@ -1315,7 +1315,7 @@ fn private_index() {
     // Room for the rows and three sets of keys.
     tx.statement(2, 1 << 24);
     let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let mut rows = Vec::new();
     for n in 0..700i32 {
         let key = if n % 50 == 0 { Value::Null } else { Value::Int4((700 - n) / 3) };
@@ -1369,7 +1369,7 @@ fn runs_of_new_rows() {
     let db = roomy(&dir);
     let (old, _) = setup(&db);
     let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     let mut first = Vec::new();
@@ -1414,7 +1414,7 @@ fn runs_of_new_rows() {
     let mut mark = None;
     for n in 1..=4000 {
         if n == 2500 { mark = Some((tx.mark(), expected.clone())); }
-        let values = if n == 1000 { vec![Value::Int4(n), Value::Text("x".repeat(30_000))] } else { wide(n) };
+        let values = if n == 1000 { vec![Value::Int4(n), Value::Text(noise(30_000))] } else { wide(n) };
         let tid = add(&mut tx, n, &values);
         if n % 900 == 0 {
             // A row of the run changes, another one goes.
@@ -1473,13 +1473,13 @@ fn runs_of_removed_rows() {
     let db = roomy(&dir);
     let _ = setup(&db);
     let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     let mut rows = Vec::new();
     for n in 0..5000 {
         let width = if n % 1000 == 7 { 30_000 } else { n as usize % 200 };
-        rows.push((n, ok(tx.insert(rel, &[Value::Int4(n), Value::Text("w".repeat(width))]))));
+        rows.push((n, ok(tx.insert(rel, &[Value::Int4(n), Value::Text(noise(width))]))));
     }
     let keys = |by: i32| {
         let mut keys: Vec<_> = rows.iter().map(|(n, tid)| (n % by, *tid)).collect();
@@ -1577,7 +1577,7 @@ fn cleared_tables() {
     let db = open(&dir);
     let _ = setup(&db);
     let spec = btree::Spec { name: "one".to_string(), unique: true,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     let mut keys = Vec::new();
@@ -1666,7 +1666,7 @@ fn many_like_one_by_one() {
     let dir = scratch("many_rows");
     let db = open(&dir);
     let spec = |name: &str| btree::Spec { name: name.to_string(), unique: name == "one",
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let mut tx = ok(db.begin());
     let old = ok(tx.create_relation());
     let tid = ok(tx.insert(old, &row(-1)));
@@ -1703,7 +1703,7 @@ fn many_like_one_by_one() {
             let locks: Vec<_> = encoded.iter().filter_map(|k| many.key_lock(b.1, Arc::new(k.clone()))).collect();
             assert!(ok(many.lock_free_keys(&locks, 0)) == locks.len());
             let lacks = |tx: &Txn, keys: &[Vec<u8>]| {
-                let mut keys: Vec<&Vec<u8>> = keys.iter().collect();
+                let mut keys: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
                 keys.sort();
                 ok(tx.lacks_keys(b.1, &keys))
             };
@@ -1753,7 +1753,7 @@ fn many_on_the_serialized_path() {
     let db = open(&dir);
     let _ = setup(&db);
     let spec = |name: &str| btree::Spec { name: name.to_string(), unique: name == "one",
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     let one = ok(tx.index_heap(rel, spec("one"), &[], || Ok(())));
@@ -1762,7 +1762,7 @@ fn many_on_the_serialized_path() {
     let key = |n: i32| vec![Value::Int4(n)];
     let made = |from: i32, to: i32| (from..to).map(|n| {
         let size = if n % 250 == 3 { 30_000 } else { n as usize % 300 };
-        vec![Value::Int4(n), Value::Text("w".repeat(size))]
+        vec![Value::Int4(n), Value::Text(noise(size))]
     }).collect::<Vec<Vec<Value>>>();
     let add = |tx: &mut Txn, from: i32, to: i32| {
         let rows = made(from, to);
@@ -1850,7 +1850,7 @@ fn index_from_encoded_keys() {
     let db = open(&dir);
     let _ = setup(&db);
     let spec = btree::Spec { name: "one".to_string(), unique: true,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let root = image(&db, 1);
     let mut private = definer(&db, &root);
     private.statement(1, 1 << 24);
@@ -1906,13 +1906,13 @@ fn wide_key(n: i32) -> Vec<Value> { vec![Value::Text(format!("{:0300}", n))] }
 
 fn filled_spec(wide: bool) -> btree::Spec {
     let ty = if wide { types::Type::Text } else { types::Type::Int4 };
-    btree::Spec { name: format!("filled {}", wide), unique: wide, columns: vec![btree::Column { ty, desc: false, nulls_first: false }] }
+    btree::Spec { name: format!("filled {}", wide), unique: wide, columns: vec![btree::Column { ty, desc: false, nulls_first: false, short: false }] }
 }
 
 /// For many rows. With `open`, about each page and each few records of the
 /// log wait for the disk.
 fn roomy(path: &str) -> Store {
-    ok(Store::open(path, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
+    ok(Store::open(path, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
 }
 
 fn pairs_of(tx: &Txn, index: u32) -> Vec<(Vec<u8>, Tid)> {
@@ -2068,7 +2068,7 @@ fn images_share_the_keys_of_a_build() {
     let db = open(&dir);
     let _ = setup(&db);
     let spec = |name: &str| btree::Spec { name: name.to_string(), unique: false,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     let mut keys = Vec::new();
@@ -2273,7 +2273,7 @@ fn uncommitted_files_may_vanish() {
     ok(db.checkpoint());
     let first = ok(tx.insert(new, &row(1)));
     let spec = btree::Spec { name: "key".to_string(), unique: true,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let index = ok(tx.build_index(spec, &[(vec![Value::Int4(1)], first)]));
     let second = ok(tx.insert(new, &row(2)));
     assert!(ok(tx.membership(new, index, &[Value::Int4(2)], second, true)));
@@ -2362,9 +2362,41 @@ fn large_catalog_entries() {
     assert!(stored(&db) == expected);
 }
 
+/// `n` letters that no packing makes shorter, always the same ones.
+pub(crate) fn noise(n: usize) -> String {
+    let mut x = 88_172_645_463_325_252u64;
+    (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; char::from(b'0' + (x >> 40) as u8 % 64) }).collect()
+}
+
 /// A row whose encoded length is `n` plus ten.
-fn long(n: usize) -> Vec<Value> {
-    vec![Value::Text((0..n).map(|i| char::from(b'a' + (i % 23) as u8)).collect())]
+fn long(n: usize) -> Vec<Value> { vec![Value::Text(noise(n))] }
+
+/// Long values take less room when they repeat, in the heap and after a restart,
+/// and those of columns that are kept plain don't.
+#[test]
+fn long_values_take_less_room() {
+    let dir = scratch("packed");
+    let db = open(&dir);
+    let row = |n: i32| vec![Value::Int4(n), Value::Text("words that repeat ".repeat(3000)), Value::Bytea(vec![7; 20_000])];
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    ok(tx.catalog_put(rel, b"table"));
+    let first = ok(tx.insert(rel, &row(1)));
+    assert!(tuples(&db, rel) == 1);
+    tx.keep_plain(rel, vec![false, true, false]);
+    let second = ok(tx.insert(rel, &row(2)));
+    assert!(tuples(&db, rel) == 1 + 7);
+    // A row that is written again follows the rule of its time.
+    let second = ok(tx.update(rel, second, &row(3)));
+    tx.keep_plain(rel, Vec::new());
+    let second = ok(tx.update(rel, second, &row(4)));
+    assert!(tuples(&db, rel) == 2);
+    ok(tx.commit());
+    assert!(db.has(wal::Feature::PackedValues));
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    assert!(ok(tx.get(rel, first)) == Some(row(1)) && ok(tx.get(rel, second)) == Some(row(4)));
 }
 
 /// Every tuple of a heap, parts included.
@@ -2501,8 +2533,8 @@ fn rewrite_compacts_or_leaves_all() {
     let dir = scratch("rewrite");
     let db = open(&dir);
     let spec = btree::Spec { name: "idx".to_string(), unique: true,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
-    let wide = |n: i32| vec![Value::Int4(n), Value::Text("x".repeat(if n == 7 { 20000 } else { 1000 }))];
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
+    let wide = |n: i32| vec![Value::Int4(n), Value::Text(noise(if n == 7 { 20000 } else { 1000 }))];
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     let index = ok(tx.build_index(spec.clone(), &[]));
@@ -2562,8 +2594,8 @@ fn rewrite_compacts_or_leaves_all() {
 fn first_images_beside_commits() {
     let db = roomy(&scratch("first_images"));
     let spec = btree::Spec { name: "one".to_string(), unique: false,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
-    let wide = |n: i32| vec![Value::Int4(n), Value::Text("x".repeat(if n % 500 == 3 { 30000 } else { 500 + n as usize % 700 }))];
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
+    let wide = |n: i32| vec![Value::Int4(n), Value::Text(noise(if n % 500 == 3 { 30000 } else { 500 + n as usize % 700 }))];
     let mut tx = ok(db.begin());
     let mut tables = Vec::new();
     for _ in 0..4 {
@@ -2673,7 +2705,7 @@ fn begin(db: &Store) -> crate::checkpoint::Started {
 #[test]
 fn a_checkpoint_counts_when_it_is_written() {
     let dir = scratch("written");
-    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 0, synchronous_commit: true };
+    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open_managed(&dir, options, || Ok(None)));
     let (rel, tid) = setup(&db);
     let redo = || ok(ok(Control::read(&dir)).ok_or(())).redo_lsn;
@@ -2727,7 +2759,7 @@ fn images_made_beforehand() {
     use std::io::{Seek, Write};
     let dir = scratch("beforehand");
     let db = roomy(&dir);
-    let wide = |n: i32, len: usize| vec![Value::Int4(n), Value::Text("w".repeat(len))];
+    let wide = |n: i32, len: usize| vec![Value::Int4(n), Value::Text(noise(len))];
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     ok(tx.catalog_put(rel, b"table"));
@@ -2847,6 +2879,64 @@ fn images_made_beforehand() {
     assert!(ok(tx.scan(rel)) == rows);
 }
 
+/// The leaves that a commit changes are in memory before its turn comes: it
+/// doesn't notice that the file can't be read any more. Without that it does.
+#[test]
+fn leaves_loaded_beforehand() {
+    use std::io::{Seek, Write};
+    let spec = btree::Spec { name: "i".to_string(), unique: false,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
+    let key = |n: i32| vec![Value::Int4(n)];
+    for (case, warm) in [(0, true), (1, false)] {
+        let dir = scratch(&format!("leaves{}", case));
+        let options = || Options { frames: 256, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto };
+        let db = ok(Store::open(&dir, options()));
+        let mut tx = ok(db.begin());
+        let rel = ok(tx.create_relation());
+        ok(tx.catalog_put(rel, b"table"));
+        // Ten rows have each key, so new ones come after those.
+        let mut pairs = Vec::new();
+        for n in 0..20_000 { pairs.push((key(n / 10), ok(tx.insert(rel, &row(n))))); }
+        let index = ok(tx.build_index(spec.clone(), &pairs));
+        ok(tx.catalog_put(index, b"index"));
+        // Make room, as a leaf that is divided needs the next one too.
+        for n in [100, 700, 1300, 1900] {
+            for (key, at) in pairs.iter().skip(n * 10 + 1).take(5) { assert!(ok(tx.index_edit(index, key, *at, false))); }
+        }
+        ok(tx.commit());
+        ok(db.checkpoint());
+        drop(db);
+        // Nothing of the index is in memory now.
+        let db = ok(Store::open(&dir, options()));
+        let mut tx = ok(db.begin());
+        ok(tx.open_index(index, spec.clone()));
+        let budget = Budget::new(1 << 24);
+        let root = ok(tx.prepare_first_live(&budget, 1, 1));
+        ok(tx.commit());
+        let Some(root) = root else { panic!("no snapshot"); };
+        let mut tx = definer(&db, &root);
+        for n in [100, 700, 1300, 1900] {
+            let at = ok(tx.insert(rel, &row(n)));
+            assert!(ok(tx.membership(rel, index, &key(n), at, true)));
+            let Some(old) = pairs.get(n as usize * 10 + 2000).cloned() else { continue; };
+            assert!(ok(tx.membership(rel, index, &old.0, old.1, false)));
+        }
+        if warm { db.warm(&mut tx); }
+        let name = format!("{}/base/{}", dir, index);
+        let size = ok(fs::metadata(&name)).len();
+        assert!(size > 40 * 8192);
+        let mut file = ok(fs::OpenOptions::new().write(true).open(&name));
+        ok(file.seek(std::io::SeekFrom::Start(8192)));
+        ok(file.write_all(&vec![255; size as usize - 8192]));
+        drop(file);
+        let mut writer = ok(db.begin());
+        assert!(tx.replay(&mut writer, &mut []).is_ok() == warm);
+        if warm { ok(writer.commit()); } else { drop(writer); }
+        drop((tx, root, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 /// The new files of a table that is written anew are made before the
 /// transaction's turn comes. What is in the store is the same without them,
 /// and after a restart.
@@ -2855,7 +2945,7 @@ fn new_files_made_beforehand() {
     let dir = scratch("new_files");
     let db = roomy(&dir);
     let spec = btree::Spec { name: "i".to_string(), unique: false,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
     let key = |n: i32| vec![Value::Int4(n)];
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
@@ -3003,4 +3093,62 @@ fn undo_logs_little() {
     same(&db);
     drop(db);
     same(&roomy(&dir));
+}
+
+/// Pairs with short times are taken back by an abort, and at the next start
+/// after a server that ended without one. The old form goes on beside them.
+#[test]
+fn short_time_keys_are_undone() {
+    let dir = scratch("short_times");
+    let db = open(&dir);
+    let moment = |n: i32| match types::parse_text(types::Type::Timestamp, &format!("20{:02}-01-01 10:{:02}", n % 90 + 10, n % 60)) {
+        Ok(v) => vec![v], Err(e) => panic!("{:?}", e),
+    };
+    let spec = |form: u8| btree::Spec { name: "at".to_string(), unique: form & 1 != 0,
+        columns: btree::Column::formed(types::Type::Timestamp, form).into_iter().collect() };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let mut rows = Vec::new();
+    for n in 0..40 { rows.push((moment(n), ok(tx.insert(rel, &row(n))))); }
+    let forms = [0u8, 4, 5, 7];
+    let trees: Vec<u32> = forms.iter().map(|f| {
+        let mut sorted = rows.clone();
+        sorted.sort_by_key(|(v, tid)| (ok(spec(*f).key(v)), *tid));
+        ok(tx.build_index(spec(*f), &sorted))
+    }).collect();
+    ok(tx.commit());
+    let check = |db: &Store| {
+        let tx = ok(db.begin());
+        for (form, tree) in forms.iter().zip(&trees) {
+            let other = spec(form ^ 4);
+            assert!(tx.open_index(*tree, other).is_err());
+            ok(tx.open_index(*tree, spec(*form)));
+            ok(tx.check_index(*tree));
+            let mut wanted: Vec<_> = rows.iter().map(|(v, tid)| (ok(spec(*form).key(v)), *tid)).collect();
+            wanted.sort();
+            assert!(pairs_of(&tx, *tree) == wanted);
+        }
+    };
+    check(&db);
+    // Some new pairs, and some of the old ones away.
+    let change = |db: &Store| {
+        let mut tx = ok(db.begin());
+        for (form, tree) in forms.iter().zip(&trees) { ok(tx.open_index(*tree, spec(*form))); }
+        for n in 40..70 {
+            let tid = ok(tx.insert(rel, &row(n)));
+            for tree in &trees { assert!(ok(tx.index_edit(*tree, &moment(n), tid, true))); }
+        }
+        for (key, tid) in rows.iter().take(20) {
+            for tree in &trees { assert!(ok(tx.index_edit(*tree, key, *tid, false))); }
+        }
+        tx
+    };
+    ok(change(&db).abort());
+    check(&db);
+    let left = change(&db);
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    drop(left);
+    drop(db);
+    let db = open(&dir);
+    check(&db);
 }

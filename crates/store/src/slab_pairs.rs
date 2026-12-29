@@ -68,7 +68,7 @@ pub(crate) struct Order {
 }
 
 /// Pairs that one undo record has.
-pub(super) struct Part {
+pub(crate) struct Part {
     /// Its payload, with pages numbered from zero.
     pub(super) undo: Vec<u8>,
     /// Where each pair begins in it.
@@ -246,6 +246,7 @@ impl Txn {
         let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, wal::Kind::Logical { payload: undo.to_vec() }))?;
         self.last = end;
         self.steps.push(Step::pairs(start, prev, undo.clone(), KeySource::Rows(columns.clone())));
+        self.told(&s)?;
         s.active = Some((self.xid, self.last));
         let strip = Strip::new(&undo, &starts);
         let mut building = Building { db, state: &mut s, helpers: 0, ready: Default::default(), check: &mut || Ok(()) };

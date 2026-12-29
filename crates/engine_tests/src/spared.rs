@@ -1,0 +1,254 @@
+//! What a query doesn't have to read. The plans here are those that a query
+//! of an application gets on a table of some size: each of them would read
+//! all of a table if the rule that it stands for were missing.
+use engine::Engine;
+use store::{Budget, Options};
+
+fn run(e: &mut Engine, text: &str) {
+    let all = match sql::parse(text) { Ok(all) => all, Err(x) => panic!("{}: {:?}", text, x) };
+    for s in &all { if let Err(x) = e.execute(s) { panic!("{}: {:?}", text, x); } }
+}
+
+/// What `text` gives in a session that only reads, from an image of the store
+/// as sessions of a server do: that knows how large the tables are.
+fn rows(e: &mut Engine, text: &str) -> Vec<Vec<Option<String>>> {
+    let all = match sql::parse(text) { Ok(all) => all, Err(x) => panic!("{}: {:?}", text, x) };
+    let Some(statement) = all.first() else { panic!("no statement") };
+    let budget = Budget::new(1 << 30);
+    assert!(e.begin_batch().is_ok());
+    let image = match e.candidate(None, &budget, 1, 1) { Ok(Some(image)) => image, _ => panic!("no image") };
+    assert!(e.end_batch(true).is_ok() && e.pin(image).is_ok());
+    let found = match e.execute(statement) { Ok(r) => r.rows, Err(x) => panic!("{}: {:?}", text, x) };
+    assert!(e.end_batch(false).is_ok());
+    found
+}
+
+fn lines(e: &mut Engine, text: &str) -> String {
+    rows(e, text).into_iter().map(|mut r| r.pop().flatten().unwrap_or_default()).collect::<Vec<_>>().join("\n")
+}
+
+fn shows(e: &mut Engine, query: &str, plan: &str) {
+    let found = lines(e, &format!("EXPLAIN {}", query));
+    assert!(found == plan, "{}\n{}", query, found);
+}
+
+/// Tables of an application: people of four tenants, their posts, the tags of
+/// these, and older posts.
+fn database(name: &str) -> Engine {
+    let dir = match std::env::var("TEST_TMPDIR") { Ok(dir) => format!("{}/{}", dir, name), Err(_) => panic!("missing TEST_TMPDIR") };
+    let mut e = match Engine::open(&dir, Options::default()) { Ok(e) => e, Err(x) => panic!("open failed: {:?}", x) };
+    run(&mut e, "CREATE TABLE u(tenant int, id int, name text, team int, PRIMARY KEY(tenant,id));
+        CREATE TABLE p(id int PRIMARY KEY, tenant int, author int, state text, score int, made int, gone boolean);
+        CREATE TABLE t(post int, tag int, PRIMARY KEY(post,tag)); CREATE TABLE g(id int PRIMARY KEY, name text);
+        CREATE TABLE o(id int PRIMARY KEY, tenant int, made int); CREATE TABLE few(k int, n int);
+        INSERT INTO u SELECT i%4,i,'u'||i,i%50 FROM generate_series(1,6000) i;
+        INSERT INTO p SELECT i,i%4,i*7%6000,CASE WHEN i%100=0 THEN 'open' ELSE 'shut' END,i*31%5000,i*37%24000,i%20=0 FROM generate_series(1,24000) i;
+        INSERT INTO t SELECT i,i*17%2000 FROM generate_series(1,24000) i; INSERT INTO g SELECT i,'g'||i FROM generate_series(0,1999) i;
+        INSERT INTO o SELECT i,i%4,i FROM generate_series(24001,30000) i; INSERT INTO few VALUES (5,1),(6,2),(NULL,3);
+        CREATE INDEX p_tenant ON p(tenant,made DESC); CREATE INDEX p_author ON p(author) WHERE NOT gone; CREATE INDEX p_score ON p(score);
+        CREATE INDEX p_open ON p(made) WHERE state <> 'shut'; CREATE INDEX t_tag ON t(tag)");
+    e
+}
+
+/// A constant is a part of the key that a join looks for, and what is equal
+/// to a constant is one.
+#[test]
+fn joins_know_constants() {
+    let mut e = database("joins_know_constants");
+    shows(&mut e, "SELECT p.id, u.name FROM p JOIN u ON u.id = p.author WHERE u.tenant = 1 AND p.id < 9", "Nested Loop
+  ->  Index Scan using p_pkey on p
+        Index Cond: (id < 9)
+  ->  Index Scan using u_pkey on u
+        Index Cond: ((tenant = 1) AND (id = p.author))");
+    shows(&mut e, "SELECT p.id, t.tag FROM p JOIN t ON t.post = p.id WHERE p.id = 77", "Hash Join
+  Hash Cond: (p.id = t.post)
+  ->  Index Scan using p_pkey on p
+        Index Cond: (id = 77)
+  ->  Hash
+        ->  Index Scan using t_pkey on t
+              Index Cond: (post = 77)");
+    shows(&mut e, "SELECT u.name FROM u WHERE (tenant, id) IN ((1, 1), (2, 6))", "Index Scan using u_pkey on u
+  Index Cond: (((tenant = 1) AND (id = 1)) OR ((tenant = 2) AND (id = 6)))");
+    assert!(e.close().is_ok());
+}
+
+/// Joins begin where few rows are, wherever that is written.
+#[test]
+fn joins_begin_with_few_rows() {
+    let mut e = database("joins_begin_with_few_rows");
+    let plan = lines(&mut e, "EXPLAIN SELECT p.id FROM p JOIN t ON t.post = p.id JOIN g ON g.id = t.tag WHERE g.id = 18");
+    assert!(!plan.contains("Seq Scan") && plan.contains("Index Cond: (tag = 18)") && plan.contains("Index Cond: (id = t.post)"), "{}", plan);
+    // A partial index serves a join that has its condition.
+    let plan = lines(&mut e, "EXPLAIN SELECT u.id, p.id FROM u JOIN p ON p.author = u.id AND NOT p.gone WHERE u.tenant = 1 AND u.id < 300");
+    assert!(plan.contains("Index Scan using p_author on p\n        Index Cond: (author = u.id)"), "{}", plan);
+    let plan = lines(&mut e, "EXPLAIN SELECT u.id, p.id FROM u JOIN p ON p.author = u.id WHERE u.tenant = 1 AND u.id < 300");
+    assert!(!plan.contains("p_author"), "{}", plan);
+    // The rows to change are looked up by those that say how.
+    shows(&mut e, "UPDATE p SET score = f.n FROM few f WHERE p.id = f.k", "Update on p
+  ->  Nested Loop
+        ->  Seq Scan on few f
+        ->  Index Scan using p_pkey on p
+              Index Cond: (id = f.k)");
+    shows(&mut e, "DELETE FROM t USING few f WHERE t.post = f.k AND t.tag > 3", "Delete on t
+  ->  Nested Loop
+        ->  Seq Scan on few f
+        ->  Index Scan using t_pkey on t
+              Index Cond: (post = f.k)
+              Filter: (tag > 3)");
+    assert!(e.close().is_ok());
+}
+
+/// The first rows of an order, and the least and the greatest, come from an
+/// index that has it, or a part of it.
+#[test]
+fn first_rows_come_first() {
+    let mut e = database("first_rows_come_first");
+    shows(&mut e, "SELECT p.id, u.name FROM p JOIN u ON u.tenant = p.tenant AND u.id = p.author WHERE p.tenant = 2 ORDER BY p.made DESC, p.id LIMIT 7", "Limit
+  ->  Incremental Sort
+        Sort Key: p.made DESC, p.id
+        Presorted Key: p.made DESC
+        ->  Nested Loop
+              ->  Index Scan using p_tenant on p
+                    Index Cond: (tenant = 2)
+              ->  Index Scan using u_pkey on u
+                    Index Cond: ((tenant = 2) AND (id = p.author))");
+    // The condition that no index answers is tested first, as in PostgreSQL.
+    shows(&mut e, "SELECT id FROM p WHERE tenant = 1 AND state LIKE '%pen' ORDER BY made DESC, id LIMIT 5", "Limit
+  ->  Incremental Sort
+        Sort Key: made DESC, id
+        Presorted Key: made DESC
+        ->  Index Scan using p_tenant on p
+              Index Cond: (tenant = 1)
+              Filter: (state ~~ '%pen'::text)");
+    shows(&mut e, "SELECT max(made) FROM p WHERE tenant = 3", "Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan using p_tenant on p
+                Index Cond: (tenant = 3)");
+    assert!(e.close().is_ok());
+}
+
+/// Conditions on what a sub-query gives reach the tables that it reads, but
+/// never past a LIMIT or into a part of a partition.
+#[test]
+fn conditions_reach_into_queries() {
+    let mut e = database("conditions_reach_into_queries");
+    for (query, reached) in [("SELECT * FROM (SELECT id, made FROM p UNION ALL SELECT id, made FROM o) x WHERE id = 77", true),
+        ("SELECT * FROM (SELECT post, tag, row_number() OVER (PARTITION BY post ORDER BY tag DESC) n FROM t) x WHERE post = 77 AND n = 1", true),
+        ("SELECT * FROM (SELECT post, max(tag) m FROM t GROUP BY post) x WHERE post = 77 AND m > 1", true),
+        ("SELECT * FROM (SELECT DISTINCT ON (post) post, tag FROM t ORDER BY post, tag DESC) x WHERE post = 77", true),
+        ("SELECT * FROM (SELECT post, tag, row_number() OVER (PARTITION BY post ORDER BY tag DESC) n FROM t) x WHERE tag = 77", false),
+        ("SELECT * FROM (SELECT post, max(tag) m FROM t GROUP BY post LIMIT 100) x WHERE post = 77", false),
+        ("SELECT * FROM (SELECT DISTINCT ON (post) post, tag FROM t ORDER BY post, tag DESC) x WHERE tag = 77", false)] {
+        let plan = lines(&mut e, &format!("EXPLAIN {}", query));
+        assert!(plan.contains("Seq Scan") != reached, "{}\n{}", query, plan);
+    }
+    // Alternatives that no row can be there for leave the others to an index.
+    let plan = lines(&mut e, "EXPLAIN SELECT id FROM p WHERE (7 IS NULL OR score = 7)");
+    assert!(plan.contains("p_score"), "{}", plan);
+    // A value that passes the condition of a partial index is enough for it.
+    let plan = lines(&mut e, "EXPLAIN SELECT id FROM p WHERE state = 'open' AND made = 5");
+    assert!(plan.contains("p_open"), "{}", plan);
+    let plan = lines(&mut e, "EXPLAIN SELECT id FROM p WHERE state = 'shut' AND made = 5");
+    assert!(!plan.contains("p_open"), "{}", plan);
+    assert!(e.close().is_ok());
+}
+
+/// The rows on the left side say which groups a sub-query has to make. No
+/// plan shows that, so the rows that are read are counted.
+#[test]
+fn keys_reach_into_groups() {
+    let mut e = database("keys_reach_into_groups");
+    let read = |e: &mut Engine| -> i64 {
+        let found = rows(e, "SELECT coalesce(seq_tup_read, 0) + coalesce(idx_tup_fetch, 0) FROM pg_stat_user_tables WHERE relname = 't'");
+        found.into_iter().flatten().flatten().next().and_then(|n| n.parse().ok()).unwrap_or(i64::MAX)
+    };
+    for join in ["LEFT JOIN", "JOIN"] {
+        let before = read(&mut e);
+        let found = rows(&mut e, &format!("SELECT f.n, x.m FROM few f {} (SELECT post, max(tag) m FROM t GROUP BY post) x ON x.post = f.k ORDER BY 1", join));
+        assert!(found.len() == if join == "JOIN" { 2 } else { 3 } && found.first() == Some(&vec![Some("1".to_string()), Some("85".to_string())]));
+        let more = read(&mut e).saturating_sub(before);
+        assert!(more < 100, "{}: {} rows read", join, more);
+    }
+    assert!(e.close().is_ok());
+}
+
+/// A value that most rows have is no reason to read them by an index.
+#[test]
+fn common_values_read_the_table() {
+    let mut e = database("common_values_read_the_table");
+    run(&mut e, "CREATE INDEX p_state ON p(state)");
+    shows(&mut e, "SELECT score FROM p WHERE state = 'shut'", "Seq Scan on p
+  Filter: (state = 'shut'::text)");
+    shows(&mut e, "SELECT score FROM p WHERE state = 'open'", "Index Scan using p_state on p
+  Index Cond: (state = 'open'::text)");
+    // Many rows that look for a key are worth a hash table.
+    let plan = lines(&mut e, "EXPLAIN SELECT p.id, u.name FROM p JOIN u ON u.id = p.author AND u.tenant = p.tenant WHERE p.state = 'shut'");
+    assert!(plan.contains("Hash Join") && plan.contains("Seq Scan on p"), "{}", plan);
+    assert!(e.close().is_ok());
+}
+
+/// The rows of one patient are few, and only one index knows that. Those by
+/// clinic and by doctor would find the rows of all patients.
+#[test]
+fn an_index_finds_more_than_the_filter_keeps() {
+    let mut e = database("an_index_finds_more_than_the_filter_keeps");
+    run(&mut e, "CREATE TABLE clinic(id int PRIMARY KEY, name text); CREATE TABLE doctor(id int PRIMARY KEY, name text, town int);
+        CREATE TABLE visit(id int PRIMARY KEY, patient int, doctor int, clinic int, made int, state text);
+        INSERT INTO clinic SELECT i,'c'||i FROM generate_series(1,120) i; INSERT INTO doctor SELECT i,'d'||i,i%100 FROM generate_series(1,900) i;
+        INSERT INTO visit SELECT i,CASE WHEN i%100=0 THEN 7 ELSE i%4000 END,i*7%900+1,i*11%120+1,i,CASE i%3 WHEN 0 THEN 'booked' ELSE 'done' END FROM generate_series(1,40000) i;
+        CREATE INDEX visit_patient ON visit(patient); CREATE INDEX visit_doctor ON visit(doctor,made); CREATE INDEX visit_clinic ON visit(clinic,made)");
+    let plan = lines(&mut e, "EXPLAIN SELECT visit.id, doctor.name, clinic.name FROM visit JOIN doctor ON visit.doctor = doctor.id JOIN clinic ON visit.clinic = clinic.id
+        WHERE visit.patient = 7 ORDER BY visit.made DESC, visit.id DESC");
+    assert!(plan.contains("Index Cond: (patient = 7)") && !plan.contains("visit_clinic") && !plan.contains("visit_doctor"), "{}", plan);
+    // One doctor in a hundred: their visits are far fewer than half of all.
+    run(&mut e, "CREATE INDEX visit_state ON visit(state)");
+    let plan = lines(&mut e, "EXPLAIN SELECT count(*) FROM visit JOIN doctor ON visit.doctor = doctor.id JOIN clinic ON visit.clinic = clinic.id
+        WHERE visit.state = 'booked' AND doctor.town = 5");
+    assert!(plan.contains("visit_doctor") && !plan.contains("visit_state"), "{}", plan);
+    // Here the state leaves fewer rows than the doctors have, which shows only while these are looked up.
+    run(&mut e, "UPDATE visit SET state = 'late' WHERE id % 16 = 0");
+    let late = "SELECT count(*), sum(visit.id) FROM visit JOIN doctor ON visit.doctor = doctor.id WHERE visit.state = 'late' AND doctor.town < 20";
+    let gone = "SELECT count(*), sum(id) FROM visit WHERE state = 'gone'";
+    let expected = lines(&mut e, late);
+    run(&mut e, "UPDATE visit SET state = 'gone' FROM doctor WHERE visit.doctor = doctor.id AND visit.state = 'late' AND doctor.town < 20");
+    let (left, moved) = (lines(&mut e, "SELECT count(*) FROM visit WHERE state = 'late'"), lines(&mut e, gone));
+    assert!(moved == expected && left == "2000", "{} {} {}", moved, expected, left);
+    assert!(e.close().is_ok());
+}
+
+/// A fifth of the few towns are open, and they were written last. The first
+/// rows of the pages say that none is, for which the order asked for is wrong.
+#[test]
+fn a_small_table_is_sampled_all_over() {
+    let mut e = database("a_small_table_is_sampled_all_over");
+    run(&mut e, "CREATE TABLE town(id int PRIMARY KEY, state text); CREATE TABLE stay(id int PRIMARY KEY, town int, state text);
+        INSERT INTO town SELECT i,CASE WHEN i>240 THEN 'x' ELSE 'y' END FROM generate_series(1,300) i;
+        INSERT INTO stay SELECT i,i*7%300+1,CASE i%3 WHEN 0 THEN 'booked' ELSE 'done' END FROM generate_series(1,30000) i;
+        CREATE INDEX stay_town ON stay(town); CREATE INDEX stay_state ON stay(state)");
+    let plan = lines(&mut e, "EXPLAIN SELECT v.id FROM stay v JOIN town k ON k.id = v.town WHERE k.state = 'x' AND v.state = 'booked' ORDER BY v.id DESC LIMIT 10");
+    assert!(plan.contains("stay_pkey") && !plan.contains("Sort"), "{}", plan);
+    assert!(e.close().is_ok());
+}
+
+/// A server that has just started, or whose database is larger than the memory
+/// for its images, has to estimate how large a table is. These statements run
+/// without an image. The plans are those that the exact number gives.
+#[test]
+fn sizes_are_estimated() {
+    let mut e = database("sizes_are_estimated");
+    for query in [
+        "SELECT p.id, u.name FROM p JOIN u ON u.tenant = p.tenant AND u.id = p.author WHERE p.tenant = 1 ORDER BY p.made DESC, p.id LIMIT 5",
+        "SELECT p.id FROM p JOIN t ON t.post = p.id JOIN g ON g.id = t.tag WHERE g.name = 'g7' ORDER BY p.id",
+        "SELECT p.made FROM p WHERE p.tenant = 1 AND p.score = 31",
+    ] {
+        let text = format!("EXPLAIN {}", query);
+        let known = lines(&mut e, &text);
+        let all = match sql::parse(&text) { Ok(all) => all, Err(x) => panic!("{}: {:?}", text, x) };
+        let Some(statement) = all.first() else { panic!("no statement") };
+        let found = match e.execute(statement) { Ok(r) => r.rows, Err(x) => panic!("{}: {:?}", text, x) };
+        let found = found.into_iter().map(|mut r| r.pop().flatten().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+        assert!(found == known, "{}\nestimated:\n{}\nknown:\n{}", query, found, known);
+        assert!(known.contains("Index"), "{}", known);
+    }
+}

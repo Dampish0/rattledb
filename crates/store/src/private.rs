@@ -32,8 +32,12 @@ pub enum Change {
     Rewrite(u32,Tid,Arc<Vec<u8>>,Vec<(u32,Vec<Value>)>),
     /// The same for many rows of a table.
     Renew(u32,Arc<crate::Renewal>),
+    /// Many rows of a table go, with their entries in all indexes.
+    Erase(u32,Arc<crate::Erasure>),
     /// All rows of a table that has just been cleared.
     Block(u32,Arc<crate::Block>),
+    /// Many new rows of a table, with their entries in all indexes.
+    Bulk(u32,Arc<crate::Bulk>),
     /// A new heap under a reserved OID.
     Create(u32),
     /// A new index of a heap with all its entries, in order: relation,
@@ -46,6 +50,8 @@ pub enum Change {
     /// An index gets these entries for all that it had: relation, index, keys
     /// as the tree holds them, in order.
     Refill(u32,u32,Arc<Keys>),
+    /// New values of a column for all rows of a table.
+    Filled(u32,Arc<crate::filling::Laying>),
     /// A catalog entry's value before and after.
     Define(u32,Option<Arc<Vec<u8>>>,Option<Arc<Vec<u8>>>),
 }
@@ -89,7 +95,7 @@ pub(crate) struct Writes {
     /// Live counters of sequences created here. As everywhere, rolling back
     /// to a savepoint doesn't take them back.
     counters: std::cell::RefCell<BTreeMap<u32,Counter>>,
-    base: Option<SnapshotGuard>,
+    pub(crate) base: Option<SnapshotGuard>,
     /// Whether the snapshot still lacks the edits.
     pub(crate) unstaged: crate::late::Late,
     /// The image with all edits, while a query goes on reading the view that
@@ -97,6 +103,9 @@ pub(crate) struct Writes {
     ahead: Option<SnapshotGuard>,
     held: Held,
     pub edits: Vec<(CommandId,Edit)>,
+    /// The sum of their `Edit::count`: a statement among many small commits
+    /// asks for it after each of those.
+    pub(crate) count: usize,
     pub(crate) log: Vec<Change>,
     /// Estimated bytes of each `edits`/`log` pair, charged to `meter`.
     sizes: Vec<usize>,
@@ -106,9 +115,13 @@ pub(crate) struct Writes {
     touched: Arc<BTreeSet<(u32,Tid)>>,
     /// And those that `Edit::Renew` changed, by their tables.
     renewals: Vec<(u32,Arc<crate::Renewal>)>,
+    /// Those that `Edit::Erase` took away.
+    erasures: Vec<(u32,Arc<crate::Erasure>)>,
     /// Tables with nothing but rows of this transaction, each with the place
     /// of its last `Edit::Block`.
     pub(crate) remade: BTreeMap<u32,usize>,
+    /// Tables that it has a fill for.
+    pub(crate) filled: BTreeSet<u32>,
     next: u32,
     /// The last constraint overlay: published CSN, edits staged, image.
     /// Boxed so that `Writes`, and every frame holding a `Txn`, stays small.
@@ -135,7 +148,10 @@ fn weight(e:&Edit) -> usize {
         Edit::Define(_,_,Some(v)) => v.len(),
         // Both share it all.
         Edit::Renew(_,new) => new.held() / 2,
+        Edit::Erase(_,gone) => gone.held() / 2,
         Edit::Block(_,new) => new.held() / 2,
+        Edit::Filled(_,fill) => fill.weight() / 2,
+        Edit::Bulk(_,new) => new.held() / 2,
         // Both copies share the keys.
         Edit::Fill(_,_,keys) | Edit::Refill(_,keys) => keys.len().saturating_mul(48).saturating_add(keys.bytes()) / 2,
         Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => 0,
@@ -145,6 +161,7 @@ fn weight(e:&Edit) -> usize {
 
 /// What a change holds that its edit doesn't.
 fn extra(c:&Change) -> usize {
+    if let Change::Filled(_,new) = c { return new.weight(); }
     let Change::Rewrite(_,_,_,keys) = c else { return 0; };
     keys.iter().flat_map(|(_,key)| key).fold(keys.len().saturating_mul(48),|n,v| {
         let text = if let Value::Text(s) = v { s.len() } else { 0 };
@@ -178,6 +195,9 @@ const SHARE: usize = 16;
 /// It holds the records until the commit is installed, which takes longer the
 /// more it changes.
 const IMAGES: usize = 32;
+/// More of them if they are to be packed, which takes several times as long as
+/// the checksum. These are up to 4 MB.
+const PACKED: usize = 512;
 
 impl Store {
     /// Load the pages of the rows that `tx` changed in its private set, so
@@ -188,6 +208,7 @@ impl Store {
     /// than all else that the installation has to do for a short commit.
     pub fn warm(&self,tx:&mut Txn) {
         tx.images.clear();
+        let room = if tx.packs { PACKED } else { IMAGES };
         let db = &self.inner;
         let most = db.pool.frames() / SHARE;
         let mut pages = BTreeSet::new();
@@ -205,6 +226,14 @@ impl Store {
                     db.pool.warm(phys,row.0.0);
                 }
             }
+            if let Edit::Erase(rel,gone) = edit {
+                if tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*rel)) { continue; }
+                let Some(phys) = tx.snapshot.as_ref().and_then(|v| v.file(*rel)) else { continue; };
+                for tid in gone.tids() {
+                    if pages.len() >= most { break; }
+                    pages.insert((phys,tid.0));
+                }
+            }
             let Edit::Row(rel,Some(tid),_) = edit else { continue };
             if synthetic(*tid) || tx.private.remade.contains_key(rel) || tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*rel)) { continue; }
             // The snapshot knows the files. The state would too, but whoever
@@ -213,12 +242,36 @@ impl Store {
             if let Some(phys) = tx.snapshot.as_ref().and_then(|v| v.file(*rel)) { pages.insert((phys,tid.0)); }
             if pages.len() >= most { break; }
         }
+        self.warm_leaves(tx,most);
         for (rel,n) in db.pool.unready(&pages) {
             db.pool.warm(rel,n);
-            if tx.images.len() >= IMAGES { continue; }
+            if tx.images.len() >= room { continue; }
             let Some(p) = db.pool.unlogged(rel,n) else { continue; };
-            let Ok(frame) = wal::PageFrame::new(rel,n,storage::IMAGE,p.as_slice()) else { continue; };
+            let Ok(frame) = (crate::images::Target { file: rel, packs: tx.packs }).frame(n,storage::IMAGE,&p) else { continue; };
             tx.images.push(Ready { rel, n, lsn: storage::page::lsn(&p), frame });
+        }
+    }
+
+    /// The same for the leaves that get or lose single entries. A statement
+    /// has read those of a unique index, but those of others only change now.
+    /// In an index that is larger than memory and whose keys come in no order,
+    /// nearly each entry has to wait for the disk. A database that has an image
+    /// is much smaller than memory and doesn't need this.
+    fn warm_leaves(&self,tx:&Txn,most:usize) {
+        let Some(view) = tx.snapshot.as_ref().filter(|v| v.is_live()) else { return; };
+        let db = &self.inner;
+        let mut leaves = BTreeSet::new();
+        for (_,edit) in &tx.private.edits {
+            let Edit::Pair(index,key,tid,added) = edit else { continue };
+            if tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*index)) { continue; }
+            let Some(tree) = view.tree(*index) else { continue; };
+            if *added && tree.specification().unique { continue; }
+            // A new row has no place yet. Most come after all others.
+            let tid = if synthetic(*tid) { (u32::MAX,u16::MAX) } else { *tid };
+            let Ok(Some(n)) = tree.leaf_of(&btree::packed(key.clone(),tid)) else { continue; };
+            if !leaves.insert((*index,n)) { continue; }
+            if let Some(phys) = view.file(*index) { db.pool.warm(phys,n); }
+            if leaves.len() >= most { break; }
         }
     }
 }
@@ -240,13 +293,13 @@ impl Txn {
     /// Whether the statement that starts may keep its new relations and
     /// definitions in the private set. Without this they need the lease.
     pub fn define_privately(&mut self,on:bool) {
-        self.private.definitions = on && self.private.enabled && self.snapshot.is_some();
+        self.private.definitions = on && self.private.enabled && self.snapshot.as_ref().map_or(false,|view| !view.is_live());
         self.private.redefined |= self.private.definitions;
         self.private.solitary = (self.private.definitions || self.private.solitary) && self.sole_writer();
         self.private.crowded.set(false);
     }
 
-    fn sole_writer(&self) -> bool {
+    pub(crate) fn sole_writer(&self) -> bool {
         self.locks.as_ref().map_or(false,|l| l.manager.holds(l.pid,&Resource::Writers,locks::EXCLUSIVE))
     }
 
@@ -261,7 +314,7 @@ impl Txn {
 
     /// Whether the running statement was denied for a reason that is still
     /// there when nobody else writes in the database.
-    pub fn crowded(&self) -> bool { self.private.crowded.get() }
+    pub fn crowded(&self) -> bool { self.private.crowded.get() || self.out_of_reach() }
 
     /// Whether the running statement may define privately.
     pub fn defining(&self) -> bool { self.private.definitions }
@@ -453,8 +506,10 @@ impl Txn {
         SqlError::new("53200","private write set moved to the serialized path".to_string())
     }
 
+    /// The statement can run in another way if there was no room for this one,
+    /// unless it writes to the store itself already.
     fn spill(&self,e:SqlError) -> SqlError {
-        if e.code == "53200" { self.fallback() } else { e }
+        if e.code == "53200" && self.owner.is_none() { self.fallback() } else { e }
     }
 
     /// READ COMMITTED sets may use a quarter of the reader budget, and three
@@ -511,10 +566,11 @@ impl Txn {
     }
 
     /// The overlay of a newer root. A large set isn't staged once more for
-    /// each commit of others, unless that is less work than theirs.
+    /// each commit of others, unless that is less work than theirs. One that is
+    /// late has to be: the snapshot lacks it.
     pub(crate) fn carried(&self,root:SnapshotGuard) -> Result<SnapshotGuard,SqlError> {
         let edits = self.edit_count();
-        if edits >= LARGE {
+        if edits >= LARGE && !self.late() {
             if let (Some(base),Some(own),Some(meter)) = (&self.private.base,&self.snapshot,&self.private.meter) {
                 let mut image = root.fork(meter)?;
                 if image.follow_up(base,own,edits)? { return Ok(image); }
@@ -604,12 +660,15 @@ impl Txn {
         self.private.bytes = self.private.bytes.saturating_sub(removed);
         self.private.sizes.truncate(n);
         *self.private.checked.get_mut() = None;
+        let gone = self.private.edits.get(n..).map_or(0,|t|t.iter().fold(0usize,|all,(_,e)|all.saturating_add(e.count())));
+        self.private.count = self.private.count.saturating_sub(gone);
         self.private.edits.truncate(n);
         self.private.renewed = self.private.edits.iter().any(|(_,e)| matches!(e,Edit::Clear(_)));
         self.private.look = 0;
         self.private.log.truncate(n);
         self.private.remade = self.private.edits.iter().enumerate().filter(|(_,(_,e))| matches!(e,Edit::Block(..)))
             .map(|(n,(_,e))| (e.relation(),n)).collect();
+        self.private.filled = self.private.edits.iter().filter(|(_,e)| matches!(e,Edit::Filled(..))).map(|(_,e)| e.relation()).collect();
         self.private.touched = Arc::default();
         for change in &self.private.log {
             if let Change::Row(rel,tid,..) | Change::Rewrite(rel,tid,..) = change {
@@ -619,6 +678,8 @@ impl Txn {
         // There are as many as the log still has.
         let left = self.private.log.iter().filter(|c| matches!(c,Change::Renew(..))).count();
         self.private.renewals.truncate(left);
+        let left = self.private.log.iter().filter(|c| matches!(c,Change::Erase(..))).count();
+        self.private.erasures.truncate(left);
         let root = self.private.base.clone().ok_or_else(corrupt)?;
         if self.defers() {
             self.postpone(root);
@@ -649,7 +710,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => one.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => one.record_key(*index, key.clone()),
-                Edit::Renew(rel,_) | Edit::Block(rel,_) => one.record_rel_all(*rel),
+                Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Bulk(rel,_) | Edit::Filled(rel,_) => one.record_rel_all(*rel),
                 Edit::Clear(rel) => one.record_rel_all(*rel),
                 Edit::Refill(index,_) => one.record_index_all(*index),
                 Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => {}
@@ -657,13 +718,15 @@ impl Txn {
             s.check_write(&one)?;
         }
         let size = weight(&e).saturating_add(extra(&change));
-        let late = self.fork_private(if Self::plain(&e) { 1 } else { usize::MAX },size)?;
+        let late = self.fork_private(if Self::plain(&e) { 1 } else { usize::MAX },size,Some((&e,size)))?;
         self.private.meter.as_ref().ok_or_else(corrupt)?.add(size);
         self.private.bytes = self.private.bytes.saturating_add(size);
         self.private.sizes.push(size);
         self.private.log.push(change);
         self.private.renewed |= matches!(e,Edit::Clear(_));
         if let Edit::Block(rel,_) = &e { self.private.remade.insert(*rel,self.private.edits.len()); }
+        if let Edit::Filled(rel,_) = &e { self.private.filled.insert(*rel); }
+        self.private.count = self.private.count.saturating_add(e.count());
         self.private.edits.push((self.journal.command,e.clone()));
         if late { return Ok(()); }
         self.widen();
@@ -676,8 +739,10 @@ impl Txn {
     pub(crate) fn append_many(&mut self,new:Vec<(Edit,Change)>) -> Result<(),SqlError> {
         if new.is_empty() { return Ok(()); }
         let few = new.len() < LARGE && new.iter().all(|(e,_)| Self::plain(e));
+        // Only plain ones wait for being small: any other has a rule of its own.
         let size = if few { new.iter().fold(0usize,|n,(e,c)| n.saturating_add(weight(e)).saturating_add(extra(c))) } else { usize::MAX };
-        let late = self.fork_private(new.len(),size)?;
+        let block = match new.as_slice() { [(e,c)] if !few => Some((e,weight(e).saturating_add(extra(c)))), _ => None };
+        let late = self.fork_private(new.len(),size,block)?;
         let start = self.private.edits.len();
         let mut total = 0usize;
         for (e,change) in new {
@@ -685,6 +750,7 @@ impl Txn {
             total = total.saturating_add(size);
             self.private.sizes.push(size);
             self.private.log.push(change);
+            self.private.count = self.private.count.saturating_add(e.count());
             self.private.edits.push((self.journal.command,e));
         }
         self.private.meter.as_ref().ok_or_else(corrupt)?.add(total);
@@ -699,7 +765,8 @@ impl Txn {
 
     /// Before `more` edits of `size` bytes: a view of its own to stage them
     /// in, or true if they can wait until someone reads what they change.
-    fn fork_private(&mut self,more:usize,size:usize) -> Result<bool,SqlError> {
+    /// So can `block`, if that is the only one, with many rows and its own size.
+    fn fork_private(&mut self,more:usize,size:usize,block:Option<(&Edit,usize)>) -> Result<bool,SqlError> {
         if self.private.held.on { self.onward()?; }
         // A query that writes by itself, as `lo_put` does for each row.
         if self.private.ahead.is_some() { return Err(self.fallback()); }
@@ -715,7 +782,7 @@ impl Txn {
             self.awaits(root);
         }
         if self.private.withheld { return self.fitting().map(|()| true); }
-        if self.defers_more(more,size) { return Ok(true); }
+        if self.defers_more(more,size) || block.map_or(false,|(e,own)| self.defers_block(e,own)) { return Ok(true); }
         self.settle()?;
         Ok(false)
     }
@@ -735,6 +802,16 @@ impl Txn {
         Ok((self.private.next,u16::MAX))
     }
 
+    /// The number that the next new row has in its name.
+    pub(crate) fn next_name(&self) -> Result<u32,SqlError> { self.private.next.checked_add(1).ok_or_else(corrupt) }
+
+    /// The next `count` names are taken.
+    pub(crate) fn name_rows(&mut self,count:usize) -> Result<(),SqlError> {
+        self.private.next = u32::try_from(count).ok().and_then(|n|self.private.next.checked_add(n))
+            .ok_or_else(||SqlError::new("54000","private tuple limit exceeded".to_string()))?;
+        Ok(())
+    }
+
     /// Note that this transaction changed rows that others may know.
     pub(crate) fn touch(&mut self,rel:u32,tids:&[Tid]) {
         let touched = Arc::make_mut(&mut self.private.touched);
@@ -743,11 +820,15 @@ impl Txn {
 
     /// Whether this transaction made the row or changed it.
     fn own(&self,rel:u32,tid:Tid) -> bool {
-        synthetic(tid) || self.private.remade.contains_key(&rel) || self.private.touched.contains(&(rel,tid)) || self.private.renewals.iter().any(|(r,new)| *r == rel && new.has(tid))
+        synthetic(tid) || self.private.remade.contains_key(&rel) || self.private.filled.contains(&rel) || self.private.touched.contains(&(rel,tid)) || self.private.renewals.iter().any(|(r,new)| *r == rel && new.has(tid))
+            || self.private.erasures.iter().any(|(r,gone)| *r == rel && gone.has(tid))
     }
 
     /// The same for all rows of `Edit::Renew`, after it was appended.
     pub(crate) fn note_renewal(&mut self,rel:u32,new:Arc<crate::Renewal>) { self.private.renewals.push((rel,new)); }
+
+    /// The same for those of `Edit::Erase`.
+    pub(crate) fn note_erasure(&mut self,rel:u32,gone:Arc<crate::Erasure>) { self.private.erasures.push((rel,gone)); }
 
     /// Whether the set may have rows that are new.
     pub(crate) fn has_new_rows(&self) -> bool { self.private.next != 0 }
@@ -758,7 +839,7 @@ impl Txn {
             None => self.new_name()?,
         };
         let new = match row {
-            Some(row) => Some(Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?)),
+            Some(row) => Some(Arc::new(self.stamped_row(rel,row,old)?)),
             None => None,
         };
         self.append_private(Edit::Row(rel,old,new.clone().map(|v|(tid,v))),Change::Row(rel,tid,old.is_none(),new))?;
@@ -771,7 +852,7 @@ impl Txn {
     /// caller moves them when the address isn't the same any more.
     pub fn rewrite(&mut self,rel:u32,tid:Tid,row:&[Value],keys:Vec<(u32,Vec<Value>)>) -> Result<Tid,SqlError> {
         if !self.private.enabled || self.temp.contains(rel) { return self.update(rel,tid,row); }
-        let new = Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?);
+        let new = Arc::new(self.stamped_row(rel,row,Some(tid))?);
         self.append_private(Edit::Row(rel,Some(tid),Some((tid,new.clone()))),Change::Rewrite(rel,tid,new,keys))?;
         if !synthetic(tid) { Arc::make_mut(&mut self.private.touched).insert((rel,tid)); }
         Ok(tid)
@@ -844,7 +925,7 @@ impl Txn {
     }
 
     /// Remember a lock that came after commits this statement doesn't see.
-    fn note_late(&self,l:&Client,oid:u32) -> Result<(),SqlError> {
+    pub(crate) fn note_late(&self,l:&Client,oid:u32) -> Result<(),SqlError> {
         if self.latest(l)?.changes().csn != self.known {
             self.private.late.try_borrow_mut().map_err(|_|corrupt())?.insert(oid);
         }
@@ -864,6 +945,12 @@ impl Txn {
             return Err(SqlError::new("25006","cannot change a table from an older snapshot".to_string()));
         }
         self.relation(oid,mode,locks::WAIT,name)?;
+        self.covers(l,oid,parts,mode)
+    }
+
+    /// Note the lock on a table that this transaction may now change.
+    pub(crate) fn covers(&self,l:&Client,oid:u32,parts:&[u32],mode:u8) -> Result<(),SqlError> {
+        if l.manager.altered_since(oid,self.known) { return Err(if l.repeatable { locks::stale() } else { self.run_again() }); }
         if !l.repeatable && self.private.late.try_borrow().map_err(|_|corrupt())?.contains(&oid) { return Err(self.run_again()); }
         let mut all = self.private.altered.try_borrow_mut().map_err(|_|corrupt())?;
         for part in std::iter::once(&oid).chain(parts) {
@@ -1001,6 +1088,7 @@ impl Txn {
         tx.ssi = self.ssi.clone();
         tx.private.touched = self.private.touched.clone();
         tx.private.renewals = self.private.renewals.clone();
+        tx.private.erasures = self.private.erasures.clone();
         Ok(Some(tx))
     }
 
@@ -1021,10 +1109,18 @@ impl Txn {
                 image.stage_all(self.private.edits.get(n..).ok_or_else(corrupt)?,usize::MAX)?;
                 image
             }
-            None => self.carried(latest)?,
+            None => self.carried(latest).map_err(|e| self.spill(e))?,
         };
         self.private.checked.set(Some(Box::new((csn,total,image.clone()))));
         Ok(image)
+    }
+
+    /// Whether the image that constraints are checked in couldn't be read.
+    pub(crate) fn checks_failed(&self) -> bool {
+        let checked = self.private.checked.take();
+        let failed = checked.as_ref().map_or(false,|c| c.2.has_failed());
+        self.private.checked.set(checked);
+        failed
     }
 
     pub fn refresh_write(&mut self) -> Result<(),SqlError> {
@@ -1033,6 +1129,8 @@ impl Txn {
             let l = self.locks.clone().ok_or_else(corrupt)?;
             if !l.repeatable {
                 let root = self.latest(&l)?;
+                // The statement may have caught that it couldn't read something.
+                if self.out_of_reach() { return Err(self.fallback()); }
                 self.rebase(root)?;
             }
         }
@@ -1059,7 +1157,7 @@ impl Txn {
         let Some(l) = &self.locks else { return Ok(same); };
         if self.temp.contains(rel) || synthetic(tid) || self.alone(rel) { return Ok(same); }
         let Some(view) = &self.snapshot else { return Ok(same); };
-        let mark = match mark { Some(mark) => mark, None => view.mark(rel,tid)?.ok_or_else(corrupt)? };
+        let mark = match mark { Some(mark) => mark, None => view.mark(rel,tid).map_err(|e| self.spill(e))?.ok_or_else(corrupt)? };
         let id = view.identity(rel,mark.0);
         if let Some(s) = &self.ssi { s.read_tuple(rel, id)?; }
         if self.private.enabled || self.owner.is_some() { self.assign_xid()?; }
@@ -1069,7 +1167,7 @@ impl Txn {
         let latest = self.latest(l)?;
         // The row can't be found by an identity that it no longer has.
         if !latest.related(view) { return Err(if l.repeatable { locks::stale() } else { self.fallback() }); }
-        match latest.pursue(view,rel,tid,mark)? {
+        match latest.pursue(view,rel,tid,mark).map_err(|e| self.spill(e))? {
             Fate::Same => Ok(same),
             Fate::Gone if l.repeatable => Err(locks::deleted()),
             _ if l.repeatable => Err(locks::stale()),
@@ -1095,15 +1193,29 @@ impl Txn {
     /// and another may be in its place. None if it is gone.
     pub fn whereabouts(&self,then:&SnapshotGuard,rel:u32,tid:Tid) -> Result<Option<Tid>,SqlError> {
         // Nobody else knows such a row, and no other gets its number.
-        if synthetic(tid) || self.private.remade.contains_key(&rel) || then.pages(rel).is_none() { return Ok(Some(tid)); }
-        let newest = match (&self.snapshot,&self.locks) {
-            (Some(view),_) => view.clone(),
-            (None,Some(l)) => l.latest()?.ok_or_else(locks::stale)?,
-            (None,None) => return Ok(Some(tid)),
-        };
-        if !newest.related(then) { return Err(locks::stale()); }
-        if then.row_id(rel,tid)?.is_none() { return Ok(None); }
-        Ok(newest.follow(then,rel,tid)?.map(|(at,_)| at))
+        if synthetic(tid) || self.private.remade.contains_key(&rel) || !then.has_table(rel) { return Ok(Some(tid)); }
+        self.led(then,self.snapshot.as_ref().ok_or_else(corrupt)?,rel,tid)
+    }
+
+    fn led(&self,then:&SnapshotGuard,now:&SnapshotGuard,rel:u32,tid:Tid) -> Result<Option<Tid>,SqlError> {
+        if !now.related(then) { return Err(locks::stale()); }
+        if then.row_id(rel,tid).map_err(|e| self.spill(e))?.is_none() { return Ok(None); }
+        Ok(now.follow(then,rel,tid).map_err(|e| self.spill(e))?.map(|(at,_)| at))
+    }
+
+    /// Those of the rows that `then` had at `spots` which the newest commit has
+    /// elsewhere or not at all. A transaction asks before it writes to the
+    /// store itself: from then on, `whither` tells where they are.
+    pub fn astray<'a>(&self,then:&SnapshotGuard,spots:impl Iterator<Item=&'a (u32,Tid)>) -> Result<BTreeMap<(u32,Tid),Option<Tid>>,SqlError> {
+        let mut gone = BTreeMap::new();
+        let newest = match &self.locks { Some(l) => l.latest()?, None => None };
+        if newest.as_ref().map_or(false,|now| now.related(then) && now.changes().csn == then.changes().csn) { return Ok(gone); }
+        for &(rel,tid) in spots {
+            if synthetic(tid) || self.private.remade.contains_key(&rel) || !then.has_table(rel) { continue; }
+            let now = self.led(then,newest.as_ref().ok_or_else(locks::stale)?,rel,tid)?;
+            if now != Some(tid) { gone.insert((rel,tid),now); }
+        }
+        Ok(gone)
     }
 
     /// Whether this transaction's snapshot has a row at `tid`. A row an
@@ -1125,7 +1237,7 @@ impl Txn {
         let view = self.view()?;
         let latest = self.latest(l)?;
         if latest.changes().csn == view.changes().csn { return Ok(true); }
-        latest.same_version(view,rel,tid)
+        latest.same_version(view,rel,tid).map_err(|e| self.spill(e))
     }
 
     /// Release locks taken since `mark` (from Txn::lock_mark) while keeping
@@ -1165,9 +1277,24 @@ impl Txn {
                             Some(id) => out.record_tuple(*rel, id),
                             None => out.record_rel_all(*rel),
                         }
+                        for index in new.turned_indexes() { out.record_index_all(index); }
                     },
+                    Edit::Erase(rel,gone) => {
+                        for tid in gone.tids() {
+                            match identity(view, *rel, *tid) {
+                                Some(id) => out.record_tuple(*rel, id),
+                                None => out.record_rel_all(*rel),
+                            }
+                        }
+                        for index in gone.indexes() {
+                            match gone.keys_in(index) {
+                                Ok(keys) => for key in keys { out.record_key(index, key); },
+                                Err(_) => out.record_index_all(index),
+                            }
+                        }
+                    }
                     Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                    Edit::Clear(rel) | Edit::Block(rel,_) => out.record_rel_all(*rel),
+                    Edit::Clear(rel) | Edit::Block(rel,_) | Edit::Bulk(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
                     Edit::Refill(index,_) => out.record_index_all(*index),
                     // Which readers a new definition affects is unknown.
                     Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) =>
@@ -1192,7 +1319,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) | Edit::Block(rel,_) => out.record_rel_all(*rel),
+                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Bulk(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
                 Edit::Refill(index,_) => out.record_index_all(*index),
                 Edit::Load(rel,fresh) => {
                     out.record_insert(*rel);
@@ -1209,19 +1336,24 @@ impl Txn {
 
     /// Translate private savepoints before replaying their next change.
     /// No lock acquisition or user expression is allowed under installation.
-    /// Returns where the rows are now that this set wrote.
-    pub fn replay(&self,writer:&mut Txn,marks:&mut [Mark]) -> Result<crate::run::Moved,SqlError> {
+    /// What `writer` watches learns where the rows are now that this set wrote.
+    pub fn replay(&self,writer:&mut Txn,marks:&mut [Mark]) -> Result<(),SqlError> {
         writer.journal.limit = self.journal.limit;
         writer.private.kept = self.private.kept.clone();
         if self.private.reserved.get() != 0 { writer.log_oids(self.private.reserved.get())?; }
-        let laid = writer.lay_files()?;
+        let (laid,indexes) = writer.lay_files()?;
+        if let Some(trail) = writer.trail.get_mut() { for rel in &laid { trail.lose(*rel); } }
         let mut moved = crate::run::Moved::default();
+        moved.laid = indexes;
+        // After which step each run was in the store.
+        let mut ran: Vec<usize> = Vec::new();
         let mut marks = marks.iter_mut().peekable();
         let (log,edits) = (&self.private.log,&self.private.edits);
         let mut n = 0usize;
         // Up to here, changes go in one by one.
         let mut single = 0usize;
         loop {
+            ran.resize(moved.runs.len(),writer.steps.len().saturating_sub(1));
             while marks.peek().map_or(false,|m|m.intents==n) {
                 let m = marks.next().ok_or_else(corrupt)?;
                 let mut physical = writer.mark();
@@ -1232,6 +1364,15 @@ impl Txn {
             let Some(change) = log.get(n) else { break; };
             if !laid.is_empty() && crate::relay::heap_of(change).map_or(false,|rel| laid.contains(&rel)) { n = n.saturating_add(1); continue; }
             writer.journal.command = edits.get(n).ok_or_else(corrupt)?.0;
+            if let Change::Bulk(_,new) = change {
+                let until = marks.peek().map_or(usize::MAX,|m|m.intents);
+                if let Some((load,end)) = writer.prebuilt.as_mut().and_then(|p| p.bulk(n,until)) {
+                    if writer.apply_load(&mut moved,load)? { n = end; continue; }
+                }
+                writer.apply_bulk(&mut moved,new)?;
+                n = n.saturating_add(1);
+                continue;
+            }
             if n >= single {
                 let until = marks.peek().map_or(usize::MAX,|m|m.intents);
                 let (rows,end) = crate::run::run_at(log,edits,n,until);
@@ -1254,7 +1395,11 @@ impl Txn {
                 single = end.max(last);
             }
             // Its rows may get addresses that others of it had.
-            if let Change::Clear(rel) = change { moved.forget(*rel); }
+            if let Change::Clear(rel) = change {
+                let mut runs = moved.runs.iter();
+                ran.retain(|_| runs.next().map_or(false,|run| run.rel != *rel));
+                moved.forget(*rel);
+            }
             if !writer.apply_renewed(n,change)? { writer.apply_change(&mut moved,change)?; }
             n = n.saturating_add(1);
         }
@@ -1263,7 +1408,13 @@ impl Txn {
         for (&rel,c) in self.private.counters.try_borrow().map_err(|_|corrupt())?.iter() {
             if self.created(rel) { writer.update(rel,(0,0),&[Value::Int8(c.value),Value::Bool(c.called)])?; }
         }
-        Ok(moved)
+        if let Some(trail) = writer.trail.get_mut() { trail.ran(ran.into_iter().zip(moved.runs).collect()); }
+        Ok(())
+    }
+
+    /// Tell the trail where the row is that the private set calls `name`.
+    fn named(&mut self,rel:u32,name:Tid,tid:Tid) {
+        if let Some(trail) = self.trail.get_mut() { trail.named(self.steps.len().saturating_sub(1),rel,name,tid); }
     }
 
     /// Apply one logical edit to this physical writer. `moved` holds the
@@ -1275,22 +1426,31 @@ impl Txn {
                 if let Some(bytes) = row {
                     let physical = self.put_bytes(*rel,if *insert { None } else { Some(tid) },bytes)?;
                     moved.note(*rel,*t,physical);
+                    self.named(*rel,*t,physical);
                 } else { self.delete(*rel,tid)?; }
             }
             Change::Rewrite(rel,t,bytes,keys) => {
                 let tid = moved.find(*rel,*t).unwrap_or(*t);
                 let physical = self.put_bytes(*rel,Some(tid),bytes)?;
                 moved.note(*rel,*t,physical);
+                self.named(*rel,*t,physical);
                 if physical == tid { return Ok(()); }
                 for (index,key) in keys {
                     if !self.index_edit(*index,key,tid,false)? || !self.index_edit(*index,key,physical,true)? { return Err(corrupt()); }
                 }
             }
-            Change::Renew(rel,new) => self.apply_renewal(moved,*rel,new)?,
+            Change::Renew(rel,new) => {
+                self.apply_renewal(moved,*rel,new)?;
+                if self.trail.get_mut().as_ref().map_or(false,|trail| trail.watches(*rel)) {
+                    for row in new.iter() { if let Some(tid) = moved.find(*rel,row.0) { self.named(*rel,row.0,tid); } }
+                }
+            }
+            Change::Erase(rel,gone) => self.apply_erasure(moved,*rel,gone)?,
             Change::Pair(heap,index,t,key,add) => {
                 let tid = moved.find(*heap,*t).unwrap_or(*t);
                 if !self.index_edit(*index,key,tid,*add)? { return Err(corrupt()); }
             }
+            Change::Bulk(_,new) => self.apply_bulk(moved,new)?,
             Change::Block(rel,new) => {
                 self.lay_block(*rel,new,&mut || Ok(()))?;
                 if let Some(p) = self.prebuilt.as_mut() { p.renewed.laid(*rel,new.count()); }
@@ -1302,6 +1462,7 @@ impl Txn {
             }
             Change::Drop(rel) => self.drop_relation(*rel)?,
             Change::Clear(rel) => self.clear_stored(*rel)?,
+            Change::Filled(rel,new) => self.apply_filled(*rel,new)?,
             Change::Refill(heap,index,keys) => self.refill_stored(*index,placed(moved,*heap,keys),|| Ok(()))?,
             Change::Define(key,before,after) => {
                 if self.entry_bytes(*key)?.as_ref() != before.as_deref() { return Err(locks::changed()); }

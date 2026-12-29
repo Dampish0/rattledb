@@ -10,6 +10,10 @@
 //! no edit is about the relation, and the whole image otherwise, which is then
 //! made once for this root.
 //!
+//! One edit of many rows, as a bulk INSERT or UPDATE makes it, may be late as
+//! well until the next edit or statement: most of these commit at once, and
+//! their image would copy a leaf for almost every entry.
+//!
 //! A set is never late while a query keeps an older view for itself
 //! (`hold_view`), and never one that creates, drops or refills something. The
 //! exception is a command that does nothing but give a table a new file with
@@ -22,6 +26,9 @@ use crate::Edit;
 const FEW: usize = 32;
 /// And so are more bytes, for the image is what counts them.
 const SMALL: usize = 1 << 16;
+
+/// What the image may take for each row or entry of an edit of many: its leaf.
+const LEAF: usize = 6 << 10;
 
 #[derive(Default)]
 pub(crate) struct Late {
@@ -39,6 +46,16 @@ fn about(e: &Edit) -> Option<u32> {
     }
 }
 
+/// Whether it is about `rel`. One of many rows names their table only, but has
+/// the entries of its indexes too.
+fn touches(e: &Edit, rel: u32) -> bool {
+    e.relation() == rel || match e {
+        Edit::Bulk(_,new) => new.keys.iter().any(|k| k.index == rel),
+        Edit::Renew(_,new) => new.turned_indexes().any(|i| i == rel),
+        _ => false,
+    }
+}
+
 impl Txn {
     /// The image to read relation or index `rel` from. `None` if this reads
     /// the store itself.
@@ -49,7 +66,7 @@ impl Txn {
 
     /// Whether the snapshot lacks an edit of `rel`.
     fn concerns(&self, rel: u32) -> bool {
-        self.private.unstaged.on && self.private.edits.iter().any(|(_,e)| e.relation() == rel)
+        self.private.unstaged.on && self.private.edits.iter().any(|(_,e)| touches(e,rel))
     }
 
     /// The image with all edits, whether the snapshot has them or not.
@@ -88,7 +105,7 @@ impl Txn {
     fn only_rewrites(&self, table: u32, index: u32) -> bool {
         self.private.edits.iter().all(|(_,e)| match e {
             Edit::Row(rel,Some(old),Some((new,_))) if *rel == table => old == new && !crate::private::synthetic(*new),
-            _ => e.relation() != table && e.relation() != index,
+            _ => !touches(e,table) && !touches(e,index),
         })
     }
 
@@ -159,8 +176,19 @@ impl Txn {
             && self.staged_bytes().saturating_add(bytes) <= SMALL.min(self.allowance())
     }
 
+    /// The same for one edit of many rows. Its image has to fit for sure, for
+    /// whoever reads it can't go another way any more.
+    pub(crate) fn defers_block(&self, e: &Edit, bytes: usize) -> bool {
+        matches!(e,Edit::Bulk(..) | Edit::Renew(..)) && self.private.unstaged.on && self.private.unstaged.whole.get().is_none() && self.alone_in_view()
+            && self.private.edits.len() < FEW && self.staged_bytes() <= SMALL && bytes < self.journal.limit / 32
+            && e.count().saturating_mul(LEAF).saturating_add(bytes) <= self.allowance().min(self.journal.limit / 4) / 2
+    }
+
     /// Whether `defers_more` can take this one.
     pub(crate) fn plain(e: &Edit) -> bool { about(e).is_some() }
+
+    /// Whether the snapshot lacks edits that nobody has read.
+    pub(crate) fn late(&self) -> bool { self.private.unstaged.on && self.pending() }
 
     /// Whether the snapshot lacks edits.
     #[cfg(test)]

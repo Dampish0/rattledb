@@ -281,6 +281,19 @@ impl<'p> Sink<'p> {
     /// that isn't before this one isn't needed.
     pub fn bound(&self) -> Option<&Row> { self.top.as_ref().and_then(|t| t.last()) }
 
+    /// Whether `need` of its rows are certainly before all that come later,
+    /// if none of those is before `edge`: the values of the first sort keys,
+    /// or of all of them if `whole`.
+    pub fn settled(&self, need: usize, edge: &[Value], whole: bool) -> bool {
+        if self.output.len() < need { return false; }
+        let mut before = 0usize;
+        for (_,keys) in &self.output {
+            let order = compare_keys(keys.get(..edge.len()).unwrap_or_default(),edge,&self.plan.sort);
+            if order == Ordering::Less || whole && order == Ordering::Equal { before = before.saturating_add(1); }
+        }
+        before >= need
+    }
+
     /// Drops the rows that can't be among the first any more.
     fn cut(&mut self, engine: &Execution) {
         let Some(top) = self.top.as_mut() else { return; };

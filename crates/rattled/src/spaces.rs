@@ -47,12 +47,30 @@ pub(super) struct Published {
     pub(super) making: Option<crate::first::Making>,
     /// On a standby: it waits for that to begin.
     pub(super) queued: bool,
+    /// Somebody is about to publish a snapshot that reads the store
+    /// (`Batch::revive`).
+    pub(super) reviving: bool,
+    /// Before this commit nobody tries that again, as it has failed.
+    pub(super) aground: Csn,
 }
 
 impl Published {
     /// Whether there is no image, neither a published one nor one that waits
     /// for its sync. Then whoever reads rows has the lease.
     pub(super) fn is_vacant(&self) -> bool { self.image.is_none() && self.tail.iter().all(|next| next.image.is_none()) }
+
+    /// Drop a published snapshot that can't be read any more, as too much has
+    /// changed since. Whether there was one: then nobody may go by it.
+    pub(super) fn drop_lost(&mut self, limit: usize) -> bool {
+        if !self.image.as_ref().map_or(false, SnapshotGuard::is_lost) { return false; }
+        self.image = None;
+        // The next one is there if it only waits for its sync.
+        if self.is_vacant() {
+            let csn = self.csn;
+            self.attempted(&None, csn, true, limit);
+        }
+        true
+    }
 
     /// Whether commit `csn` is to try for an image again, though there is none
     /// to go on from.
@@ -163,7 +181,7 @@ impl Space {
         let schema = db.schema();
         let effects = Arc::new(schema.effects());
         let root = Published { schema, effects, version: 1, breaks: 1, revised: 0, cluster: 1, image: None, csn: 1,
-            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None, queued: false };
+            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None, queued: false, reviving: false, aground: 0 };
         let locks = Arc::new(locks::Manager::with(store.running()));
         locks.settle(root.csn);
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,

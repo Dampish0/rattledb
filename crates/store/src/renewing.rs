@@ -4,6 +4,7 @@
 //! is one that was left out. Under the lease the pages are only logged and
 //! handed over. What isn't as it was foreseen is made again.
 use super::*;
+use crate::images::Making;
 use crate::leafing::Leaves;
 use crate::leaves::Keys;
 use crate::prebuilt::LEAST;
@@ -79,7 +80,7 @@ impl Files {
     pub(crate) fn new(limit: usize) -> Files { Files { heaps: BTreeMap::new(), touched: BTreeSet::new(), left: limit / 4 } }
 
     /// Look at the next change, and get ready for it if it asks for a file.
-    pub(crate) fn follow(&mut self, tx: &Txn, db: &Store, helpers: usize, n: usize, change: &Change, found: &mut Renewed)
+    pub(crate) fn follow(&mut self, tx: &Txn, db: &Store, with: Making, n: usize, change: &Change, found: &mut Renewed)
         -> Result<(), SqlError> {
         match change {
             Change::Clear(rel) => {
@@ -96,11 +97,11 @@ impl Files {
                     if s.names.phys(db.space, *index).is_none() { return Ok(()); }
                     spaces::allocate(&mut s)?
                 };
-                found.indexes.insert(n, self.index(helpers, *heap, phys, keys));
+                found.indexes.insert(n, self.index(with, *heap, phys, keys));
             }
             // The file of a new relation has its OID as its number.
             Change::Fill(heap, index, _, keys) if self.fits(*heap, keys) => {
-                found.indexes.insert(n, self.index(helpers, *heap, *index, keys));
+                found.indexes.insert(n, self.index(with, *heap, *index, keys));
             }
             // They are where the entries say, in whichever file.
             Change::Block(rel, new) => match self.heaps.get_mut(rel) {
@@ -112,7 +113,8 @@ impl Files {
                 // It changes one row.
                 if !*insert { self.lose(*rel); }
             }
-            Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Drop(rel) => {
+            Change::Bulk(rel, _) => { self.touched.insert(*rel); }
+            Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Erase(rel, _) | Change::Drop(rel) => {
                 self.touched.insert(*rel);
                 self.lose(*rel);
             }
@@ -132,12 +134,12 @@ impl Files {
         true
     }
 
-    fn index(&self, helpers: usize, heap: u32, phys: u32, keys: &Arc<Keys>) -> Index {
+    fn index(&self, with: Making, heap: u32, phys: u32, keys: &Arc<Keys>) -> Index {
         let (rows, keys) = match self.heaps.get(&heap) {
             Some(File { rows, moved: Some(moved), .. }) => (*rows, placed(moved, heap, keys)),
             _ => (0, keys.clone()),
         };
-        let leaves = crate::leafing::ready(helpers, phys, &keys);
+        let leaves = crate::leafing::ready(with, phys, &keys);
         Index { phys, rows, keys, leaves }
     }
 
@@ -166,7 +168,7 @@ impl Files {
     }
 
     /// No pages were made for the rows that begin here.
-    pub(crate) fn forget(&mut self, change: &Change) { if let Change::Row(rel, ..) = change { self.lose(*rel); } }
+    pub(crate) fn forget(&mut self, change: &Change) { if let Change::Row(rel, ..) | Change::Bulk(rel, _) = change { self.lose(*rel); } }
 }
 
 impl Txn {

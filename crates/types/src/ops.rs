@@ -369,6 +369,17 @@ pub fn cast(value: &Value, from: Type, to: Type) -> Result<Value, SqlError> {
     cast_in(value, from, to, crate::Clock::new(crate::Zone::UTC, 0)?)
 }
 
+/// `cast_in` for a comparison with a value of type `to`. A date or timestamp
+/// that is out of its range is behind or before all that are finite.
+pub fn clamp_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Result<Value, SqlError> {
+    if let (Value::Array(t,a),Some(target)) = (value,to.element()) { return crate::arrays::map(a,target,|v| clamp_in(v,*t,target,clock)); }
+    match (cast_in(value,from,to,clock),value,to) {
+        (Err(e),Value::Temporal(t),Type::Timestamp) if e.code == "22008" => Ok(Value::Temporal(t.beyond(false))),
+        (Err(e),Value::Temporal(t),Type::Timestamptz) if e.code == "22008" => Ok(Value::Temporal(t.beyond(true))),
+        (found,..) => found,
+    }
+}
+
 pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Result<Value, SqlError> {
     if value.is_null() {
         return Ok(Value::Null);

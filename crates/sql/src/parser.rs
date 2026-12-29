@@ -653,6 +653,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the statement ahead has a word that names a system column.
+    /// `pg_column_size` finds a stored row by them.
     fn names_system_columns(&self) -> u8 {
         let mut found = 0;
         let mut open = 0usize;
@@ -663,7 +664,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Semicolon if open == 0 => break,
                 TokenKind::Word { text, .. } => match text.as_str() {
                     "ctid" => return 2,
-                    "xmin" | "xmax" | "cmin" | "cmax" | "tableoid" => found = 1,
+                    "xmin" | "xmax" | "cmin" | "cmax" | "tableoid" | "pg_column_size" => found = 1,
                     _ => {}
                 },
                 _ => {}

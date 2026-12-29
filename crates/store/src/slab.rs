@@ -23,15 +23,20 @@ pub struct Flat {
     bytes: Vec<u8>,
     /// Where each row ends.
     ends: Vec<usize>,
+    /// The columns whose long values aren't packed (`Txn::keep_plain`).
+    plain: Vec<bool>,
 }
 
 impl Flat {
+    /// Rows for a table with these columns whose long values aren't packed.
+    pub fn of(plain: &[bool]) -> Flat { Flat { plain: plain.to_vec(), ..Flat::default() } }
+
     /// How many rows there are.
     pub fn count(&self) -> usize { self.ends.len() }
 
     /// Add a row. After an error the rows are of no more use.
     pub fn add(&mut self, row: &[Value]) -> Result<(), SqlError> {
-        self.bytes = codec::add_unstamped(std::mem::take(&mut self.bytes), row)?;
+        self.bytes = codec::add_unstamped(std::mem::take(&mut self.bytes), row, &self.plain)?;
         self.ends.push(self.bytes.len());
         Ok(())
     }
@@ -62,6 +67,8 @@ impl Flat {
 pub struct Layer {
     rel: u32,
     phys: u32,
+    /// Whether the log gets its pages packed.
+    packs: bool,
     xmin: u32,
     indexes: Arc<Vec<Order>>,
 }
@@ -79,7 +86,7 @@ pub struct Slab {
 }
 
 /// An entry that is one already.
-struct Whole(RowEntry);
+pub(crate) struct Whole(pub(crate) RowEntry);
 
 impl Loose for Whole {
     type Entry = RowEntry;
@@ -103,7 +110,7 @@ impl Layer {
         }
         if pairs.len() != keys.len() { return Err((rows, keys)); }
         drop(keys);
-        let Flat { bytes, ends } = rows;
+        let Flat { bytes, ends, .. } = rows;
         let (count, size) = (ends.len(), bytes.len());
         // The leaves copy their rows from here, so that they share no memory.
         let all = Arc::new(bytes);
@@ -129,12 +136,13 @@ impl Layer {
         let refs: Vec<&[u8]> = rows.rows().map(|r| r.1).collect();
         let (mut counts, mut pages) = (Vec::new(), Vec::new());
         let mut left = refs.as_slice();
+        let to = crate::images::Target { file: self.phys, packs: self.packs };
         let mut n = 0u32;
         while !left.is_empty() {
             let count = heap_page::fitting(left);
             let (part, rest) = left.split_at_checked(count).filter(|p| !p.0.is_empty()).ok_or_else(corrupt)?;
             let image = heap_page::filled(part)?;
-            let frame = PageFrame::new(self.phys, n, ops::IMAGE, image.as_slice())?;
+            let frame = to.frame(n, ops::IMAGE, &image)?;
             counts.push(count);
             pages.push((image, frame));
             left = rest;
@@ -159,7 +167,8 @@ impl Txn {
         let (phys, table) = {
             let s = db.lock()?;
             let phys = self.resolve(&s, rel)?;
-            if phys == SYSTEM { return Ok(None); }
+            // Slabs don't have the numbers that new rows get beside fills.
+            if phys == SYSTEM || s.last_fill(phys) != 0 { return Ok(None); }
             (phys, heap(&s, phys)?)
         };
         if crate::prebuilt::tail(&db, phys, &table, size)?.is_none() { return Ok(None); }
@@ -168,7 +177,7 @@ impl Txn {
             let (phys, tree) = self.tree(*index)?;
             orders.push(Order::new(*index, phys, tree.specification().clone(), columns.clone()));
         }
-        Ok(Some(Layer { rel, phys, xmin: self.row_xid()?, indexes: Arc::new(orders) }))
+        Ok(Some(Layer { rel, phys, packs: db.packs(), xmin: self.row_xid()?, indexes: Arc::new(orders) }))
     }
 
     /// Whether no index has one of the slab's keys that it may not have twice.

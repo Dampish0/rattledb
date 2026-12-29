@@ -226,7 +226,8 @@ holds for UPDATE, DELETE, MERGE, ON CONFLICT and the changes of foreign keys
 and triggers alike. A row that it hasn't changed keeps its address, as other
 transactions may have it locked or go by it. One that it has changed keeps it if
 the page has room. If some don't, or if there are new rows, all indexes that the
-changes name get new files. What others commit to the table while the files are
+changes name get new files. If a large UPDATE changes fewer rows of the table than that,
+but at least 1,000 and one in 128 entries of an index, only that index gets a new file. What others commit to the table while the files are
 made is put into them once the transaction has the installer. If it doesn't
 fit, the transaction gives the installer back and makes the files again, twice
 at most; the third time it keeps the installer meanwhile. Changes go in one by
@@ -246,7 +247,9 @@ of the cluster waits for them:
   below), such as an UPDATE of all rows of a
   table too large for it;
 - DDL in a DO or CALL outside a transaction block that contains COMMIT or ROLLBACK;
-- any write while the server has no [snapshot image](mvcc.md) in memory.
+- any write while the server has no [snapshot](mvcc.md) of the database, neither an
+  image in memory nor [one that reads the store](mvcc.md#snapshots-that-read-the-store);
+- in a database whose snapshots read the store, also all DDL and TRUNCATE.
 
 ### Code that writes
 
@@ -342,8 +345,8 @@ NOTHING too. A row proposed twice raises `21000`.
 
 A READ COMMITTED write set may use a quarter of `RATTLEDB_SNAPSHOT_BYTES`, or
 three quarters of it if it gives a table a new file. An UPDATE of all rows takes
-about 900 bytes of that for a row of 50 bytes in a table with two indexes, one of
-them on the changed column. An index takes 64 bytes for each row and twice its
+less than 400 bytes of that for a row of 50 bytes in a table with two indexes, one of
+them on the changed column, and about 900 if it has to go row by row. An index takes 64 bytes for each row and twice its
 keys; the first rows show how long those are, so one that has no room is
 known before all rows are read.
 All private sets share one pool of that budget, separate from the
@@ -364,10 +367,10 @@ row the switching transaction holds, the deadlock detector raises
   conflicting commit the executor follows the logical row ID, discards
   deleted candidates and checks policies and predicates again. UPDATE
   evaluates assignments against the replacement and original FROM
-  source. A locking query uses the ordinary join strategy: WHERE bounds
-  choose the first relation's index path and an equality to a later
-  relation's indexed column probes that index. Other joined relations
-  use a nested loop. The executor retains each input TID, recomputes ON
+  source. A locking query finds its rows as other queries do: relations
+  listed with commas are joined on what WHERE asks of them, through an
+  index, by equal values or, without either, pair by pair, and one whose
+  condition only names a later relation waits for that relation. The executor retains each input TID, recomputes ON
   and USING with the updated lock targets and locks only sorted
   candidates that it returns, before counting OFFSET or LIMIT. Skipped
   rows do not count toward either.
@@ -407,7 +410,7 @@ until everybody can see its rows. The other way round, whoever gets a strong
 lock, or an advisory one, may count on the rows of those who had it before. Its
 next statement in READ COMMITTED sees them, settled or not.
 
-In a database [without an image](mvcc.md#commits-without-an-image) only the
+In a database that works [one at a time](mvcc.md#one-at-a-time) only the
 place among the writers goes early, and with it the store. Its rows have no locks
 there, and all other locks stay until the commit is on disk.
 
@@ -435,6 +438,21 @@ Locks on rows and unique keys that only one transaction has or wants aren't in
 the common table either, but in one of 64 smaller ones
 (`crates/store/src/locks/single.rs`). The second transaction that wants such a
 lock moves it to the common table, and it stays there until nobody has it.
+
+A [large DELETE](dml.md#many-rows) takes one lock for all its rows and one for all their
+unique keys (`crates/store/src/locks/spans.rs`). Such a span knows the rows by a sorted list
+and the keys by the image from before the DELETE. As long as there is one, whoever wants
+a row or key looks into the spans first, and moves a lock that one of them has to the
+common table. A span has
+the rows up to the first that somebody else has, in the order of their addresses. Then the
+DELETE waits for that one, and takes a span of those behind it, so whoever has the row can
+still get later ones, as in PostgreSQL. After 20 such waits it takes the rest one by one.
+For keys there is no span at all while somebody else has one of them.
+
+An [INSERT of many rows](dml.md#many-rows) has one such lock for all the new keys of the
+table's unique indexes. Those who insert one of the keys wait for it as for any other. Two INSERTs that
+have no key in common go on side by side. If a key of the span is somebody else's, the
+INSERT takes its locks one by one, in the order of its rows, up to that one. PREPARE TRANSACTION turns spans into single locks.
 
 There, one mutex protects the queues and wait graph. Each waiting session
 has one outstanding request. Incompatible predecessors block a new
@@ -479,8 +497,7 @@ operator can stop a session that queued DDL is waiting behind.
 ## Limits
 
 Locking SELECT materializes the joined candidates before locking.
-Joins without an index probe look up equal values, or else compare every
-pair of rows. Locks reach through outer
+Memory is charged for the joined rows. Locks reach through outer
 joins, parenthesized joins, subqueries in FROM and views, and a
 conflicting commit makes the whole join run again on the new row. WITH
 TIES in a locking query raises `0A000`, which PostgreSQL accepts with a
@@ -488,9 +505,12 @@ plain lock and refuses with SKIP LOCKED. A read-only transaction
 cannot lock rows (`25006`). Some key assignments take a stronger
 mode than needed. Serialized statements (listed above) exclude every
 private writer for the rest of their transaction. A READ COMMITTED
-refresh after a concurrent commit restages all earlier private edits
-on the new image, so a long RC transaction that refreshes often costs
-O(N²) in its edit count. Unique and foreign key checks against a
+refresh after a concurrent commit puts that commit's changes into the
+image of a transaction with 32 edits or more. A long upsert, which looks at
+the newest commit for each row, therefore takes little longer beside many small
+ones. All private edits are staged again on the new image only if others changed
+more entries than the transaction did, or an index entry or row that it changed
+too. Unique and foreign key checks against a
 newer root reuse one overlay per root and stage only new edits. A switch
 from a stale RR cut to the physical transaction can raise `40001`
 on unrelated changes. The classifier remains conservative around

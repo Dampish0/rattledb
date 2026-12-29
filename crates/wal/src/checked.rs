@@ -65,6 +65,8 @@ pub struct Summary {
     /// Transaction IDs and relation numbers below these are taken.
     pub next_xid: u64,
     pub next_rel: u32,
+    /// The features that it says are needed from there on.
+    pub needed: u64,
 }
 
 /// Puts records together from bytes that are cut anywhere.
@@ -143,6 +145,7 @@ fn note(view: &View<'_>, start: Lsn, all: &mut Summary, open: &mut Option<u64>, 
             all.next_xid = all.next_xid.max(*next_xid);
             all.next_rel = all.next_rel.max(*next_rel);
         }
+        Body::Other(Kind::Needs(bits)) => all.needed |= *bits,
         _ => {}
     }
     Ok(())
@@ -158,7 +161,7 @@ mod tests {
         let checkpoint = |redo_lsn: Lsn| Kind::Checkpoint { redo_lsn, dirty_pages: Vec::new(), active_xids: Vec::new(), next_xid: 9, next_rel: 30000 };
         let mut at = from;
         let mut all = Vec::new();
-        for (xid, kind) in [(0, page(1)), (5, page(2)), (5, Kind::CommitAt(77)), (0, checkpoint(0)), (6, page(3)), (6, Kind::Abort), (0, page(4))] {
+        for (xid, kind) in [(0, page(1)), (5, page(2)), (5, Kind::CommitAt(77)), (0, checkpoint(0)), (6, page(3)), (0, Kind::Needs(4)), (6, Kind::Abort), (0, page(4))] {
             let kind = if matches!(kind, Kind::Checkpoint { .. }) { checkpoint(at) } else { kind };
             let bytes = Record::new(xid, 0, kind).encode().unwrap();
             at += bytes.len() as u64;
@@ -184,7 +187,7 @@ mod tests {
             pieces.push(frames.cut());
             let summary = frames.summary();
             let checkpoint = from + (records[0].len() + records[1].len() + records[2].len()) as u64;
-            assert!(summary == Summary { decided: true, checkpoint: Some(checkpoint), next_xid: 9, next_rel: 30000 });
+            assert!(summary == Summary { decided: true, checkpoint: Some(checkpoint), next_xid: 9, next_rel: 30000, needed: 4 });
             assert!(pieces.iter().filter_map(|p| p.committed()).collect::<Vec<_>>() == vec![Some(77)]);
             let mut at = from;
             let mut seen = Vec::new();

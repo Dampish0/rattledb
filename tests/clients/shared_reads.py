@@ -106,7 +106,11 @@ def slept(pid):
     """How often each thread of the server has gone to sleep."""
     found = {}
     for task in Path('/proc/%d/task' % pid).iterdir():
-        lines = (task / 'status').read_text().splitlines()
+        try:
+            lines = (task / 'status').read_text().splitlines()
+        except (FileNotFoundError, ProcessLookupError):
+            # It ended since the threads were listed.
+            continue
         found[task.name] = next(int(line.split()[1]) for line in lines if line.startswith('voluntary'))
     return found
 

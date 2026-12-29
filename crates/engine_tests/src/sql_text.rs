@@ -350,6 +350,48 @@ fn shows(e: &mut Engine, text: &str, plan: &str) {
     assert!(found == plan, "{}\n{}", text, found);
 }
 
+/// A join asks an index for all columns that it has values for.
+#[test]
+fn joins_on_several_columns() {
+    let mut e = database("joins_on_several_columns");
+    assert!(run(&mut e, "CREATE TABLE u(site int, id int, n int, v text, PRIMARY KEY(site,id)); CREATE INDEX u_n ON u(n);
+        CREATE TABLE p(id int, site int, owner int, n int);
+        INSERT INTO u SELECT i%3,i,i/10,'u'||i FROM generate_series(1,6000) i; INSERT INTO p VALUES (1,1,4,0),(2,2,4,0),(3,NULL,4,0),(4,0,NULL,0)").is_ok());
+    shows(&mut e, "EXPLAIN SELECT * FROM p LEFT JOIN u ON u.id = p.owner AND u.site = p.site AND u.v <> 'x' AND u.n < p.n", "Nested Loop Left Join
+  Join Filter: (u.n < p.n)
+  ->  Seq Scan on p
+  ->  Index Scan using u_pkey on u
+        Index Cond: ((site = p.site) AND (id = p.owner))
+        Filter: (v <> 'x'::text)");
+    // The unique index, though the other one's column comes first.
+    shows(&mut e, "EXPLAIN SELECT * FROM p LEFT JOIN u ON u.n = p.n AND u.id = p.owner AND u.site = p.site", "Nested Loop Left Join
+  Join Filter: (u.n = p.n)
+  ->  Seq Scan on p
+  ->  Index Scan using u_pkey on u
+        Index Cond: ((site = p.site) AND (id = p.owner))");
+    // The second column alone is no use.
+    shows(&mut e, "EXPLAIN SELECT * FROM p LEFT JOIN u ON u.n = p.n AND u.id = p.owner", "Nested Loop Left Join
+  Join Filter: (u.id = p.owner)
+  ->  Seq Scan on p
+  ->  Index Scan using u_n on u
+        Index Cond: (n = p.n)");
+    assert!(rows(&mut e, "SELECT p.id,u.v FROM p LEFT JOIN u ON u.id = p.owner AND u.site = p.site ORDER BY 1")
+        == vec![vec![s("1"),s("u4")],vec![s("2"),None],vec![s("3"),None],vec![s("4"),None]]);
+    // From the fourth row on, the table is read once instead of a third of it for each.
+    assert!(run(&mut e, "CREATE INDEX u_site ON u(site,v); INSERT INTO p SELECT i,i%3,0,i FROM generate_series(5,40) i").is_ok());
+    assert!(rows(&mut e, "SELECT count(*),count(u.id),sum(u.id) FROM p LEFT JOIN u ON u.site = p.site AND u.n + 0 = p.n")
+        == rows(&mut e, "SELECT count(*),count(u.id),sum(u.id) FROM p LEFT JOIN u ON u.site + 0 = p.site AND u.n + 0 = p.n"));
+    assert!(run(&mut e, "DROP INDEX u_n").is_ok());
+    assert!(rows(&mut e, "SELECT p.id,u.id FROM p LEFT JOIN u ON u.site = p.site AND u.n = p.n ORDER BY 1,2")
+        == rows(&mut e, "SELECT p.id,u.id FROM p LEFT JOIN u ON u.site + 0 = p.site AND u.n + 0 = p.n ORDER BY 1,2"));
+    shows(&mut e, "EXPLAIN MERGE INTO u USING p ON u.id = p.owner AND u.site = p.site AND u.n < 5 WHEN MATCHED THEN DELETE", "Merge on u
+  ->  Nested Loop
+        Join Filter: (u.n < 5)
+        ->  Seq Scan on p
+        ->  Index Scan using u_pkey on u
+              Index Cond: ((site = p.site) AND (id = p.owner))");
+}
+
 /// EXPLAIN asks the functions that a run asks, so it follows the number of rows.
 #[test]
 fn join_plans() {

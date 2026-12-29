@@ -11,6 +11,8 @@
 //! A relation that was made, emptied or filled as a whole meanwhile is left
 //! out, and read once more.
 use super::*;
+use crate::fills::{Fills, Over};
+use crate::leaves::Reach;
 use std::collections::VecDeque;
 
 /// The pages of a heap in one piece.
@@ -30,12 +32,12 @@ pub struct Piece {
 
 enum Raw {
     /// It begins, with the file it has and the order of its keys.
-    Begin(u32,Option<Spec>),
-    /// Pages from this one on, the rows in them that go on elsewhere, and what
-    /// the numbers of the rows count from.
-    Rows(storage::Copied,u32,Vec<(Tid,Vec<u8>)>,u64),
+    Begin(u32,Option<Spec>,Reach),
+    /// Pages from this one on, the rows in them that go on elsewhere, what
+    /// the numbers of the rows count from, and the fills of the table.
+    Rows(storage::Copied,u32,Vec<(Tid,Vec<u8>)>,u64,Fills),
     Pairs(btree::Part),
-    /// It has got another file, or none, since the piece before.
+    /// It has got another file or a fill since the piece before, or is gone.
     Gone,
 }
 
@@ -46,7 +48,7 @@ pub struct Made {
 }
 
 enum Leaves {
-    Begin(u32,Option<Spec>),
+    Begin(u32,Option<Spec>,Reach),
     /// With the highest number given to a row.
     Rows(Pages<RowEntry>,u64),
     Pairs(Pages<PairEntry>),
@@ -64,14 +66,15 @@ impl Piece {
     pub fn make(self) -> Result<Made,SqlError> {
         let Piece { rel, home, generation, what } = self;
         let what = match what {
-            Raw::Begin(phys,spec) => Leaves::Begin(phys,spec),
+            Raw::Begin(phys,spec,reach) => Leaves::Begin(phys,spec,reach),
             Raw::Gone => Leaves::Gone,
             Raw::Pairs(part) => {
                 let mut pairs = Builder::new();
                 part.pairs(|key,tid| pairs.add(((Key::of(key),tid),()),&home))?;
                 Leaves::Pairs(pairs.finish(&home)?)
             }
-            Raw::Rows(pages,first,long,base) => {
+            Raw::Rows(pages,first,long,base,fills) => {
+                let mut over = Over::new(&fills);
                 let mut rows = Builder::new();
                 let mut long = long.into_iter();
                 let mut last = base;
@@ -86,7 +89,8 @@ impl Piece {
                             whole.as_slice()
                         } else { tuple };
                         last = start.saturating_add(u64::from(slot)).saturating_add(1);
-                        rows.add_row((n,slot),last,last,row,&home)
+                        let made = over.row((n,slot),row)?;
+                        rows.add_row((n,slot),last,last,made.as_deref().unwrap_or(row),&home)
                     })
                 })?;
                 Leaves::Rows(rows.finish(&home)?,last)
@@ -108,8 +112,8 @@ pub struct Reader {
     home: Home,
     generation: u64,
     todo: VecDeque<u32>,
-    /// The relation at hand, with its file.
-    at: Option<(u32,u32,Next)>,
+    /// The relation at hand, with its file and the number of its last fill.
+    at: Option<(u32,u32,u32,Next)>,
     /// Numbers for rows count from here.
     next: u64,
 }
@@ -120,19 +124,21 @@ impl Reader {
     pub fn read(&mut self) -> Result<Option<Piece>,SqlError> {
         let space = self.store.space();
         loop {
-            let Some((rel,phys,next)) = self.at.take() else {
+            let Some((rel,phys,fill,next)) = self.at.take() else {
                 let Some(rel) = self.todo.pop_front() else { return Ok(None); };
                 let s = self.store.inner.lock()?;
                 let Some(phys) = s.names.phys(space,rel) else { continue; };
                 let spec = s.trees.get(&phys).map(|tree| tree.specification().clone());
-                self.at = Some((rel,phys,if spec.is_some() { Next::Key(Vec::new()) } else { Next::Page(0) }));
-                return Ok(Some(self.piece(rel,Raw::Begin(phys,spec))));
+                let reach = Reach::of(&s.fills(phys));
+                self.at = Some((rel,phys,reach.last,if spec.is_some() { Next::Key(Vec::new()) } else { Next::Page(0) }));
+                return Ok(Some(self.piece(rel,Raw::Begin(phys,spec,reach))));
             };
             let s = self.store.inner.lock()?;
-            if s.names.phys(space,rel) != Some(phys) { return Ok(Some(self.piece(rel,Raw::Gone))); }
+            if s.names.phys(space,rel) != Some(phys) || s.last_fill(phys) != fill { return Ok(Some(self.piece(rel,Raw::Gone))); }
             match next {
                 Next::Page(first) => {
                     let heap = s.heaps.get(&phys).ok_or_else(corrupt)?.clone();
+                    let fills = s.fills(phys);
                     drop(s);
                     let pool = &self.store.inner.pool;
                     let count = pool.files().num_pages(phys)?.saturating_sub(first).min(PAGES);
@@ -148,16 +154,16 @@ impl Reader {
                             Ok(())
                         })
                     })?;
-                    self.at = Some((rel,phys,Next::Page(first.saturating_add(count))));
+                    self.at = Some((rel,phys,fill,Next::Page(first.saturating_add(count))));
                     let base = self.next;
                     self.next = base.checked_add(u64::from(count).saturating_mul(SLOTS)).ok_or_else(exhausted)?;
-                    return Ok(Some(self.piece(rel,Raw::Rows(pages,first,long,base))));
+                    return Ok(Some(self.piece(rel,Raw::Rows(pages,first,long,base,fills))));
                 }
                 Next::Key(low) => {
                     let tree = s.trees.get(&phys).ok_or_else(corrupt)?.clone();
                     drop(s);
                     let Some(part) = btree::Part::read(&tree,low,LEAVES)? else { continue; };
-                    self.at = part.next().map(|key| (rel,phys,Next::Key(key)));
+                    self.at = part.next().map(|key| (rel,phys,fill,Next::Key(key)));
                     return Ok(Some(self.piece(rel,Raw::Pairs(part))));
                 }
             }
@@ -184,7 +190,7 @@ impl First {
         budget.cache.failed();
         let image = Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
             generation: csn, next: 0, cut: 0, bytes: 0,
-            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() };
+            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone(), live: None, helpers: 0 };
         Ok(Some(First { image, budget: budget.clone() }))
     }
 
@@ -195,7 +201,7 @@ impl First {
         for (rel,phys) in s.names.space(store.space()) {
             if self.image.sizes.contains_key(&rel) { continue; }
             todo.push_back(rel);
-            size = size.saturating_add(bytes(&store.inner,phys)?);
+            size = size.saturating_add(bytes(&store.inner,&s,phys)?);
         }
         Ok((todo,size))
     }
@@ -215,12 +221,16 @@ impl First {
         let image = &mut self.image;
         image.touch(rel);
         let size = match what {
-            Leaves::Begin(phys,spec) => {
+            Leaves::Begin(phys,spec,reach) => {
                 if image.sizes.insert(rel,0).is_some() { return Err(corrupt()); }
                 image.files.insert(rel,phys);
                 match spec {
                     Some(spec) => { image.indexes.insert(rel,Index { spec: Arc::new(spec), pairs: Pages::default() }); }
-                    None => { image.rows.insert(rel,Pages::default()); }
+                    None => {
+                        let mut rows = Pages::default();
+                        rows.reaches(reach);
+                        image.rows.insert(rel,rows);
+                    }
                 }
                 512
             }
@@ -255,7 +265,11 @@ impl First {
                     self.image.forget(rel);
                     for (index,_) in &fresh.pairs { self.image.forget(*index); }
                 }
-                Edit::Renew(rel,_) | Edit::Block(rel,_) | Edit::Create(rel) | Edit::Fill(rel,..) | Edit::Drop(rel) | Edit::Clear(rel) | Edit::Refill(rel,_) | Edit::Relay(rel,_) => self.image.forget(rel),
+                Edit::Bulk(rel,new) => {
+                    self.image.forget(rel);
+                    for keys in &new.keys { self.image.forget(keys.index); }
+                }
+                Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Create(rel) | Edit::Fill(rel,..) | Edit::Drop(rel) | Edit::Clear(rel) | Edit::Refill(rel,_) | Edit::Relay(rel,_) | Edit::Filled(rel,_) => self.image.forget(rel),
             }
         }
         Ok(true)
@@ -327,8 +341,8 @@ impl Changes {
     pub fn size(&self) -> usize { self.bytes }
 }
 
-fn bytes(db: &Shared, phys: u32) -> Result<u64,SqlError> {
-    Ok(u64::from(db.pool.files().num_pages(phys)?).saturating_mul(8192))
+fn bytes(db: &Shared, s: &State, phys: u32) -> Result<u64,SqlError> {
+    Ok(u64::from(s.pages(db.pool.files(),phys)?).saturating_mul(8192))
 }
 
 impl Store {
@@ -336,7 +350,7 @@ impl Store {
     pub fn volume(&self) -> Result<u64,SqlError> {
         let s = self.inner.lock()?;
         let mut size = 0u64;
-        for (_,phys) in s.names.space(self.space()) { size = size.saturating_add(bytes(&self.inner,phys)?); }
+        for (_,phys) in s.names.space(self.space()) { size = size.saturating_add(bytes(&self.inner,&s,phys)?); }
         Ok(size)
     }
 }

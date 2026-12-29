@@ -175,8 +175,12 @@ set changes. A short `SELECT` or `UPDATE` of one row by a unique key doesn't
 need it either while all changes of that table kept their rows' keys and
 places (`Txn::seen_by_key`): the root says where the row is, and the last change what it
 holds. So a short transaction that changes a row here and a row there
-never makes one, though others commit between its statements. Definitions, new
-relations and larger sets are staged at once. When a refresh finds at least 32 edits,
+never makes one, though others commit between its statements. One edit of many
+rows, as a large INSERT or an UPDATE of an indexed column makes it, may wait as
+well until the next edit or statement, as long as its overlay would certainly
+fit into the memory for the set: such a statement mostly commits at once, and
+the overlay would copy a leaf for nearly every index entry. Definitions, new
+relations and other larger sets are staged at once. When a refresh finds at least 32 edits,
 the changes that others made since are added to the overlay instead, unless
 they touch a relation that the transaction changed too. The same holds for
 the view that unique keys are checked against. A new index is one edit with all its
@@ -385,8 +389,8 @@ This holds for commits that only wrote rows, in groups or alone. All others,
 which drain the queue first, keep their locks until they are published: changes
 of definitions, VACUUM and ANALYZE, two-phase commits, commits with
 notifications, those on the serialized path, and all on a standby.
-[Transaction locks](locks.md#when-locks-go) says which locks go. A database
-[without an image](#commits-without-an-image) has its own way.
+[Transaction locks](locks.md#when-locks-go) says which locks go. A database that
+works [one at a time](#commits-without-an-image) has its own way.
 
 To all others the transaction ID of an unsettled commit is in progress, in
 `pg_current_snapshot()` as in `pg_xact_status()`. To a transaction whose snapshot
@@ -500,7 +504,15 @@ database whose relations take up to 32 MB gets its image before that, and so
 does one with prepared transactions. The image of a larger one is made in the
 background, one database after the other. Until it is there, single statements
 take the way of a database without an image: one after the other, under the
-installer lease. The first statement of a block that needs rows waits for the
+installer lease. An UPDATE, DELETE, MERGE or `INSERT ... SELECT ... ON CONFLICT`
+over a large table waits for the image instead (`Batch::patience`). Row by row
+it would hold up every other write: an UPDATE of 2,000,000 rows for 25 s,
+where it takes 1.4 to 8 s with the image, and a DELETE of 1,800,000 for 9 s. That
+DELETE alone is faster without the image, for with it it takes 12 s, but the
+other sessions go on. A statement waits for 1 ms for each page of the table at most, and
+not at all if its condition asks for single rows: a key that no more than
+1,000 rows have, a list of unique keys, or a cursor's row. In a join, the smaller
+side counts. The first statement of a block that needs rows waits for the
 image, up to a minute. So does a change of definitions
 that is private once there is an image, such as `CREATE TABLE` or `TRUNCATE`:
 without one it locks all definitions, and if an open block has read by then,
@@ -617,11 +629,68 @@ Two RR sessions holding the same cut are charged separately in the latter.
 ## Without an image
 
 A database that has outgrown the budget and the scratch file is read through
-the buffer pool (`--buffers`, in pages of 8 kB, 128 MB by default). The store
-has only the newest state of each row, so one session at a time works with it,
-the one with the installer lease: a statement that reads rows waits for other
-statements and for open transactions that have written. These don't hold
-anybody up and wait for nobody:
+the buffer pool (`--buffers`, in pages of 8 kB, 128 MB by default). Its
+snapshots [read the store](#snapshots-that-read-the-store), and transactions
+that write are open side by side as with an image. There are none on a standby
+or with a budget of 0. Then [one session at a time](#one-at-a-time) works with
+the store.
+
+### Snapshots that read the store
+
+The store has only the newest state of each row. So before a commit changes a
+page or an index, it puts what was there aside, in memory (`store/live.rs`). A
+snapshot has a number instead of rows. It reads the page, and then whatever has
+been put aside since that number goes before what the page has. All else is as
+with an image: writers collect their changes privately, lock rows and keys, and
+have the lease only while they install their commit.
+
+- **Reading beside a commit.** What is put aside is there before the page
+  changes, and a reader looks for it after it has read the page, so it never
+  takes a new row for an old one. A rollback in the store changes the pages back
+  first, counts up the relation's epoch, and only then forgets. Who sees another
+  epoch at the end of a page than at its beginning reads that page again.
+- **Which row it is.** A row that moves keeps the number of its first place, so
+  locks, EvalPlanQual and `40001` find what became of it.
+- **Memory.** What no open snapshot needs is forgotten with the next commit. The
+  rest may take a quarter of the budget, but at least 1 MiB. Beyond that all
+  snapshots but the newest are lost, and if that isn't enough the newest one
+  too. That takes a change that exceeds the write-set allowance, so nobody else
+  has written then. A READ COMMITTED statement that
+  loses its snapshot runs again with the lease. In REPEATABLE READ that gives
+  `40001`. A cursor that a transaction goes on with, or a `COPY TO` that has
+  sent rows, fails with `53200`.
+- **What still needs the store alone**: changes of definitions, also of
+  temporary tables, `TRUNCATE`, and a transaction whose changes exceed the
+  [write-set allowance](locks.md#what-runs-privately). They wait for open
+  transactions that have written, and those that come wait for them. Statements
+  that only read go on beside those that add something, such as `CREATE TABLE`
+  and `CREATE INDEX`. They wait for the end of others, such as `TRUNCATE`,
+  `ALTER TABLE` and `DROP TABLE`, also if they read another table, and of changes
+  that are too large for the memory above. The first statement of a REPEATABLE
+  READ transaction waits for any change of definitions. If a
+  transaction exceeds its allowance while another one waits for its rows, or two
+  with earlier changes exceed theirs at once, one of the two gets `40P01`, where
+  PostgreSQL has no deadlock.
+- **A first snapshot.** After a start, or after a commit or a rollback that was
+  too large for the memory above, there is no snapshot. The next statement that
+  needs rows makes one before it runs (`Batch::revive`): it takes the lease for
+  as long as it takes to read the definitions, publishes the snapshot and goes
+  on like all others. If a commit waits for its sync just then, it waits for that. So nobody waits for an open transaction of a few rows. A
+  new snapshot numbers the rows anew, so nobody may have locked any by the old
+  numbers: it is made only while no open transaction has written or locked rows.
+  Otherwise, and for the next 64 commits if the definitions don't fit the
+  budget, the database goes on one at a time.
+- **Back to an image.** If the database has become small enough, a commit that
+  has no other writers beside it makes an image again.
+
+`tests/isolation/unfit.py` runs the isolation suites on such a database, and
+`store/live_tests.rs` compares such snapshots with images of the same commits.
+
+### One at a time
+
+The session with the installer lease works with the store: a statement that reads
+rows waits for other statements and for open transactions that have written.
+These don't hold anybody up and wait for nobody:
 
 - **Statements that read no table**, such as `BEGIN`, `SET`, `SELECT 1` or a
   look at `pg_stat_activity`. They run on a hollow snapshot
@@ -650,12 +719,14 @@ them. Statements that come when the transaction has the lease read from the disk
 with it: the server hears of them only when it can't give the lease back any
 more.
 
-`tests/clients/vacant.py` tests all this with a budget of 1 MiB.
+`tests/clients/vacant.py` tests all this with a budget of 1 MiB, and in `writers`
+what holds once snapshots read the store.
 
 ### Commits without an image
 
-They give the lease back before their sync too, so that one sync covers many.
-What makes that invisible is simpler than [with an
+With snapshots that read the store, a commit goes the way of one [with an
+image](#locks-go-before-the-sync). [One at a time](#one-at-a-time), commits give
+the lease back before their sync too, so that one sync covers many. What makes that invisible is simpler than [with an
 image](#locks-go-before-the-sync): rows are read only from the store, and only
 with the lease, so whoever reads sees every commit that is in the log.
 

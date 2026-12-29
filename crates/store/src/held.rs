@@ -85,9 +85,9 @@ pub(crate) struct Held {
 }
 
 /// Pairs in order, as the index and the image take them.
-struct Sorted {
-    parts: Vec<Part>,
-    leaves: Vec<Cut<PairEntry>>,
+pub(crate) struct Sorted {
+    pub(crate) parts: Vec<Part>,
+    pub(crate) leaves: Vec<Cut<PairEntry>>,
 }
 
 /// How many pairs of a run come before this one.
@@ -109,7 +109,7 @@ fn head(pair: &[u8]) -> u64 {
 }
 
 /// The pairs of all runs from `from` to before `to`.
-fn sorted(empty: &[u8], runs: &[Part], (from, to): (Option<&[u8]>, Option<&[u8]>), leaves: bool) -> Result<Sorted, SqlError> {
+fn sorted(empty: &[u8], runs: &[&Part], (from, to): (Option<&[u8]>, Option<&[u8]>), leaves: bool) -> Result<Sorted, SqlError> {
     let mut all: Vec<(u64, &[u8])> = Vec::new();
     for run in runs {
         let run = run.strip();
@@ -141,12 +141,12 @@ fn sorted(empty: &[u8], runs: &[Part], (from, to): (Option<&[u8]>, Option<&[u8]>
 
 type Range<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
-fn share(empty: &[u8], runs: &[Part], leaves: bool, ranges: &[Range<'_>], slots: &mut [Option<Result<Sorted, SqlError>>]) {
+fn share(empty: &[u8], runs: &[&Part], leaves: bool, ranges: &[Range<'_>], slots: &mut [Option<Result<Sorted, SqlError>>]) {
     for (range, slot) in ranges.iter().zip(slots) { *slot = Some(sorted(empty, runs, *range, leaves)); }
 }
 
 /// All pairs of these runs in order. Up to `helpers` threads take a share.
-fn merged(empty: &[u8], runs: &[Part], helpers: usize, leaves: bool) -> Result<Vec<Sorted>, SqlError> {
+pub(crate) fn merged(empty: &[u8], runs: &[&Part], helpers: usize, leaves: bool) -> Result<Vec<Sorted>, SqlError> {
     let (mut size, mut count) = (0usize, 0usize);
     for run in runs {
         size = size.saturating_add(run.undo.len());
@@ -263,6 +263,7 @@ impl Txn {
         if now != phys { return Err(corrupt()); }
         let db = self.shared()?;
         let noted = self.journal.limit != 0 && !self.journal.overflowed();
+        let runs: Vec<&Part> = runs.iter().collect();
         let made = merged(&empty, &runs, self.helpers, noted)?;
         drop(runs);
         let mut leaves = Vec::new();

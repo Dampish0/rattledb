@@ -11,7 +11,11 @@
 //! that are new. What others commit in the meantime is put into the pages that
 //! it concerns once the lease is there (`meet`). If it doesn't fit, the files
 //! are of no use, and are either made again or done without.
+//!
+//! If an UPDATE changes the keys of a smaller share, its rows go into their
+//! pages one by one, but an index of which much changes gets a new file.
 use super::*;
+use crate::images::{Making, Target};
 use crate::leafing::Leaves;
 use crate::leaves::{cut, Cut, Keys, PairEntry, Relaid, RowEntry};
 use crate::prebuilt::{Made, LEAST, PAGES};
@@ -19,10 +23,13 @@ use crate::private::{synthetic, Change};
 use crate::run::{build, Built};
 use btree::NewPair;
 use storage::{heap_page, ops};
-use wal::PageFrame;
 
 /// A table gets a new file if one of so many rows changes.
 const SHARE: usize = 8;
+/// An index gets one, without its table, if one of so many entries changes.
+/// They are all over it, mostly, so that every leaf would change several times,
+/// and the log of that would be as long as the new file.
+const TURNS: usize = 32;
 /// So many of the changes of others are put into finished pages, or one for so
 /// many rows of the table.
 const LATE: usize = 4096;
@@ -43,11 +50,47 @@ const PRIVATE: u64 = 1 << 63;
 
 /// The files that are ready.
 #[derive(Default)]
-pub(crate) struct Files { tables: Vec<Table> }
+pub(crate) struct Files { tables: Vec<Table>, turned: Vec<Turning> }
+
+/// New files for some indexes of a table that keeps its own.
+struct Turning {
+    heap: u32,
+    xmin: u32,
+    seen: SnapshotGuard,
+    indexes: Vec<Index>,
+}
+
+impl Turning {
+    /// `Table::follow`. What others do to the table doesn't matter: no row of
+    /// theirs moves one of this transaction.
+    fn follow(&mut self, now: &SnapshotGuard) -> Result<bool, SqlError> {
+        if !now.related(&self.seen) { return Ok(false); }
+        let Some(rows) = self.seen.pages(self.heap) else { return Ok(false); };
+        let most = LATE.max(rows.count() / FEW);
+        for index in &mut self.indexes { if !index.follow(&self.seen, now, most)? { return Ok(false); } }
+        self.seen = now.clone();
+        Ok(true)
+    }
+}
+
+impl Index {
+    /// Note what others have committed between these two.
+    fn follow(&mut self, seen: &SnapshotGuard, now: &SnapshotGuard, most: usize) -> Result<bool, SqlError> {
+        let (Some(old), Some(new)) = (seen.entries(self.rel), now.entries(self.rel)) else { return Ok(false); };
+        let Some(turned) = old.turned(new, most)? else { return Ok(false); };
+        for (before, after) in turned {
+            self.gone.extend(before);
+            self.come.extend(after);
+        }
+        Ok(true)
+    }
+}
 
 struct Table {
     rel: u32,
     file: u32,
+    /// Whether the log gets its pages packed.
+    packs: bool,
     xmin: u32,
     /// The commits that the files hold.
     seen: SnapshotGuard,
@@ -97,9 +140,9 @@ fn entry<'a>(all: &'a mut Vec<Changed>, last: &mut usize, rel: u32) -> Option<&'
     all.get_mut(*last)
 }
 
-fn placed(phys: u32, job: &(u32, Vec<(u16, &[u8])>)) -> Built {
+fn placed(to: Target, job: &(u32, Vec<(u16, &[u8])>)) -> Built {
     let image = heap_page::laid(&job.1)?;
-    let frame = PageFrame::new(phys, job.0, ops::IMAGE, image.as_slice())?;
+    let frame = to.frame(job.0, ops::IMAGE, &image)?;
     Ok((image, frame))
 }
 
@@ -209,6 +252,8 @@ fn rows_on(leaves: &[Cut<RowEntry>], n: u32) -> Vec<RowEntry> {
 }
 
 impl Table {
+    fn to(&self) -> Target { Target { file: self.file, packs: self.packs } }
+
     /// Put in what others have committed since. False if that doesn't go.
     fn follow(&mut self, now: &SnapshotGuard) -> Result<bool, SqlError> {
         if !now.related(&self.seen) { return Ok(false); }
@@ -238,17 +283,12 @@ impl Table {
             // Pages that others have added.
             while self.pages.len() <= at {
                 let next = u32::try_from(self.pages.len()).map_err(|_| corrupt())?;
-                self.pages.push(placed(self.file, &(next, Vec::new()))?);
+                self.pages.push(placed(self.to(), &(next, Vec::new()))?);
             }
-            *self.pages.get_mut(at).ok_or_else(corrupt)? = placed(self.file, &tuples(*n, rows))?;
+            *self.pages.get_mut(at).ok_or_else(corrupt)? = placed(self.to(), &tuples(*n, rows))?;
         }
         for index in &mut self.indexes {
-            let (Some(old), Some(new)) = (self.seen.entries(index.rel), now.entries(index.rel)) else { return Ok(false); };
-            let Some(turned) = old.turned(new, most)? else { return Ok(false); };
-            for (before, after) in turned {
-                index.gone.extend(before);
-                index.come.extend(after);
-            }
+            if !index.follow(&self.seen, now, most)? { return Ok(false); }
         }
         Ok(true)
     }
@@ -261,19 +301,19 @@ impl Files {
     pub(crate) fn covers(&self, change: &Change) -> bool { heap_of(change).map_or(false, |rel| self.has(rel)) }
 
     #[cfg(test)]
-    pub(crate) fn spent(&self) -> bool { self.tables.is_empty() }
+    pub(crate) fn spent(&self) -> bool { self.tables.is_empty() && self.turned.is_empty() }
 }
 
 /// The table that a change of rows or entries is about.
 pub(crate) fn heap_of(change: &Change) -> Option<u32> {
     match change {
-        Change::Row(rel, ..) | Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Pair(rel, ..) => Some(*rel),
+        Change::Row(rel, ..) | Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Erase(rel, _) | Change::Bulk(rel, _) | Change::Pair(rel, ..) => Some(*rel),
         _ => None,
     }
 }
 
 /// The file of one index, for rows that are where `moved` says.
-fn relay_index(store: &Store, helpers: usize, whole: &SnapshotGuard, rel: u32, moved: &[(Tid, Tid)], left: &AtomicUsize)
+fn relay_index(store: &Store, with: Making, whole: &SnapshotGuard, rel: u32, moved: &[(Tid, Tid)], left: &AtomicUsize)
     -> Result<Option<Index>, SqlError> {
     let Some(entries) = whole.entries(rel) else { return Ok(None); };
     let to = |tid: Tid| moved.binary_search_by(|m| m.0.cmp(&tid)).ok().and_then(|n| moved.get(n)).map(|m| m.1);
@@ -285,16 +325,16 @@ fn relay_index(store: &Store, helpers: usize, whole: &SnapshotGuard, rel: u32, m
         if s.names.phys(store.space, rel).is_none() { return Ok(None); }
         spaces::allocate(&mut s)?
     };
-    let leaves = crate::leafing::ready(helpers, file, &keys);
+    let leaves = crate::leafing::ready(with, file, &keys);
     Ok(Some(Index { rel, file, keys, leaves, gone: Vec::new(), come: Vec::new() }))
 }
 
 /// Index files for these relations, as many at a time as there are threads.
 /// None if one of them can't be.
-fn relay_indexes(store: &Store, helpers: usize, whole: &SnapshotGuard, rels: &[u32], moved: &[(Tid, Tid)], left: &AtomicUsize)
+fn relay_indexes(store: &Store, with: Making, whole: &SnapshotGuard, rels: &[u32], moved: &[(Tid, Tid)], left: &AtomicUsize)
     -> Result<Option<Vec<Index>>, SqlError> {
-    let threads = helpers.saturating_add(1).min(rels.len()).max(1);
-    let each = (helpers.saturating_add(1) / threads).saturating_sub(1);
+    let threads = with.helpers.saturating_add(1).min(rels.len()).max(1);
+    let each = Making { helpers: (with.helpers.saturating_add(1) / threads).saturating_sub(1), ..with };
     let work = |rels: &[u32]| {
         let mut made = Vec::with_capacity(rels.len());
         for rel in rels {
@@ -342,9 +382,17 @@ impl Txn {
                 Change::Renew(rel, new) => if let Some(c) = entry(&mut all, &mut last, *rel) {
                     c.rows = c.rows.saturating_add(new.count());
                     for index in new.indexes() { c.index(index, false); }
+                    for index in new.turned_indexes() { c.index(index, true); }
+                },
+                Change::Erase(rel, gone) => if let Some(c) = entry(&mut all, &mut last, *rel) {
+                    c.rows = c.rows.saturating_add(gone.count());
+                    for index in gone.indexes() { c.index(index, true); }
                 },
                 Change::Pair(rel, index, ..) => if let Some(c) = entry(&mut all, &mut last, *rel) { c.index(*index, true); },
-                Change::Create(rel) | Change::Drop(rel) | Change::Clear(rel) | Change::Block(rel,_) => { other.insert(*rel); }
+                Change::Bulk(rel, new) => if let Some(c) = entry(&mut all, &mut last, *rel) {
+                    for keys in &new.keys { c.index(keys.index, true); }
+                },
+                Change::Create(rel) | Change::Drop(rel) | Change::Clear(rel) | Change::Block(rel,_) | Change::Filled(rel,_) => { other.insert(*rel); }
                 Change::Fill(heap, index, ..) | Change::Refill(heap, index, _) => { other.insert(*heap); other.insert(*index); }
                 Change::Define(..) => {}
             }
@@ -355,19 +403,44 @@ impl Txn {
 
     /// Make the new files for this private set. `limit` is how many bytes of
     /// pages may be held.
-    pub(crate) fn relay(&mut self, store: &Store, helpers: usize, limit: usize) -> Result<Files, SqlError> {
+    pub(crate) fn relay(&mut self, store: &Store, with: Making, limit: usize) -> Result<Files, SqlError> {
         let mut found = Files::default();
         let changed = self.changed();
         if changed.is_empty() || !self.alone_in_view() { return Ok(found); }
         let Some(root) = (match &self.locks { Some(l) => l.latest()?, None => None }) else { return Ok(found); };
+        // What follows looks at an image with all edits. A set that is late
+        // needn't have one for nothing.
+        if !changed.iter().any(|c| c.rows.saturating_mul(TURNS) >= root.about(c.rel).unwrap_or(usize::MAX)) { return Ok(found); }
         self.settle()?;
         let whole = self.carried(root.clone())?;
         let mut left = limit;
         for c in changed {
-            if c.rows.saturating_mul(SHARE) < root.about(c.rel).unwrap_or(usize::MAX) { continue; }
-            if let Some(table) = self.relay_table(store, helpers, &root, &whole, &c, &mut left)? { found.tables.push(table); }
+            if c.rows.saturating_mul(SHARE) < root.about(c.rel).unwrap_or(usize::MAX) {
+                if let Some(turned) = self.relay_turned(store, with, &root, &whole, c.rel, &mut left)? { found.turned.push(turned); }
+                continue;
+            }
+            if let Some(table) = self.relay_table(store, with, &root, &whole, &c, &mut left)? { found.tables.push(table); }
         }
         Ok(found)
+    }
+
+    /// New files for the indexes of a table in which an UPDATE changes many
+    /// keys. It must be all that the set does to the table. The files say that
+    /// its rows stay where they are; for one that doesn't, `apply_renewal`
+    /// changes the entry.
+    fn relay_turned(&self, store: &Store, with: Making, root: &SnapshotGuard, whole: &SnapshotGuard, rel: u32, left: &mut usize)
+        -> Result<Option<Turning>, SqlError> {
+        let mut here = self.private.log.iter().filter(|c| heap_of(c) == Some(rel));
+        let (Some(Change::Renew(_, new)), None) = (here.next(), here.next()) else { return Ok(None); };
+        let Some(turned) = new.turned() else { return Ok(None); };
+        let least = LEAST.max(root.about(rel).unwrap_or(usize::MAX) / TURNS);
+        let rels: Vec<u32> = turned.gone.iter().filter(|g| g.rows.count() >= least).map(|g| g.index).collect();
+        if rels.is_empty() { return Ok(None); }
+        self.go_on()?;
+        let budget = AtomicUsize::new(*left);
+        let Some(indexes) = relay_indexes(store, with, whole, &rels, &[], &budget)? else { return Ok(None); };
+        *left = budget.into_inner();
+        Ok(Some(Turning { heap: rel, xmin: self.row_xid()?, seen: root.clone(), indexes }))
     }
 
     /// Whether COMMIT gives a table a new file for what is in the set so far.
@@ -380,7 +453,7 @@ impl Txn {
         match self.locks.as_ref().and_then(|l| l.check.as_ref()) { Some(c) => c.check(), None => Ok(()) }
     }
 
-    fn relay_table(&self, store: &Store, helpers: usize, root: &SnapshotGuard, whole: &SnapshotGuard, c: &Changed, left: &mut usize)
+    fn relay_table(&self, store: &Store, with: Making, root: &SnapshotGuard, whole: &SnapshotGuard, c: &Changed, left: &mut usize)
         -> Result<Option<Table>, SqlError> {
         let db = &store.inner;
         let Some(rows) = whole.pages(c.rel) else { return Ok(None); };
@@ -432,7 +505,7 @@ impl Txn {
             let some: Vec<Vec<RowEntry>> = pages.by_ref().take(TOGETHER).collect();
             if some.is_empty() { break; }
             let jobs: Vec<(u32, Vec<(u16, &[u8])>)> = (n..).zip(&some).map(|(n, rows)| tuples(n, rows)).collect();
-            for page in build(helpers, file, &jobs, placed) { made.push(page?); }
+            for page in build(with, file, &jobs, placed) { made.push(page?); }
             n = n.checked_add(u32::try_from(some.len()).map_err(|_| corrupt())?).ok_or_else(corrupt)?;
             drop(jobs);
             leaves.extend(cut(some.into_iter().flatten().collect::<Vec<RowEntry>>()));
@@ -441,10 +514,10 @@ impl Txn {
         self.go_on()?;
         let rels: Vec<u32> = c.indexes.iter().filter(|i| i.1 || !moved.is_empty()).map(|i| i.0).collect();
         let budget = AtomicUsize::new(*left);
-        let Some(indexes) = relay_indexes(store, helpers, whole, &rels, &moved, &budget)? else { return Ok(None); };
+        let Some(indexes) = relay_indexes(store, with, whole, &rels, &moved, &budget)? else { return Ok(None); };
         *left = budget.into_inner();
         let rows = Relaid { rows: leaves, late: Vec::new() };
-        Ok(Some(Table { rel: c.rel, file, xmin: self.row_xid()?, seen: root.clone(), pages: made, rows, indexes }))
+        Ok(Some(Table { rel: c.rel, file, packs: with.packs, xmin: self.row_xid()?, seen: root.clone(), pages: made, rows, indexes }))
     }
 
     /// Bring the files that `prebuild` made up to the newest commit. The caller
@@ -453,14 +526,16 @@ impl Txn {
     /// one by one.
     pub fn meet(&mut self, root: Option<&SnapshotGuard>) -> bool {
         let Some(ready) = self.prebuilt.as_mut().map(|p| &mut p.files) else { return true; };
-        let before = ready.tables.len();
+        let before = ready.tables.len().saturating_add(ready.turned.len());
         ready.tables.retain_mut(|table| matches!(root.map(|r| table.follow(r)), Some(Ok(true))));
-        ready.tables.len() == before
+        ready.turned.retain_mut(|turned| matches!(root.map(|r| turned.follow(r)), Some(Ok(true))));
+        ready.tables.len().saturating_add(ready.turned.len()) == before
     }
 
-    /// Give the tables their new files, and say which got one.
-    pub(crate) fn lay_files(&mut self) -> Result<Vec<u32>, SqlError> {
-        let Some(ready) = self.prebuilt.as_mut().map(|p| std::mem::take(&mut p.files)) else { return Ok(Vec::new()); };
+    /// Give the tables their new files, and say which got one, and which
+    /// indexes got one without their table.
+    pub(crate) fn lay_files(&mut self) -> Result<(Vec<u32>, BTreeSet<u32>), SqlError> {
+        let Some(ready) = self.prebuilt.as_mut().map(|p| std::mem::take(&mut p.files)) else { return Ok(Default::default()); };
         let xmin = self.row_xid()?;
         let mut done = Vec::with_capacity(ready.tables.len());
         for table in ready.tables {
@@ -468,7 +543,14 @@ impl Txn {
             done.push(table.rel);
             self.lay_file(table)?;
         }
-        Ok(done)
+        let mut indexes = BTreeSet::new();
+        for turned in ready.turned.into_iter().filter(|t| t.xmin == xmin) {
+            for index in turned.indexes {
+                indexes.insert(index.rel);
+                self.lay_index(index)?;
+            }
+        }
+        Ok((done, indexes))
     }
 
     fn lay_file(&mut self, table: Table) -> Result<(), SqlError> {
@@ -502,23 +584,28 @@ impl Txn {
             n = n.checked_add(u32::try_from(count).map_err(|_| corrupt())?).ok_or_else(corrupt)?;
         }
         self.journal.push(Edit::Relay(rel, Box::new(rows)));
-        for Index { rel, file, keys, leaves, gone, come } in indexes {
-            self.refill_into(rel, keys, Some(file), leaves, || Ok(()))?;
-            if gone.is_empty() && come.is_empty() { continue; }
-            let (_, tree) = self.tree(rel)?;
-            let sorted = |pairs: &[PairEntry]| {
-                let mut all: Vec<NewPair> = pairs.iter().map(|((key, tid), ())| NewPair::copied(key.as_slice(), *tid, false)).collect();
-                all.sort_by(|a, b| a.bytes().cmp(b.bytes()));
-                all
-            };
-            let (old, new) = (sorted(&gone), sorted(&come));
-            let mut s = db.lock()?;
-            let old: Vec<&[u8]> = old.iter().map(|p| p.bytes()).collect();
-            if tree.delete_run(&old, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? != gone.len()
-                || !tree.insert_run(&new, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Err(corrupt()); }
-            for (all, add) in [(gone, false), (come, true)] {
-                for ((key, tid), ()) in all { self.journal.push(Edit::Pair(rel, key.as_slice().to_vec(), tid, add)); }
-            }
+        for index in indexes { self.lay_index(index)?; }
+        Ok(())
+    }
+
+    fn lay_index(&mut self, index: Index) -> Result<(), SqlError> {
+        let Index { rel, file, keys, leaves, gone, come } = index;
+        self.refill_into(rel, keys, Some(file), leaves, || Ok(()))?;
+        if gone.is_empty() && come.is_empty() { return Ok(()); }
+        let db = self.shared()?;
+        let (_, tree) = self.tree(rel)?;
+        let sorted = |pairs: &[PairEntry]| {
+            let mut all: Vec<NewPair> = pairs.iter().map(|((key, tid), ())| NewPair::copied(key.as_slice(), *tid, false)).collect();
+            all.sort_by(|a, b| a.bytes().cmp(b.bytes()));
+            all
+        };
+        let (old, new) = (sorted(&gone), sorted(&come));
+        let mut s = db.lock()?;
+        let old: Vec<&[u8]> = old.iter().map(|p| p.bytes()).collect();
+        if crate::index::take_pairs(&db, &mut s, &tree, &old, self.helpers)? != gone.len()
+            || !crate::index::put_pairs(&db, &mut s, &tree, &new, self.helpers)? { return Err(corrupt()); }
+        for (all, add) in [(gone, false), (come, true)] {
+            for ((key, tid), ()) in all { self.journal.push(Edit::Pair(rel, key.as_slice().to_vec(), tid, add)); }
         }
         Ok(())
     }

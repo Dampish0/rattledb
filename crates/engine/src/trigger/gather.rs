@@ -3,21 +3,30 @@
 //! are the keys, the rows themselves and what follows from them.
 use super::*;
 use std::collections::BTreeSet;
-use store::Tid;
+use store::{Kept, Tid};
 
 /// As many rows as PostgreSQL's COPY gathers.
 pub const ROWS: usize = 1000;
+/// INSERT first writes so many bytes of rows together.
+const FIRST: usize = 1 << 20;
+/// And never more than this, or what the store has room for if that is more.
+const MOST: usize = 64 << 20;
+/// How many rows are worth another thread.
+const HELPED: usize = 10_000;
 
 #[derive(Default)]
 pub(in crate) struct Waiting {
-    /// Each with the line it came from.
-    rows: Vec<(usize,Row)>,
+    /// Each with the line it came from, and the values that it gets as they
+    /// are stored.
+    rows: Vec<(usize,Row,Option<Kept>)>,
     size: usize,
     /// The line of the row that could not be written.
     failed: Option<usize>,
     /// Whether a new row needs no more than the checks of its table, once
     /// known. Each flush forgets it.
     simple: Option<bool>,
+    /// How often INSERT has written rows that waited.
+    written: u32,
 }
 
 /// The keys of the waiting rows for one index, as it holds them: the encoded
@@ -60,9 +69,40 @@ impl Events {
         Ok(true)
     }
 
-    /// Check a new row and keep it until `limit` bytes wait, or enough rows.
-    /// False if it is dropped.
-    pub fn gather(&mut self, db: &mut Engine, line: usize, size: usize, limit: usize, row: Row) -> Result<bool,SqlError> {
+    /// The table whose rows are gathered.
+    pub fn target<'a>(&self, db: &'a Engine) -> Result<&'a Table,SqlError> { db.tables.get(&self.table).ok_or_else(no_transaction) }
+
+    /// Which columns of a new row somebody looks at before it is written.
+    /// None if that can be the whole row. A column with the storage EXTERNAL
+    /// takes what is packed already, as in PostgreSQL.
+    pub fn unread(&self, db: &Engine) -> Result<Option<Vec<bool>>,SqlError> {
+        let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+        if self.op != "INSERT" || self.keep.0 || self.keep.1 || self.projection.is_some() || self.triggers.iter().any(|(t,_)| t.row)
+            || !self.simple(table) || !db.tx()?.gathers(table.oid) { return Ok(None); }
+        let Some(mut read) = table.keying() else { return Ok(None); };
+        for rule in &table.rules {
+            let constraints::Test::Check(expr) = &rule.test else { continue; };
+            // The first row comes to the error, if there is one.
+            let Ok(test) = self.bounds.get(db,table,rule.oid,expr) else { return Ok(None); };
+            if !query::mark_columns(&test,&mut read) { return Ok(None); }
+        }
+        Ok(Some(read))
+    }
+
+    /// How many rows, or bytes of them, INSERT writes together next. Each time
+    /// it is eight times as many: rows for all parts of an index have it copied
+    /// as a whole, however few they are, and an INSERT that fails early
+    /// has not made many rows in vain.
+    pub fn share(&self, db: &Engine) -> (usize,usize) {
+        let times = 1usize << self.waiting.written.min(5).saturating_mul(3);
+        let most = if times < 64 { MOST } else { db.tx().map_or(MOST,|tx| tx.waiting_room().max(MOST)) };
+        (ROWS.saturating_mul(times),FIRST.saturating_mul(times).min(most))
+    }
+
+    /// Check a new row and keep it until as many rows or bytes wait as `share`
+    /// says. False if it is dropped.
+    pub fn gather(&mut self, db: &mut Engine, line: usize, size: usize, share: (usize,usize), new: query::Given) -> Result<bool,SqlError> {
+        let (mut row,mut kept) = new;
         let simple = match self.waiting.simple {
             Some(known) => known,
             None => {
@@ -74,17 +114,35 @@ impl Events {
         let row = if simple {
             db.check_cancel()?;
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
-            let row = check_row(table,row,&self.visible)?;
-            db.checks(table,&row,&self.visible,&self.bounds)?;
-            row
+            let checked = |row: Row| {
+                let row = check_row(table,row,&self.visible)?;
+                db.checks(table,&row,&self.visible,&self.bounds)?;
+                Ok::<Row,SqlError>(row)
+            };
+            match kept.as_ref() {
+                None => checked(row)?,
+                Some(k) => match checked(row.clone()) {
+                    Ok(row) => row,
+                    // The message may show what isn't there.
+                    Err(_) => {
+                        k.restore(&mut row)?;
+                        kept = None;
+                        checked(row)?
+                    }
+                },
+            }
         } else {
+            if let Some(k) = kept.take() { k.restore(&mut row)?; }
             let mut new = Some(row);
             if self.before(db,&None,&mut new)? != Fate::Keep { return Ok(false); }
             new.ok_or_else(no_transaction)?
         };
-        self.waiting.rows.push((line,row));
+        self.waiting.rows.push((line,row,kept));
         self.waiting.size = self.waiting.size.saturating_add(size);
-        if self.waiting.rows.len() >= ROWS || self.waiting.size >= limit { self.flush(db)?; }
+        if self.waiting.rows.len() >= share.0 || self.waiting.size >= share.1 {
+            self.flush(db)?;
+            self.waiting.written = self.waiting.written.saturating_add(1);
+        }
         Ok(true)
     }
 
@@ -115,20 +173,21 @@ impl Events {
         db.check_cancel()?;
         let oid = db.tables.get(&self.table).ok_or_else(no_transaction)?.oid;
         if rows.len() == 1 || !db.tx()?.gathers(oid) {
-            for (line,row) in rows {
+            for (line,mut row,kept) in rows {
+                if let Some(k) = kept { k.restore(&mut row)?; }
                 self.waiting.failed = Some(line);
                 self.at = self.apply(db,None,None,Some(row),&[],None)?;
             }
             self.waiting.failed = None;
             return Ok(());
         }
-        let tids = self.together(db,&rows)?;
+        let tids = match self.pressed(db,&rows)? { Some(tids) => tids, None => self.together(db,&rows)? };
         if self.idle() && !db.notes(oid)? {
             self.count = self.count.saturating_add(tids.len());
             self.at = tids.last().copied();
             return Ok(());
         }
-        for ((line,row),tid) in rows.into_iter().zip(tids) {
+        for ((line,row,_),tid) in rows.into_iter().zip(tids) {
             db.note_write(oid,None,Some(tid))?;
             self.waiting.failed = Some(line);
             self.follow(db,(None,Some(tid),None),false,None,Some(row),&[],None)?;
@@ -138,14 +197,43 @@ impl Events {
         Ok(())
     }
 
+    /// Write many rows as one edit, if their keys are plain columns. None, with
+    /// nothing written, if that can't be: `together` then comes to the error,
+    /// or waits, at the right row.
+    fn pressed(&self, db: &mut Engine, rows: &[(usize,Row,Option<Kept>)]) -> Result<Option<Vec<Tid>>,SqlError> {
+        // Not for the few rows of a short statement, but for the last of many.
+        if rows.len() < ROWS && self.waiting.written == 0 { return Ok(None); }
+        let mut indexes = Vec::new();
+        let wanted = (rows.len() / HELPED).min(db.settings.whole("max_parallel_workers_per_gather"));
+        let limit = db.settings.whole("max_parallel_workers");
+        let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+        for x in &table.indexes {
+            if x.extra.access.is_some() || x.extra.predicate.is_some() || !x.extra.expressions.is_empty() || x.unique() != x.spec.unique { return Ok(None); }
+            indexes.push(store::PlainIndex { index: x.oid,columns: x.keys.clone(),spec: x.spec.clone(),clash: (x.unique(),x.extra.options.nulls_equal) });
+        }
+        let (table,mut slot) = db.writer(&self.table)?;
+        let tx = slot.as_mut().ok_or_else(no_transaction)?;
+        let Some(press) = tx.press(table.oid,indexes)? else { return Ok(None); };
+        let mut new: Vec<store::NewRow> = Vec::with_capacity(rows.len());
+        for (_,row,kept) in rows { new.push((row,kept.as_ref())); }
+        let crew = query::parallel::Crew::hired(wanted,limit);
+        // Whatever is wrong with a row, `together` says it.
+        let Some(bulk) = press.bulk(&new,crew.size()).unwrap_or(None) else { return Ok(None); };
+        drop(crew);
+        let names = bulk.names();
+        if !tx.insert_bulk(bulk)? { return Ok(None); }
+        db.counters.inserted_many(table.oid,i64::try_from(rows.len()).unwrap_or(0));
+        Ok(Some(names))
+    }
+
     /// Write rows and their keys together, or report the first row whose key
     /// is taken.
-    fn together(&mut self, db: &mut Engine, rows: &[(usize,Row)]) -> Result<Vec<Tid>,SqlError> {
+    fn together(&mut self, db: &mut Engine, rows: &[(usize,Row,Option<Kept>)]) -> Result<Vec<Tid>,SqlError> {
         let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
         // Before the transaction is borrowed, as for a single row.
         let mut keyed = Vec::with_capacity(rows.len());
         let mut broken = None;
-        for (line,row) in rows {
+        for (line,row,_) in rows {
             match table.keyed(db,row) {
                 Ok(k) => keyed.push(k),
                 // A duplicate in a row before this one comes first.
@@ -164,9 +252,9 @@ impl Events {
             return Err(e);
         }
         drop(keyed);
-        let mut new: Vec<&[Value]> = Vec::with_capacity(rows.len());
-        for (_,row) in rows { new.push(row); }
-        let tids = tx.insert_many(table.oid,&new)?;
+        let mut new: Vec<(&[Value],Option<&Kept>)> = Vec::with_capacity(rows.len());
+        for (_,row,kept) in rows { new.push((row,kept.as_ref())); }
+        let tids = tx.insert_kept(table.oid,&new)?;
         for (index,keys) in found {
             let mut pairs = Vec::with_capacity(keys.len());
             for (bytes,key,n) in keys { pairs.push((bytes,Arc::new(key),*tids.get(n).ok_or_else(no_transaction)?)); }

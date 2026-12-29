@@ -45,8 +45,8 @@ struct Cursor {
     failed: bool,
     /// A loop runs over it, so it outlives the transaction and can't be closed.
     pinned: bool,
-    /// The rows of `CURRENT OF` that have moved since.
-    placed: Option<current_of::Placed>,
+    /// For `CURRENT OF`, once the transaction writes to the store itself.
+    astray: Option<Arc<current_of::Astray>>,
     /// Nothing tells any more where its rows are (`displaced`).
     adrift: bool,
     statement: String,
@@ -173,6 +173,9 @@ fn unknown(name: &str) -> SqlError {
 impl Cursors {
     fn lock(&self) -> MutexGuard<'_, State> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    /// Whether one is open.
+    pub(super) fn any(&self) -> bool { !self.0.unused() && !self.lock().open.is_empty() }
+
     pub fn contains(&self, name: &str) -> bool { !self.0.unused() && self.lock().open.contains_key(name) }
 
     pub fn columns(&self, name: &str) -> Option<Vec<Column>> {
@@ -193,7 +196,7 @@ impl Cursors {
         let made = state.made;
         let at = Position { row: 0, len: answer.values.len(), scroll: options.scroll };
         state.open.insert(name.to_string(), Cursor { answer: Arc::new(answer), at, hold: options.hold,
-            binary: options.binary, current: true, made, failed: false, pinned: false, placed: None, adrift: false, statement: options.statement, created: options.created, _memory: memory });
+            binary: options.binary, current: true, made, failed: false, pinned: false, astray: None, adrift: false, statement: options.statement, created: options.created, _memory: memory });
         Ok(())
     }
 
@@ -243,17 +246,26 @@ impl Cursors {
         let state = self.lock();
         let c = state.open.get(name).ok_or_else(|| unknown(name))?;
         let row = c.at.row.checked_sub(1).filter(|&i| i < c.at.len);
-        Ok(current_of::Place { held: c.hold && !c.current, row, updatable: c.answer.updatable.clone(), placed: c.placed.clone(), adrift: c.adrift })
+        Ok(current_of::Place { held: c.hold && !c.current, row, updatable: c.answer.updatable.clone(), astray: c.astray.clone(), adrift: c.adrift })
     }
 
-    /// The transaction's rows have got their places in the store, with
-    /// `depth` savepoints open.
-    pub(super) fn moved(&self, moved: store::Moved, depth: usize) {
-        if self.0.unused() { return; }
-        let placed = current_of::Placed { moved: Arc::new(moved), depth, lost: false };
-        for c in self.lock().open.values_mut().filter(|c| c.current && c.answer.updatable.is_some()) {
-            c.placed = Some(placed.clone());
+    /// `tx` is about to write to the store itself. Returns the tables whose
+    /// rows `CURRENT OF` may look for there. A snapshot can't tell later where
+    /// they are: it says nothing of what is not committed, and one that reads
+    /// the store may even be lost to the changes of its own transaction.
+    pub(super) fn settle(&self, tx: &store::Txn) -> std::collections::BTreeSet<u32> {
+        let mut tables = std::collections::BTreeSet::new();
+        if self.0.unused() { return tables; }
+        for c in self.lock().open.values_mut().filter(|c| c.current && !c.adrift) {
+            let Some(found) = &c.answer.updatable else { continue; };
+            let spots = found.rows.iter().flatten().flatten();
+            match found.view.as_ref().map_or(Ok(Default::default()), |view| tx.astray(view, spots)) {
+                Ok(astray) => c.astray = Some(Arc::new(astray)),
+                Err(_) => { c.adrift = true; continue; }
+            }
+            tables.extend(found.files.iter().map(|file| file.0));
         }
+        tables
     }
 
     /// Others have changed the store since cursors read their rows from it, so
@@ -263,14 +275,6 @@ impl Cursors {
         for c in self.lock().open.values_mut().filter(|c| c.current) {
             c.adrift |= c.answer.updatable.as_ref().map_or(false,|u| u.view.is_none());
         }
-    }
-
-    /// The transaction went back to its savepoint number `i`. If that is from
-    /// before `moved`, some rows are again where they were, and nothing says
-    /// which.
-    pub(super) fn unmoved(&self, i: usize) {
-        if self.0.unused() { return; }
-        for p in self.lock().open.values_mut().filter_map(|c| c.placed.as_mut()) { p.lost |= i < p.depth; }
     }
 
     pub fn close(&self, name: &str) -> bool { self.lock().open.remove(name).is_some() }
@@ -376,9 +380,10 @@ impl Engine {
             types.truncate(width);
             let sources: std::collections::BTreeSet<u32> = rows.iter().flatten().flatten().map(|spot| spot.0).collect();
             let db = self.tx()?;
-            let files = sources.into_iter().map(|rel| (rel, db.relation_file(rel))).collect();
             let view = db.sighting(locked)?;
-            Ok(Arc::new(current_of::Updatable { tables, locked, rows, files, view }))
+            let since = db.watch(&sources)?;
+            let files = sources.into_iter().map(|rel| (rel, db.relation_file(rel))).collect();
+            Ok(Arc::new(current_of::Updatable { tables, locked, rows, files, view, since }))
         }).transpose()?;
         Ok((Answer { columns, types, values, text, updatable }, backward))
     }

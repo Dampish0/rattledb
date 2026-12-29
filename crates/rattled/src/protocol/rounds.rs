@@ -531,6 +531,8 @@ impl Session<'_> {
             let slot = p.plan.lock().unwrap_or_else(|e| e.into_inner());
             let (footing, kept) = slot.as_ref()?;
             if !self.batch.settled(footing) { return None; }
+            // A thread that serves many mustn't wait for the disk.
+            if self.batch.newest(footing, kept.point()?.table())?.is_live() { return None; }
             (footing.definitions(), kept.clone())
         };
         let point = kept.point()?;

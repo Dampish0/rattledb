@@ -455,7 +455,7 @@ impl Engine {
             }
         }
         let (line,size) = target.place;
-        let written = if target.gathers { target.events.gather(self,line,size,COPY_TEXT,row)? } else { target.events.write(self,None,None,Some(row))? };
+        let written = if target.gathers { target.events.gather(self,line,size,(crate::trigger::COPY_ROWS,COPY_TEXT),(row,None))? } else { target.events.write(self,None,None,Some(row))? };
         // A trigger may have caught the refusal.
         if self.snapshot_denied() { return Err(refused()); }
         let (done,all) = target.count;

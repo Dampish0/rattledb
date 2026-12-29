@@ -1,0 +1,960 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 4)
+-- setup
+DROP TABLE IF EXISTS bd, bd2, bdf, bdl, bdp CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+CREATE TABLE bd (id int PRIMARY KEY, a int, u int, name text);
+--
+tag: CREATE TABLE
+
+=== #3 (line 6)
+CREATE INDEX bd_a ON bd (a);
+--
+tag: CREATE INDEX
+
+=== #4 (line 7)
+CREATE UNIQUE INDEX bd_u ON bd (u);
+--
+tag: CREATE INDEX
+
+=== #5 (line 8)
+INSERT INTO bd SELECT i, i * 7 % 1000, CASE WHEN i % 3 > 0 THEN i END, 'Name ' || i FROM generate_series(1, 6000) i;
+--
+tag: INSERT 0 6000
+
+=== #6 (line 10)
+ALTER TABLE bd ADD COLUMN d int DEFAULT 5, ADD COLUMN e text;
+--
+tag: ALTER TABLE
+
+=== #7 (line 11)
+CREATE INDEX bd_d ON bd (d, e);
+--
+tag: CREATE INDEX
+
+=== #8 (line 12)
+UPDATE bd SET d = id WHERE id % 50 = 0;
+--
+tag: UPDATE 120
+
+=== #9 (line 13)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #10 (line 14)
+DELETE FROM bd WHERE id % 10 <> 0;
+--
+tag: DELETE 5400
+transaction status: T
+
+=== #11 (line 15)
+SELECT count(*), sum(id), sum(d), count(u) FROM bd;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20)
+row: 600 | 1803000 | 365400 | 400
+tag: SELECT 1
+transaction status: T
+
+=== #12 (line 16)
+SET enable_seqscan = off;
+--
+tag: SET
+transaction status: T
+
+=== #13 (line 17)
+SELECT count(*), min(id), max(id) FROM bd WHERE a BETWEEN 100 AND 300;
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23)
+row: 126 | 20 | 5900
+tag: SELECT 1
+transaction status: T
+
+=== #14 (line 18)
+SELECT id, a, u, d FROM bd WHERE id BETWEEN 95 AND 121 ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | u (int4 23) | d (int4 23)
+row: 100 | 700 | 100 | 100
+row: 110 | 770 | 110 | 5
+row: 120 | 840 | NULL | 5
+tag: SELECT 3
+transaction status: T
+
+=== #15 (line 19)
+SELECT count(*), sum(id) FROM bd WHERE d = 5;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 480 | 1440000
+tag: SELECT 1
+transaction status: T
+
+=== #16 (line 20)
+SELECT id FROM bd WHERE u = 11 OR u = 20;
+--
+columns: id (int4 23)
+row: 20
+tag: SELECT 1
+transaction status: T
+
+=== #17 (line 21)
+RESET enable_seqscan;
+--
+tag: RESET
+transaction status: T
+
+=== #18 (line 22)
+DELETE FROM bd WHERE id % 10 <> 0;
+--
+tag: DELETE 0
+transaction status: T
+
+=== #19 (line 23)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #20 (line 24)
+SELECT count(*), sum(id), sum(d), count(u) FROM bd;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20)
+row: 6000 | 18003000 | 392400 | 4000
+tag: SELECT 1
+
+=== #21 (line 26)
+DELETE FROM bd WHERE 100 / (id - 5999) <> 7;
+--
+ERROR 22012 division by zero
+
+=== #22 (line 27)
+DELETE FROM bd WHERE 100 / (id - 1) <> 7;
+--
+ERROR 22012 division by zero
+
+=== #23 (line 28)
+SELECT count(*) FROM bd;
+--
+columns: count (int8 20)
+row: 6000
+tag: SELECT 1
+
+=== #24 (line 30)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #25 (line 31)
+UPDATE bd SET name = 'first' WHERE id = 20;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #26 (line 32)
+DELETE FROM bd WHERE id = 30;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #27 (line 33)
+SAVEPOINT a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #28 (line 34)
+DELETE FROM bd WHERE id <= 3000;
+--
+tag: DELETE 2999
+transaction status: T
+
+=== #29 (line 35)
+SELECT count(*), min(id) FROM bd;
+--
+columns: count (int8 20) | min (int4 23)
+row: 3000 | 3001
+tag: SELECT 1
+transaction status: T
+
+=== #30 (line 36)
+SAVEPOINT b;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #31 (line 37)
+DELETE FROM bd;
+--
+tag: DELETE 3000
+transaction status: T
+
+=== #32 (line 38)
+SELECT count(*), min(id) FROM bd;
+--
+columns: count (int8 20) | min (int4 23)
+row: 0 | NULL
+tag: SELECT 1
+transaction status: T
+
+=== #33 (line 39)
+SELECT count(*) FROM bd WHERE a = 7;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #34 (line 40)
+ROLLBACK TO b;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #35 (line 41)
+SELECT count(*), min(id) FROM bd;
+--
+columns: count (int8 20) | min (int4 23)
+row: 3000 | 3001
+tag: SELECT 1
+transaction status: T
+
+=== #36 (line 42)
+INSERT INTO bd VALUES (1, 1, 1, 'again'), (3001, 1, 1, 'there already');
+--
+ERROR 23505 duplicate key value violates unique constraint "bd_pkey" [DETAIL: Key (id)=(3001) already exists.]
+transaction status: E
+
+=== #37 (line 43)
+ROLLBACK TO b;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #38 (line 44)
+INSERT INTO bd VALUES (1, 1, 1, 'again'), (2999, 7, NULL, 'again');
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #39 (line 45)
+UPDATE bd SET a = -1 WHERE id = 3001;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #40 (line 46)
+DELETE FROM bd WHERE id > 3001 AND id % 2 = 0;
+--
+tag: DELETE 1500
+transaction status: T
+
+=== #41 (line 47)
+SELECT count(*), sum(id), min(a), min(name) FROM bd;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | min (text 25)
+row: 1502 | 6753000 | -1 | Name 3001
+tag: SELECT 1
+transaction status: T
+
+=== #42 (line 48)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #43 (line 49)
+SELECT count(*), sum(id) FROM bd;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5999 | 18002970
+tag: SELECT 1
+transaction status: T
+
+=== #44 (line 50)
+DELETE FROM bd WHERE id BETWEEN 2001 AND 4000;
+--
+tag: DELETE 2000
+transaction status: T
+
+=== #45 (line 51)
+COMMIT;
+--
+tag: COMMIT
+
+=== #46 (line 52)
+SELECT count(*), sum(id), min(name), max(name) FROM bd;
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25) | max (text 25)
+row: 3999 | 12001970 | Name 1 | first
+tag: SELECT 1
+
+=== #47 (line 53)
+SELECT id, name, d FROM bd WHERE id IN (20, 30, 2000, 2001, 4000, 4001) ORDER BY id;
+--
+columns: id (int4 23) | name (text 25) | d (int4 23)
+row: 20 | first | 5
+row: 2000 | Name 2000 | 2000
+row: 4001 | Name 4001 | 5
+tag: SELECT 3
+
+=== #48 (line 55)
+INSERT INTO bd SELECT i, 0, i FROM generate_series(2001, 4000) i;
+--
+tag: INSERT 0 2000
+
+=== #49 (line 56)
+INSERT INTO bd VALUES (2001, 0, 7000);
+--
+ERROR 23505 duplicate key value violates unique constraint "bd_pkey" [DETAIL: Key (id)=(2001) already exists.]
+
+=== #50 (line 57)
+INSERT INTO bd VALUES (7000, 0, 2000);
+--
+ERROR 23505 duplicate key value violates unique constraint "bd_u" [DETAIL: Key (u)=(2000) already exists.]
+
+=== #51 (line 58)
+SELECT count(*), count(d), sum(d) FROM bd WHERE a = 0;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20)
+row: 2004 | 2004 | 24000
+tag: SELECT 1
+
+=== #52 (line 60)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #53 (line 61)
+DECLARE c CURSOR FOR SELECT id FROM bd ORDER BY id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #54 (line 62)
+FETCH 2 FROM c;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+tag: FETCH 2
+transaction status: T
+
+=== #55 (line 63)
+DELETE FROM bd WHERE id < 5500;
+--
+tag: DELETE 5498
+transaction status: T
+
+=== #56 (line 64)
+FETCH 2 FROM c;
+--
+columns: id (int4 23)
+row: 3
+row: 4
+tag: FETCH 2
+transaction status: T
+
+=== #57 (line 65)
+MOVE FORWARD 5400 FROM c;
+--
+tag: MOVE 5400
+transaction status: T
+
+=== #58 (line 66)
+FETCH 1 FROM c;
+--
+columns: id (int4 23)
+row: 5406
+tag: FETCH 1
+transaction status: T
+
+=== #59 (line 67)
+SELECT count(*) FROM bd;
+--
+columns: count (int8 20)
+row: 501
+tag: SELECT 1
+transaction status: T
+
+=== #60 (line 68)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #61 (line 70)
+DELETE FROM bd WHERE id > 4900;
+--
+tag: DELETE 1100
+
+=== #62 (line 71)
+DELETE FROM bd WHERE id BETWEEN 100 AND 110;
+--
+tag: DELETE 11
+
+=== #63 (line 72)
+DELETE FROM bd WHERE a = 7;
+--
+tag: DELETE 3
+
+=== #64 (line 73)
+DELETE FROM bd WHERE id % 500 = 3;
+--
+tag: DELETE 10
+
+=== #65 (line 74)
+DELETE FROM bd WHERE id > 100000;
+--
+tag: DELETE 0
+
+=== #66 (line 75)
+DELETE FROM bd WHERE false;
+--
+tag: DELETE 0
+
+=== #67 (line 76)
+DELETE FROM bd WHERE NULL::bool;
+--
+tag: DELETE 0
+
+=== #68 (line 77)
+SELECT count(*), sum(id) FROM bd;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 4875 | 11978732
+tag: SELECT 1
+
+=== #69 (line 79)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #70 (line 80)
+WITH g AS (DELETE FROM bd WHERE id < 3000 RETURNING id) SELECT count(*), sum(id) FROM g;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2979 | 4488795
+tag: SELECT 1
+transaction status: T
+
+=== #71 (line 81)
+SELECT count(*) FROM bd;
+--
+columns: count (int8 20)
+row: 1896
+tag: SELECT 1
+transaction status: T
+
+=== #72 (line 82)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #73 (line 83)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #74 (line 84)
+DELETE FROM bd WHERE id IN (SELECT id FROM bd WHERE id % 2 = 0);
+--
+tag: DELETE 2443
+transaction status: T
+
+=== #75 (line 85)
+SELECT count(*), sum(id) FROM bd;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2432 | 5974442
+tag: SELECT 1
+transaction status: T
+
+=== #76 (line 86)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #77 (line 87)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #78 (line 88)
+DELETE FROM bd b USING generate_series(1, 9000) g WHERE g = b.id AND g % 4 <> 0;
+--
+tag: DELETE 3653
+transaction status: T
+
+=== #79 (line 89)
+SELECT count(*), sum(id) FROM bd;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1222 | 3003388
+tag: SELECT 1
+transaction status: T
+
+=== #80 (line 90)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #81 (line 91)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #82 (line 92)
+DELETE FROM bd WHERE a < (SELECT avg(a) FROM bd);
+--
+tag: DELETE 2867
+transaction status: T
+
+=== #83 (line 93)
+SELECT count(*), sum(id) FROM bd;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2008 | 4142024
+tag: SELECT 1
+transaction status: T
+
+=== #84 (line 94)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #85 (line 95)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #86 (line 96)
+DELETE FROM bd WHERE ctid IS NOT NULL AND random() >= 0;
+--
+tag: DELETE 4875
+transaction status: T
+
+=== #87 (line 97)
+SELECT count(*) FROM bd;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #88 (line 98)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #89 (line 100)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #90 (line 101)
+WITH x AS (UPDATE bd SET name = 'x' WHERE id < 50 RETURNING id), y AS (DELETE FROM bd WHERE id >= 50 RETURNING 1) SELECT (SELECT count(*) FROM x), (SELECT count(*) FROM y);
+--
+columns: count (int8 20) | count (int8 20)
+row: 46 | 4829
+tag: SELECT 1
+transaction status: T
+
+=== #91 (line 102)
+SELECT count(*), min(name) FROM bd;
+--
+columns: count (int8 20) | min (text 25)
+row: 46 | x
+tag: SELECT 1
+transaction status: T
+
+=== #92 (line 103)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #93 (line 105)
+CREATE TABLE bdl (what text, n bigint);
+--
+tag: CREATE TABLE
+
+=== #94 (line 106)
+CREATE FUNCTION bd_note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO bdl SELECT TG_WHEN || ' ' || TG_LEVEL, count(*) FROM bd; RETURN CASE WHEN TG_LEVEL = 'ROW' AND old.id % 2 = 0 THEN NULL ELSE old END; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #95 (line 107)
+CREATE FUNCTION bd_seen() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO bdl SELECT 'seen', count(*) FROM gone; RETURN NULL; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #96 (line 108)
+CREATE TRIGGER bd_before BEFORE DELETE ON bd FOR EACH STATEMENT EXECUTE FUNCTION bd_note();
+--
+tag: CREATE TRIGGER
+
+=== #97 (line 109)
+CREATE TRIGGER bd_after AFTER DELETE ON bd FOR EACH STATEMENT EXECUTE FUNCTION bd_note();
+--
+tag: CREATE TRIGGER
+
+=== #98 (line 110)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #99 (line 111)
+DELETE FROM bd WHERE id > 1000;
+--
+tag: DELETE 3890
+transaction status: T
+
+=== #100 (line 112)
+SELECT * FROM bdl;
+--
+columns: what (text 25) | n (int8 20)
+row: BEFORE STATEMENT | 4875
+row: AFTER STATEMENT | 985
+tag: SELECT 2
+transaction status: T
+
+=== #101 (line 113)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #102 (line 114)
+CREATE TRIGGER bd_gone AFTER DELETE ON bd REFERENCING OLD TABLE AS gone FOR EACH STATEMENT EXECUTE FUNCTION bd_seen();
+--
+tag: CREATE TRIGGER
+
+=== #103 (line 115)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #104 (line 116)
+DELETE FROM bd WHERE id > 1000;
+--
+tag: DELETE 3890
+transaction status: T
+
+=== #105 (line 117)
+SELECT * FROM bdl;
+--
+columns: what (text 25) | n (int8 20)
+row: BEFORE STATEMENT | 4875
+row: AFTER STATEMENT | 985
+row: seen | 3890
+tag: SELECT 3
+transaction status: T
+
+=== #106 (line 118)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #107 (line 119)
+CREATE TRIGGER bd_row BEFORE DELETE ON bd FOR EACH ROW WHEN (old.id > 4890) EXECUTE FUNCTION bd_note();
+--
+tag: CREATE TRIGGER
+
+=== #108 (line 120)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #109 (line 121)
+DELETE FROM bd WHERE id > 1000;
+--
+tag: DELETE 3885
+transaction status: T
+
+=== #110 (line 122)
+SELECT what, count(*) FROM bdl GROUP BY what ORDER BY what;
+--
+columns: what (text 25) | count (int8 20)
+row: AFTER STATEMENT | 1
+row: BEFORE ROW | 10
+row: BEFORE STATEMENT | 1
+row: seen | 1
+tag: SELECT 4
+transaction status: T
+
+=== #111 (line 123)
+SELECT count(*), max(id) FROM bd;
+--
+columns: count (int8 20) | max (int4 23)
+row: 990 | 4900
+tag: SELECT 1
+transaction status: T
+
+=== #112 (line 124)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #113 (line 125)
+DROP TABLE bd;
+--
+tag: DROP TABLE
+
+=== #114 (line 126)
+DROP FUNCTION bd_note, bd_seen;
+--
+tag: DROP FUNCTION
+
+=== #115 (line 128)
+CREATE TABLE bd2 (id int PRIMARY KEY, v int);
+--
+tag: CREATE TABLE
+
+=== #116 (line 129)
+CREATE TABLE bdf (id int PRIMARY KEY, r int REFERENCES bd2 ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #117 (line 130)
+INSERT INTO bd2 SELECT i, i FROM generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #118 (line 131)
+INSERT INTO bdf SELECT i, i % 100 + 1 FROM generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #119 (line 132)
+DELETE FROM bdf WHERE id > 1200;
+--
+tag: DELETE 1800
+
+=== #120 (line 133)
+DELETE FROM bd2 WHERE id > 50;
+--
+tag: DELETE 2950
+
+=== #121 (line 134)
+SELECT count(*), max(r) FROM bdf;
+--
+columns: count (int8 20) | max (int4 23)
+row: 600 | 50
+tag: SELECT 1
+
+=== #122 (line 135)
+ALTER TABLE bdf DROP CONSTRAINT bdf_r_fkey, ADD FOREIGN KEY (r) REFERENCES bd2;
+--
+tag: ALTER TABLE
+
+=== #123 (line 136)
+INSERT INTO bd2 SELECT i, i FROM generate_series(51, 3000) i;
+--
+tag: INSERT 0 2950
+
+=== #124 (line 137)
+DELETE FROM bd2 WHERE id > 49;
+--
+ERROR 23503 update or delete on table "bd2" violates foreign key constraint "bdf_r_fkey" on table "bdf"
+
+=== #125 (line 138)
+DELETE FROM bd2 WHERE id > 50;
+--
+tag: DELETE 2950
+
+=== #126 (line 139)
+SELECT count(*) FROM bd2;
+--
+columns: count (int8 20)
+row: 50
+tag: SELECT 1
+
+=== #127 (line 140)
+DROP TABLE bdf, bd2;
+--
+tag: DROP TABLE
+
+=== #128 (line 142)
+CREATE TABLE bd2 (id int, v int, t text);
+--
+tag: CREATE TABLE
+
+=== #129 (line 143)
+INSERT INTO bd2 SELECT i, i % 7, 'T' || i FROM generate_series(1, 4000) i;
+--
+tag: INSERT 0 4000
+
+=== #130 (line 144)
+DELETE FROM bd2 WHERE v = 3;
+--
+tag: DELETE 572
+
+=== #131 (line 145)
+SELECT count(*), sum(id) FROM bd2;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3428 | 6857142
+tag: SELECT 1
+
+=== #132 (line 146)
+CREATE UNIQUE INDEX ON bd2 (id) INCLUDE (t);
+--
+tag: CREATE INDEX
+
+=== #133 (line 147)
+DELETE FROM bd2 WHERE v <> 4;
+--
+tag: DELETE 2857
+
+=== #134 (line 148)
+SELECT count(*), sum(id) FROM bd2;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 571 | 1141429
+tag: SELECT 1
+
+=== #135 (line 149)
+INSERT INTO bd2 SELECT i, 1, 'T' || i FROM generate_series(1, 4000) i ON CONFLICT DO NOTHING;
+--
+tag: INSERT 0 3429
+
+=== #136 (line 150)
+CREATE INDEX ON bd2 (lower(t)) WHERE v = 1;
+--
+tag: CREATE INDEX
+
+=== #137 (line 151)
+DELETE FROM bd2 WHERE id > 1500;
+--
+tag: DELETE 2500
+
+=== #138 (line 152)
+SELECT count(*), sum(id), count(*) FILTER (WHERE lower(t) = 't77') FROM bd2;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20)
+row: 1500 | 1125750 | 1
+tag: SELECT 1
+
+=== #139 (line 153)
+TRUNCATE bd2;
+--
+tag: TRUNCATE TABLE
+
+=== #140 (line 154)
+CREATE UNIQUE INDEX bd2_v ON bd2 (v) NULLS NOT DISTINCT;
+--
+tag: CREATE INDEX
+
+=== #141 (line 155)
+DROP INDEX bd2_lower_idx;
+--
+tag: DROP INDEX
+
+=== #142 (line 156)
+INSERT INTO bd2 SELECT i, NULLIF(i, 1500) FROM generate_series(1, 2000) i;
+--
+tag: INSERT 0 2000
+
+=== #143 (line 157)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #144 (line 158)
+DELETE FROM bd2 WHERE id > 100;
+--
+tag: DELETE 1900
+transaction status: T
+
+=== #145 (line 159)
+INSERT INTO bd2 VALUES (9000, NULL);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #146 (line 160)
+INSERT INTO bd2 VALUES (9001, NULL);
+--
+ERROR 23505 duplicate key value violates unique constraint "bd2_v" [DETAIL: Key (v)=(null) already exists.]
+transaction status: E
+
+=== #147 (line 161)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #148 (line 162)
+SELECT count(*) FROM bd2;
+--
+columns: count (int8 20)
+row: 2000
+tag: SELECT 1
+
+=== #149 (line 163)
+CREATE TABLE bdp (id int, v int) PARTITION BY RANGE (id);
+--
+tag: CREATE TABLE
+
+=== #150 (line 164)
+CREATE TABLE bdp1 PARTITION OF bdp FOR VALUES FROM (0) TO (2000);
+--
+tag: CREATE TABLE
+
+=== #151 (line 165)
+CREATE TABLE bdp2 PARTITION OF bdp FOR VALUES FROM (2000) TO (5000);
+--
+tag: CREATE TABLE
+
+=== #152 (line 166)
+INSERT INTO bdp SELECT i, i % 9 FROM generate_series(1, 4000) i;
+--
+tag: INSERT 0 4000
+
+=== #153 (line 167)
+DELETE FROM bdp WHERE v > 0;
+--
+tag: DELETE 3556
+
+=== #154 (line 168)
+SELECT tableoid::regclass, count(*) FROM bdp GROUP BY 1 ORDER BY 1;
+--
+columns: tableoid (? 2205) | count (int8 20)
+row: bdp1 | 222
+row: bdp2 | 222
+tag: SELECT 2
+
+=== #155 (line 169)
+INSERT INTO bdp SELECT i, i % 9 FROM generate_series(1, 4000) i;
+--
+tag: INSERT 0 4000
+
+=== #156 (line 170)
+DELETE FROM bdp1 WHERE v > 0;
+--
+tag: DELETE 1777
+
+=== #157 (line 171)
+SELECT tableoid::regclass, count(*) FROM bdp GROUP BY 1 ORDER BY 1;
+--
+columns: tableoid (? 2205) | count (int8 20)
+row: bdp1 | 444
+row: bdp2 | 2223
+tag: SELECT 2
+
+=== #158 (line 172)
+DROP TABLE bdp, bdl, bd2;
+--
+tag: DROP TABLE

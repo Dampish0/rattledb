@@ -128,3 +128,5 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TEST_TMPDIR")) as name:
 sys.path.insert(0, str(ROOT / "tests/clients"))
 import local_socket
 local_socket.run()
+import stopping
+stopping.run(PORT)

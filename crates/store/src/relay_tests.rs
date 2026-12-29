@@ -12,12 +12,12 @@ pub(crate) fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
 pub(crate) fn row(n: i32, pad: usize) -> Vec<Value> { vec![Value::Int4(n), Value::Text("x".repeat(pad))] }
 
 pub(crate) fn open(dir: &str) -> Store {
-    ok(Store::open(dir, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
+    ok(Store::open(dir, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
 }
 
 pub(crate) fn spec() -> btree::Spec {
     btree::Spec { name: "i".to_string(), unique: false,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] }
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] }
 }
 
 const ROWS: i32 = 6000;
@@ -28,7 +28,9 @@ pub(crate) struct Case { pub db: Store, pub rel: u32, pub index: u32, pub csn: s
 pub(crate) type Content = (Vec<(Tid, Vec<Value>)>, Vec<(Vec<u8>, Tid)>);
 
 impl Case {
-    pub fn new(dir: &str) -> Case {
+    pub fn new(dir: &str) -> Case { Case::sized(dir, ROWS) }
+
+    pub fn sized(dir: &str, rows: i32) -> Case {
         let db = open(dir);
         let mut tx = ok(db.begin());
         let rel = ok(tx.create_relation());
@@ -36,7 +38,7 @@ impl Case {
         let index = ok(tx.create_relation());
         ok(tx.catalog_put(index, b"index"));
         let mut pairs = Vec::new();
-        for n in 0..ROWS { pairs.push((vec![Value::Int4(n)], ok(tx.insert(rel, &row(n, 40))))); }
+        for n in 0..rows { pairs.push((vec![Value::Int4(n)], ok(tx.insert(rel, &row(n, 40))))); }
         ok(tx.fill_index(index, spec(), &pairs, || Ok(())));
         ok(tx.commit());
         Case { db, rel, index, csn: std::cell::Cell::new(0) }
@@ -86,6 +88,7 @@ impl Case {
     pub fn commit(&self, root: &SnapshotGuard, tx: &mut Txn) -> SnapshotGuard {
         self.csn.set(self.csn.get() + 1);
         let mut writer = ok(self.db.begin_as(tx.early_xid()));
+        writer.pack_images(&self.db, tx.packs);
         writer.take_prebuilt(tx);
         ok(tx.replay(&mut writer, &mut []));
         let Some(next) = ok(writer.prepare_image(Some(root), &Budget::new(1 << 28), self.csn.get(), 1)) else { panic!("no image"); };
