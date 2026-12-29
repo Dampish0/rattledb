@@ -178,6 +178,9 @@ const SHARE: usize = 16;
 /// It holds the records until the commit is installed, which takes longer the
 /// more it changes.
 const IMAGES: usize = 32;
+/// More of them if they are to be packed, which takes several times as long as
+/// the checksum. These are up to 4 MB.
+const PACKED: usize = 512;
 
 impl Store {
     /// Load the pages of the rows that `tx` changed in its private set, so
@@ -188,6 +191,7 @@ impl Store {
     /// than all else that the installation has to do for a short commit.
     pub fn warm(&self,tx:&mut Txn) {
         tx.images.clear();
+        let room = if tx.packs { PACKED } else { IMAGES };
         let db = &self.inner;
         let most = db.pool.frames() / SHARE;
         let mut pages = BTreeSet::new();
@@ -215,9 +219,9 @@ impl Store {
         }
         for (rel,n) in db.pool.unready(&pages) {
             db.pool.warm(rel,n);
-            if tx.images.len() >= IMAGES { continue; }
+            if tx.images.len() >= room { continue; }
             let Some(p) = db.pool.unlogged(rel,n) else { continue; };
-            let Ok(frame) = wal::PageFrame::new(rel,n,storage::IMAGE,p.as_slice()) else { continue; };
+            let Ok(frame) = (crate::images::Target { file: rel, packs: tx.packs }).frame(n,storage::IMAGE,&p) else { continue; };
             tx.images.push(Ready { rel, n, lsn: storage::page::lsn(&p), frame });
         }
     }

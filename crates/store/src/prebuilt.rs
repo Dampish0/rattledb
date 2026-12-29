@@ -4,6 +4,7 @@
 //! others have added pages to the table by then, the parts that depend on it
 //! are made again.
 use super::*;
+use crate::images::{Making, Target};
 use crate::leaves::{cut, Fresh, Pair as Entry, Row};
 use crate::private::Change;
 use crate::renewing::{Files, Place, Renewed};
@@ -99,8 +100,9 @@ impl Txn {
         // them a quarter of it at least.
         let limit = self.journal.limit;
         let taken = self.private.meter.as_ref().map_or(0, |m| m.live());
-        let files = self.relay(store, helpers, limit.saturating_sub(taken).clamp(limit / 4, limit / 2)).unwrap_or_default();
-        let mut made = self.loads(store, helpers, &files).unwrap_or_default();
+        let with = Making { helpers, packs: self.packs };
+        let files = self.relay(store, with, limit.saturating_sub(taken).clamp(limit / 4, limit / 2)).unwrap_or_default();
+        let mut made = self.loads(store, with, &files).unwrap_or_default();
         made.files = files;
         self.prebuilt = Some(made);
     }
@@ -111,7 +113,7 @@ impl Txn {
         self.images = std::mem::take(&mut from.images);
     }
 
-    fn loads(&self, db: &Store, helpers: usize, done: &crate::relay::Files) -> Result<Prebuilt, SqlError> {
+    fn loads(&self, db: &Store, with: Making, done: &crate::relay::Files) -> Result<Prebuilt, SqlError> {
         let (log, edits) = (&self.private.log, &self.private.edits);
         let mut found = Prebuilt::default();
         // Where the next load of a table starts, and the indexes with entries.
@@ -122,14 +124,14 @@ impl Txn {
         let mut n = 0usize;
         while let Some(change) = log.get(n) {
             if done.covers(change) { n = n.saturating_add(1); continue; }
-            files.follow(self, db, helpers, n, change, &mut found.renewed)?;
+            files.follow(self, db, with, n, change, &mut found.renewed)?;
             if let Change::Block(rel, new) = change { if let Some(phys) = files.file(*rel) { ends.insert(phys, new.pages()); } }
             let (count, end) = run_at(log, edits, n, usize::MAX);
             let place = if let Change::Row(rel, ..) = change { files.place(*rel, count >= LEAST) } else { Place::Unknown };
             if count >= LEAST && place != Place::Unknown {
                 let part = (log.get(n..end).ok_or_else(corrupt)?, edits.get(n..end).ok_or_else(corrupt)?);
                 let left = if place == Place::Old { &mut left } else { &mut files.left };
-                if let Some(load) = self.load(db, helpers, end, part, place, &mut ends, &mut filled, left)? {
+                if let Some(load) = self.load(db, with, end, part, place, &mut ends, &mut filled, left)? {
                     files.note(load.run());
                     found.loads.insert(n, load);
                 } else { files.forget(change); }
@@ -139,7 +141,7 @@ impl Txn {
         Ok(found)
     }
 
-    fn load(&self, db: &Store, helpers: usize, end: usize, (log, edits): (&[Change], &[(CommandId, Edit)]), place: Place,
+    fn load(&self, db: &Store, with: Making, end: usize, (log, edits): (&[Change], &[(CommandId, Edit)]), place: Place,
         ends: &mut BTreeMap<u32, u32>, filled: &mut BTreeSet<u32>, left: &mut usize) -> Result<Option<Load>, SqlError> {
         let Some(Change::Row(rel, ..)) = log.first() else { return Ok(None); };
         let rel = *rel;
@@ -176,7 +178,7 @@ impl Txn {
             n = n.checked_add(1).ok_or_else(corrupt)?;
         }
         let mut pages = Vec::with_capacity(work.len());
-        for made in build(helpers, phys, &work, built) { pages.push(made?); }
+        for made in build(with, phys, &work, built) { pages.push(made?); }
         ends.insert(phys, n);
         *left = rest;
         let mut keys: BTreeMap<u32, Vec<(&Vec<u8>, Tid, &Arc<Vec<Value>>)>> = BTreeMap::new();
@@ -189,7 +191,7 @@ impl Txn {
         let mut indexes = Vec::with_capacity(keys.len());
         let mut fresh = Fresh { rows: Vec::new(), pairs: Vec::with_capacity(keys.len()) };
         for (index, keys) in keys {
-            let entries = self.entries_ahead(db, helpers, &run, index, keys, filled)?;
+            let entries = self.entries_ahead(db, with, &run, index, keys, filled)?;
             let mut pairs: Vec<Entry> = Vec::with_capacity(entries.pairs.pairs().len());
             for pair in entries.pairs.pairs() {
                 let (key, tid) = pair.parts()?;
@@ -205,7 +207,7 @@ impl Txn {
         Ok(Some(Load { end, rel, phys, xmin, names: run.names, rows, tids: run.tids, first, counts, pages, indexes, fresh }))
     }
 
-    fn entries_ahead(&self, db: &Store, helpers: usize, run: &Together, index: u32,
+    fn entries_ahead(&self, db: &Store, with: Making, run: &Together, index: u32,
         keys: Vec<(&Vec<u8>, Tid, &Arc<Vec<Value>>)>, filled: &mut BTreeSet<u32>) -> Result<Entries, SqlError> {
         let (phys, tree, block) = {
             let s = db.inner.lock()?;
@@ -225,7 +227,7 @@ impl Txn {
         if let (true, Some((block, old))) = (filled.insert(phys), block) {
             let parts = merge_ahead(&old, pairs.pairs())?;
             let outline = btree::outline(&parts, block);
-            let made = build(helpers, phys, &outline, crate::index::leaf);
+            let made = build(with, phys, &outline, crate::index::leaf);
             leaves.extend(outline.iter().map(|l| l.block()).zip(made));
         }
         Ok(Entries { index, phys, pairs, leaves })
@@ -333,7 +335,8 @@ impl RunLog for Laid<'_, '_> {
         if first != self.guess {
             let work: Vec<(u32, Box<Page>)> = (first..).zip(made.into_iter().map(|m| m.0)).collect();
             made = Vec::with_capacity(work.len());
-            for again in build(self.records.tx.helpers, self.records.phys, &work, framed) { made.push(again?); }
+            let with = self.records.db.making(self.records.tx.helpers);
+            for again in build(with, self.records.phys, &work, framed) { made.push(again?); }
         }
         let mut pages = Vec::with_capacity(made.len());
         for (n, (image, frame)) in (first..).zip(made) {
@@ -344,6 +347,6 @@ impl RunLog for Laid<'_, '_> {
     }
 }
 
-fn framed(phys: u32, job: &(u32, Box<Page>)) -> Result<Made, SqlError> {
-    Ok((job.1.clone(), PageFrame::new(phys, job.0, ops::IMAGE, job.1.as_slice())?))
+fn framed(to: Target, job: &(u32, Box<Page>)) -> Result<Made, SqlError> {
+    Ok((job.1.clone(), to.frame(job.0, ops::IMAGE, &job.1)?))
 }

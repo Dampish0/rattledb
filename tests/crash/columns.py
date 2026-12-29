@@ -197,14 +197,13 @@ def cut(folder, kills):
     shown = "select md5(string_agg(concat(id, n, x), ',' order by id)), count(*) from large"
     kept = done = 0
 
-    def alter(sql, seconds):
-        with server.connect() as conn:
-            began = time.time()
-            try:
-                ask(conn, sql)
-            except (Gone, ConnectionError, OSError):
-                return None
-            seconds.append(time.time() - began)
+    def alter(conn, sql, seconds):
+        began = time.time()
+        try:
+            ask(conn, sql)
+        except (Gone, ConnectionError, OSError):
+            return None
+        seconds.append(time.time() - began)
         return True
 
     try:
@@ -218,9 +217,11 @@ def cut(folder, kills):
             change = CHANGES[n % len(CHANGES)]
             sql = "alter table large " + change
             # Undone, it says how long the change takes.
-            assert alter(f"begin; {sql}; rollback", took)
-            with ThreadPoolExecutor(1) as pool:
-                job = pool.submit(alter, sql, [])
+            with server.connect() as conn:
+                assert alter(conn, f"begin; {sql}; rollback", took)
+            # The kill can come at once, so the client is there before.
+            with server.connect() as conn, ThreadPoolExecutor(1) as pool:
+                job = pool.submit(alter, conn, sql, [])
                 time.sleep(took[-1] * random.uniform(0, 4))
                 server.stop()
                 answered = job.result()

@@ -1,0 +1,48 @@
+-- Whole pages packed in the log: what the setting shows and takes, who may
+-- set it, and that rows don't notice.
+show wal_compression;
+select name, setting, category, short_desc, context, vartype, boot_val, reset_val from pg_settings where name = 'wal_compression';
+set wal_compression = on;
+show wal_compression;
+select setting, reset_val, source from pg_settings where name = 'wal_compression';
+set wal_compression = off;
+show wal_compression;
+set wal_compression = 'PGLZ';
+show wal_compression;
+set wal_compression = no;
+show wal_compression;
+set wal_compression = 'yes';
+select current_setting('wal_compression');
+set wal_compression = none;
+set wal_compression = '';
+set wal_compression = 2;
+show wal_compression;
+begin;
+set local wal_compression = off;
+show wal_compression;
+rollback;
+show wal_compression;
+create table packed_pages(id int primary key, note text, n int);
+create index packed_pages_n on packed_pages(n);
+insert into packed_pages select g, 'note ' || g, g % 100 from generate_series(1, 5000) g;
+update packed_pages set n = n + 1000 where id % 10 = 0;
+begin;
+update packed_pages set note = 'gone';
+rollback;
+delete from packed_pages where id % 7 = 0;
+select count(*), sum(id), sum(n), min(note), max(note) from packed_pages;
+select id, note from packed_pages where n = 1010 order by id limit 3;
+reset wal_compression;
+update packed_pages set n = 0 where id < 100;
+select count(*), sum(n) from packed_pages;
+drop table packed_pages;
+-- Only a superuser sets it.
+create role packed_pages_user;
+set role packed_pages_user;
+set wal_compression = on;
+show wal_compression;
+reset role;
+alter role packed_pages_user set wal_compression = on;
+select rolconfig from pg_roles where rolname = 'packed_pages_user';
+drop role packed_pages_user;
+reset wal_compression;

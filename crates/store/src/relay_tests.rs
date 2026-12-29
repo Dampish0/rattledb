@@ -86,6 +86,7 @@ impl Case {
     pub fn commit(&self, root: &SnapshotGuard, tx: &mut Txn) -> SnapshotGuard {
         self.csn.set(self.csn.get() + 1);
         let mut writer = ok(self.db.begin_as(tx.early_xid()));
+        writer.pack_images(&self.db, tx.packs);
         writer.take_prebuilt(tx);
         ok(tx.replay(&mut writer, &mut []));
         let Some(next) = ok(writer.prepare_image(Some(root), &Budget::new(1 << 28), self.csn.get(), 1)) else { panic!("no image"); };

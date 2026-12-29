@@ -482,7 +482,7 @@ impl Txn {
                 while files.num_pages(phys)? <= n { files.extend(phys)?; }
                 let mut pin = db.pool.pin_write(phys, n)?;
                 let op = PageOp::FullImage(image);
-                let end = db.wal.append(&Record::new(0, 0, recovery::page_record(phys, n, &op)))?;
+                let end = db.wal.append(&db.page_change(phys, n, &op))?;
                 s.dirty.entry((phys, n)).or_insert(end);
                 apply(pin.page_mut()?, &op, end)?;
             }

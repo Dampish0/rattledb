@@ -147,7 +147,7 @@ pub(crate) fn add_value(out: Vec<u8>, value: &Value, plain: bool) -> Result<Vec<
     encode(out,std::slice::from_ref(value),Some(Way { plain: &[plain],was: &[] }))
 }
 
-/// Where a stored row has a packed value for a column of a new one.
+/// Where a stored row has a long value for a column of a new one, packed or not.
 pub(crate) struct Span { pub(crate) column: usize, pub(crate) from: usize, pub(crate) to: usize }
 
 /// See `Getter::keep`. Each of `columns` is one of the stored row and the one
@@ -165,7 +165,7 @@ pub(crate) fn spans(bytes: &[u8], columns: &[(usize,usize)], row: &mut [Value]) 
         if !columns.iter().any(|c| c.0 == n) { continue; }
         let size = start.len().saturating_sub(input.0.len());
         let Some(slot) = row.get_mut(n) else { return Ok(None); };
-        if tag != FOLDED {
+        if !passes(tag,size) {
             *slot = single(start.get(..size).unwrap_or_default())?;
             continue;
         }
@@ -184,28 +184,56 @@ pub(crate) fn single(stored: &[u8]) -> Result<Value, SqlError> {
     decode_row(&row)?.pop().ok_or_else(corrupt)
 }
 
-/// Whether one of these columns of a stored row is packed.
-pub(crate) fn packed_in(bytes: &[u8], columns: &[usize]) -> Result<bool, SqlError> {
+/// Whether a new row can get a value of so many bytes with its tag as it is
+/// stored: a packed one, or one of a type that is packed and so long that it
+/// would have been, had that saved enough.
+fn passes(tag: u8, size: usize) -> bool { tag == FOLDED || size > LONG && matches!(tag,6 | 15 | 16 | 22) }
+
+/// Whether one of these columns of a stored row has a value that `passes`.
+pub(crate) fn long_in(bytes: &[u8], columns: &[usize]) -> Result<bool, SqlError> {
     let (mut input,count) = values_of(bytes)?;
     let end = columns.iter().max().map_or(0,|n| n.saturating_add(1));
     for n in 0..end.min(count) {
         if input.0.is_empty() { break; }
         let tag = input.byte()?;
+        let left = input.0.len();
         if tag == FOLDED && columns.contains(&n) { return Ok(true); }
         if !skip(&mut input,tag)? { break; }
+        if passes(tag,left.saturating_sub(input.0.len())) && columns.contains(&n) { return Ok(true); }
     }
     Ok(false)
 }
 
+/// Which of the long values that aren't packed are tried once more on their way
+/// into new rows. As a rule somebody has tried them all in vain. But one from
+/// before 0.7.0 or of a column that stays plain may pack after all. So one of
+/// some is tried, and once that gains something, all others are.
+#[derive(Default)]
+pub(crate) struct Retry { passed: usize, gains: bool }
+
+impl Retry {
+    fn turn(&mut self) -> bool {
+        let turn = self.gains || self.passed % 16 == 0;
+        self.passed = self.passed.wrapping_add(1);
+        turn
+    }
+}
+
 /// `encode_stamped` for a row that gets some of its values from `kept`.
-pub(crate) fn encode_kept(row: &[Value], xmin: u32, plain: &[bool], kept: &crate::Kept) -> Result<Vec<u8>, SqlError> {
+pub(crate) fn encode_kept(row: &[Value], xmin: u32, plain: &[bool], kept: &crate::Kept, retry: &mut Retry) -> Result<Vec<u8>, SqlError> {
     let mut out = Vec::with_capacity(room(row).saturating_add(kept.size()));
     out.push(2);
     out.extend_from_slice(&xmin.to_le_bytes());
     for (n,value) in row.iter().enumerate() {
+        let plain = plain.get(n) == Some(&true);
         match kept.at(n) {
+            Some(bytes) if bytes.first() != Some(&FOLDED) && !plain && retry.turn() => {
+                let start = out.len();
+                out = add_value(out,&single(bytes)?,false)?;
+                if out.get(start) == Some(&FOLDED) { retry.gains = true; }
+            }
             Some(bytes) => out.extend_from_slice(bytes),
-            None => out = add_value(out,value,plain.get(n) == Some(&true))?,
+            None => out = add_value(out,value,plain)?,
         }
     }
     if out.capacity().saturating_sub(out.len()) > SPARE { out.shrink_to_fit(); }
@@ -232,6 +260,11 @@ static FOLDS: AtomicBool = AtomicBool::new(false);
 /// directory has to say so before one of them gets there: `Txn::declare`.
 pub(crate) fn folded() -> bool { FOLDS.load(Ordering::Acquire) }
 
+/// Whether this process has tried to pack a value in vain.
+static FAILS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn failed() -> bool { FAILS.load(Ordering::Relaxed) }
+
 /// Add a long value packed, if that saves an eighth. False, and nothing added, if not.
 /// `was` is what the row had there before.
 fn fold(out: &mut Vec<u8>, tag: u8, bytes: &[u8], was: Option<&Folded>) -> Result<bool, SqlError> {
@@ -253,6 +286,7 @@ fn fold(out: &mut Vec<u8>, tag: u8, bytes: &[u8], was: Option<&Folded>) -> Resul
     let from = out.len();
     if !pack::pack(bytes,bytes.len().saturating_sub(bytes.len() / 8),out) {
         out.truncate(start);
+        if !FAILS.load(Ordering::Relaxed) { FAILS.store(true,Ordering::Relaxed); }
         return Ok(false);
     }
     let size = u32::try_from(out.len().saturating_sub(from)).map_err(|_| large())?;
@@ -1113,7 +1147,7 @@ mod tests {
     fn places_of_packed_values() {
         let row = [Value::Int4(1),Value::Text(text(5000)),Value::Null,Value::Bytea(vec![5; 9000]),Value::Text(text(50))];
         let stored = encode_stamped(&row,41,&[]).unwrap_or_default();
-        assert!(packed_in(&stored,&[1]) == Ok(true) && packed_in(&stored,&[4,3]) == Ok(true) && packed_in(&stored,&[0,2,4,9]) == Ok(false));
+        assert!(long_in(&stored,&[1]) == Ok(true) && long_in(&stored,&[4,3]) == Ok(true) && long_in(&stored,&[0,2,4,9]) == Ok(false));
         let mut read = vec![Value::Null; 5];
         let Ok(Some(found)) = spans(&stored,&[(1,7),(2,1),(3,2),(3,8),(4,3)],&mut read) else { panic!("no spans"); };
         assert!(found.iter().map(|s| s.column).collect::<Vec<_>>() == [7,2,8]);
@@ -1128,7 +1162,7 @@ mod tests {
         for n in 0..stored.len() {
             let part = stored.get(..n).unwrap_or_default();
             let _ = spans(part,&[(1,1),(3,2),(4,3)],&mut read);
-            let _ = packed_in(part,&[4]);
+            let _ = long_in(part,&[4]);
             let _ = single(part);
         }
     }

@@ -1,0 +1,266 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+show wal_compression;
+--
+columns: wal_compression (text 25)
+row: off
+tag: SHOW
+
+=== #2 (line 4)
+select name, setting, category, short_desc, context, vartype, boot_val, reset_val from pg_settings where name = 'wal_compression';
+--
+columns: name (text 25) | setting (text 25) | category (text 25) | short_desc (text 25) | context (text 25) | vartype (text 25) | boot_val (text 25) | reset_val (text 25)
+row: wal_compression | off | Write-Ahead Log / Settings | Compresses full-page writes written in WAL file with specified method. | superuser | enum | off | off
+tag: SELECT 1
+
+=== #3 (line 5)
+set wal_compression = on;
+--
+tag: SET
+
+=== #4 (line 6)
+show wal_compression;
+--
+columns: wal_compression (text 25)
+row: pglz
+tag: SHOW
+
+=== #5 (line 7)
+select setting, reset_val, source from pg_settings where name = 'wal_compression';
+--
+columns: setting (text 25) | reset_val (text 25) | source (text 25)
+row: pglz | off | session
+tag: SELECT 1
+
+=== #6 (line 8)
+set wal_compression = off;
+--
+tag: SET
+
+=== #7 (line 9)
+show wal_compression;
+--
+columns: wal_compression (text 25)
+row: off
+tag: SHOW
+
+=== #8 (line 10)
+set wal_compression = 'PGLZ';
+--
+tag: SET
+
+=== #9 (line 11)
+show wal_compression;
+--
+columns: wal_compression (text 25)
+row: pglz
+tag: SHOW
+
+=== #10 (line 12)
+set wal_compression = no;
+--
+tag: SET
+
+=== #11 (line 13)
+show wal_compression;
+--
+columns: wal_compression (text 25)
+row: off
+tag: SHOW
+
+=== #12 (line 14)
+set wal_compression = 'yes';
+--
+tag: SET
+
+=== #13 (line 15)
+select current_setting('wal_compression');
+--
+columns: current_setting (text 25)
+row: pglz
+tag: SELECT 1
+
+=== #14 (line 16)
+set wal_compression = none;
+--
+ERROR 22023 invalid value for parameter "wal_compression": "none"
+
+=== #15 (line 17)
+set wal_compression = '';
+--
+ERROR 22023 invalid value for parameter "wal_compression": ""
+
+=== #16 (line 18)
+set wal_compression = 2;
+--
+ERROR 22023 invalid value for parameter "wal_compression": "2"
+
+=== #17 (line 19)
+show wal_compression;
+--
+columns: wal_compression (text 25)
+row: pglz
+tag: SHOW
+
+=== #18 (line 20)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #19 (line 21)
+set local wal_compression = off;
+--
+tag: SET
+transaction status: T
+
+=== #20 (line 22)
+show wal_compression;
+--
+columns: wal_compression (text 25)
+row: off
+tag: SHOW
+transaction status: T
+
+=== #21 (line 23)
+rollback;
+--
+tag: ROLLBACK
+
+=== #22 (line 24)
+show wal_compression;
+--
+columns: wal_compression (text 25)
+row: pglz
+tag: SHOW
+
+=== #23 (line 25)
+create table packed_pages(id int primary key, note text, n int);
+--
+tag: CREATE TABLE
+
+=== #24 (line 26)
+create index packed_pages_n on packed_pages(n);
+--
+tag: CREATE INDEX
+
+=== #25 (line 27)
+insert into packed_pages select g, 'note ' || g, g % 100 from generate_series(1, 5000) g;
+--
+tag: INSERT 0 5000
+
+=== #26 (line 28)
+update packed_pages set n = n + 1000 where id % 10 = 0;
+--
+tag: UPDATE 500
+
+=== #27 (line 29)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #28 (line 30)
+update packed_pages set note = 'gone';
+--
+tag: UPDATE 5000
+transaction status: T
+
+=== #29 (line 31)
+rollback;
+--
+tag: ROLLBACK
+
+=== #30 (line 32)
+delete from packed_pages where id % 7 = 0;
+--
+tag: DELETE 714
+
+=== #31 (line 33)
+select count(*), sum(id), sum(n), min(note), max(note) from packed_pages;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | min (text 25) | max (text 25)
+row: 4286 | 10715715 | 641115 | note 1 | note 999
+tag: SELECT 1
+
+=== #32 (line 34)
+select id, note from packed_pages where n = 1010 order by id limit 3;
+--
+columns: id (int4 23) | note (text 25)
+row: 10 | note 10
+row: 110 | note 110
+row: 310 | note 310
+tag: SELECT 3
+
+=== #33 (line 35)
+reset wal_compression;
+--
+tag: RESET
+
+=== #34 (line 36)
+update packed_pages set n = 0 where id < 100;
+--
+tag: UPDATE 85
+
+=== #35 (line 37)
+select count(*), sum(n) from packed_pages;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 4286 | 628900
+tag: SELECT 1
+
+=== #36 (line 38)
+drop table packed_pages;
+--
+tag: DROP TABLE
+
+=== #37 (line 40)
+create role packed_pages_user;
+--
+tag: CREATE ROLE
+
+=== #38 (line 41)
+set role packed_pages_user;
+--
+tag: SET
+
+=== #39 (line 42)
+set wal_compression = on;
+--
+ERROR 42501 permission denied to set parameter "wal_compression"
+
+=== #40 (line 43)
+show wal_compression;
+--
+columns: wal_compression (text 25)
+row: off
+tag: SHOW
+
+=== #41 (line 44)
+reset role;
+--
+tag: RESET
+
+=== #42 (line 45)
+alter role packed_pages_user set wal_compression = on;
+--
+tag: ALTER ROLE
+
+=== #43 (line 46)
+select rolconfig from pg_roles where rolname = 'packed_pages_user';
+--
+columns: rolconfig (? 1009)
+row: {wal_compression=on}
+tag: SELECT 1
+
+=== #44 (line 47)
+drop role packed_pages_user;
+--
+tag: DROP ROLE
+
+=== #45 (line 48)
+reset wal_compression;
+--
+tag: RESET

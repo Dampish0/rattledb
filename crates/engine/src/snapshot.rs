@@ -15,6 +15,9 @@ fn helpers(settings: &Settings, edits: usize) -> Option<Crew> {
     Some(Crew::hired(wanted.min(settings.whole("max_parallel_workers_per_gather")),settings.whole("max_parallel_workers")))
 }
 
+/// Whether page images go packed into the log.
+pub(crate) fn packs(settings: &Settings) -> bool { settings.value("wal_compression").map_or(false,|v| v != "off") }
+
 impl Engine {
     pub fn pin(&mut self, root: SnapshotGuard) -> Result<(),SqlError> {
         if let Some(tx) = self.batch.get_mut().as_mut() {
@@ -40,6 +43,7 @@ impl Engine {
         } else {
             let early = self.tx()?.early_xid();
             let mut writer = self.store()?.begin_as(early)?;
+            writer.pack_images(self.store()?,packs(&self.settings));
             let old = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
             if !old.read_view() { return Err(no_transaction()); }
             let mut marks: Vec<_> = self.savepoints.iter().map(|(_,m,_,_,_)|*m).collect();
@@ -92,6 +96,7 @@ impl Engine {
         let Ok(store) = self.store().cloned() else { return; };
         let Some(tx) = self.batch.get_mut().as_mut() else { return; };
         let crew = helpers(&self.settings,tx.edit_count());
+        tx.pack_images(&store,packs(&self.settings));
         tx.prebuild(&store,crew.as_ref().map_or(0,Crew::size));
         store.warm(tx);
     }

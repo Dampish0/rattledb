@@ -1,6 +1,6 @@
-//! Queries whose rows go into a table, and whose packed values can go there
+//! Queries whose rows go into a table, and whose long values can go there
 //! as they are stored: `INSERT ... SELECT` and `CREATE TABLE ... AS` over one
-//! table. To unpack a long value and to pack it again takes most of the time
+//! table. To unpack a long value and to pack it again, or to try that in vain, takes most of the time
 //! of such a copy, and nobody looks at it in between.
 //!
 //! A row of the answer has an empty text for such a value, and the value
@@ -52,7 +52,7 @@ impl Plan {
     /// row that somebody looks at. None, and nothing has happened, if there
     /// is nothing to pass on or if this isn't plain enough to see.
     pub(crate) fn passing(&self, db: &Engine, bound: Option<&[Bound]>, target: &Table, read: &[bool]) -> Result<Option<Vec<Given>>,SqlError> {
-        if !db.tx()?.has_packed() || !self.passes() { return Ok(None); }
+        if !db.tx()?.has_long() || !self.passes() { return Ok(None); }
         let Some((table,only)) = self.base(db)? else { return Ok(None); };
         if table.oid < 16384 || counters::is_local(table.oid) || table.columns.len() != self.width
             || table.columns.iter().any(|c| c.ty.element().unwrap_or(c.ty) == Type::Regconfig) { return Ok(None); }

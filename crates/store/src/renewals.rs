@@ -384,7 +384,7 @@ impl Txn {
             }
             let mut end = 0;
             for op in ops {
-                end = db.wal.append(&Record::new(0, 0, recovery::page_record(phys, n, op)))?;
+                end = db.wal.append(&db.page_change(phys, n, op))?;
                 s.dirty.entry((phys, n)).or_insert(end);
             }
             Ok(end)

@@ -225,6 +225,8 @@ def tail(wal, pos, wanted=None):
             break
         if wal[pos + 8] == 1:
             tag = wal[pos + 34]
+            if tag == 9:  # a packed page; its own tag follows
+                tag = wal[pos + 35]
             if tag == 38:
                 pending = True
             if tag == 41:
@@ -309,7 +311,7 @@ def crash(root, n):
     for i in rounds:
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)
-            with server(work) as proc, connect() as c:
+            with server(work) as proc, connect(packs=i % 4 > 1) as c:
                 query(c, "create table t(i int primary key, v text); insert into t values " + values)
                 query(c, "create unique index tv on t(v,i)")
                 query(c, "create unique index tv_expr on t(lower(v),i) include(v) where i>0")
@@ -362,7 +364,7 @@ def amcrash(root, n):
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)
             # The server checks each index after every statement, so a loaded machine needs time.
-            with server(work) as proc, connect(120) as c:
+            with server(work) as proc, connect(120, packs=i % 4 > 1) as c:
                 for t in ("t", "plain"):
                     query(c, f"create table {t}(i int, k text, j jsonb, arr int[], r int4range, pad text); "
                              f"insert into {t} values " + am_rows(0, 400, "x"))

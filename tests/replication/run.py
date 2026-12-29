@@ -722,7 +722,8 @@ def images():
                         f"alter table s add column c{i} int default {i}", "drop index rn; create index rn on r(n)",
                         "alter table r alter v set not null", "checkpoint"]))
 
-            with connect(1) as r, connect(0) as other, ThreadPoolExecutor(2) as pool:
+            # One of the sessions logs its whole pages packed.
+            with connect(1) as r, connect(0, wal_compression="on") as other, ThreadPoolExecutor(2) as pool:
                 for turn in range(25):
                     for done in [pool.submit(lambda c, base: [change(c, turn*20+j, base) for j in range(20)], c, base)
                                  for c, base in ((p, 0), (other, 1000000))]:

@@ -22,7 +22,7 @@ import time
 
 # run.py of this directory starts this, and `run` is that of tests/replication.
 from __main__ import crc32c, restore, stream_backup
-from run import BIN, PORT, cluster, connect, query, scalar, wait
+from run import BIN, PORT, cluster, connect, position, query, scalar, wait
 
 MAGIC, KNOWN, SEGMENT = 0x4B524149, 4, 64 << 20
 OLD = Path(os.environ.get("RATTLEDB_060", Path.home() / "rattledb-dist-060/rattled"))
@@ -400,9 +400,78 @@ def times():
     print("old indexes on times stay open to 0.6.0 until the first new one, of 6 killed builds", built, "were complete, seed", seed)
 
 
+def packed():
+    """Whole pages packed in the log: nothing changes for who doesn't set wal_compression. Then the primary, killed
+    now and then, its standby and base backups of both kinds have the bit and the rows."""
+    images = 1 << 3
+
+    def change(turn, on):
+        with connect(0, wal_compression="on" if on else "off") as c:
+            query(c, "checkpoint")
+            before = position(scalar(c, "pg_current_wal_lsn()"))
+            query(c, f"update p set n = n + 1 where id % 100 = {turn}")
+            query(c, f"insert into p select g, g % 10, 'new ' || g from generate_series({20001 + turn * 1000}, {21000 + turn * 1000}) g")
+            query(c, f"delete from p where id % 100 = {50 + turn}")
+            return position(scalar(c, "pg_current_wal_lsn()")) - before
+
+    def content(i):
+        with connect(i) as c:
+            return query(c, "select count(*), sum(n), sum(hashtext(t)::bigint), sum(id) from p").rows + query(c, "select id from p where n = 3 order by id").rows
+
+    def caught_up():
+        with connect(0) as p, connect(1) as s:
+            end = scalar(p, "pg_current_wal_lsn()")
+            wait(lambda: scalar(s, f"pg_last_wal_replay_lsn() >= '{end}'") == "t")
+
+    with cluster() as (a, b, r):
+        root = a.db.parent
+        a.start()
+        with connect(0) as c:
+            query(c, "create table p(id int primary key, n int, t text)")
+            query(c, "create index p_n on p(n)")
+            query(c, "insert into p select g, g % 10, 'some words ' || g from generate_series(1, 20000) g")
+        b.backup()
+        b.start(0)
+        b.logged("streaming from")
+        plain = change(0, False)
+        caught_up()
+        assert [control(n.db) for n in (a, b)] == [(3, 0, 0)] * 2
+        short = change(1, True)
+        assert short < plain / 2, (short, plain)
+        caught_up()
+        assert [control(n.db) for n in (a, b)] == [(4, images, 0)] * 2
+        for turn in range(2, 6):
+            change(turn, turn != 4)
+            if turn % 2:
+                a.stop(True)
+                a.start()
+            else:
+                b.stop(True)
+                b.start(0)
+            caught_up()
+            assert content(0) == content(1)
+        wanted = content(0)
+        r.backup()
+        r.start(0)
+        assert control(r.db) == (4, images, 0) and content(2) == wanted
+        r.stop()
+        for source in (0, 1):
+            r.db = root / f"packed{source}"
+            stream_backup(source, "packed", r.db)
+            r.start()
+            assert control(r.db) == (4, images, 0) and content(2) == wanted
+            r.stop()
+        b.stop()
+        a.stop()
+        if OLD.exists():
+            refused(OLD, a.db, "wrong control file length")
+    print("packed page images on a primary, its standby and three base backups;", plain, "bytes of log became", short)
+
+
 def main():
     bits()
     strangers()
+    packed()
     if OLD.exists():
         before()
         times()

@@ -1,7 +1,8 @@
 //! Makes long bytes shorter: what came before in the last 64 kB is named by its
 //! distance and length instead of being written again.
 //!
-//! The packed form is a series of steps, and it is a disk format (docs/catalog.md):
+//! The packed form is a series of steps, and it is a disk format, of long values
+//! (docs/catalog.md) and of page images in the log (docs/wal.md):
 //!
 //! ```text
 //! token u8: run << 4 | (length - 4)
@@ -13,6 +14,7 @@
 //!
 //! The last step has a run only, which may be empty. The plain length isn't in
 //! there: who packs keeps it, and `unpack` fills exactly as many bytes.
+//! `pack` saves more, `quick` takes less than half the time; both write this form.
 //! No bytes make this crate panic, read or write outside its slices, or
 //! allocate more than its caller asked for.
 
@@ -210,6 +212,64 @@ pub fn pack(s: &[u8], most: usize, out: &mut Vec<u8>) -> bool {
     length.is_some()
 }
 
+/// So many first bytes that came before are remembered by `quick`, by a hash of 12 bits.
+const KNOWN: usize = 4096;
+
+/// The rest of a length that its four bits had no room for.
+fn more(out: &mut Vec<u8>, mut n: usize) {
+    while n >= 255 { out.push(255); n = n.saturating_sub(255); }
+    out.push(n as u8);
+}
+
+/// One step: `plain` as they are, then `len` bytes from `back` bytes before.
+/// The last step has none of those.
+fn step(out: &mut Vec<u8>, plain: &[u8], again: Option<(usize, usize)>) {
+    let run = plain.len();
+    let rest = again.map_or(0, |(_, len)| len.saturating_sub(LEAST));
+    out.push((run.min(15) << 4 | rest.min(15)) as u8);
+    if run >= 15 { more(out, run.saturating_sub(15)); }
+    out.extend_from_slice(plain);
+    if let Some((back, _)) = again {
+        out.extend_from_slice(&(back as u16).to_le_bytes());
+        if rest >= 15 { more(out, rest.saturating_sub(15)); }
+    }
+}
+
+/// Append `s`, which has less than 64 kB, to `out` in fewer than `most` bytes,
+/// and return whether that was possible. `out` has anything behind its old end
+/// if not. It takes a fraction of the time of `pack` and saves less: it knows
+/// only the last place of each four bytes.
+pub fn quick(s: &[u8], most: usize, out: &mut Vec<u8>) -> bool {
+    if s.len() > FAR { return false; }
+    let most = out.len().saturating_add(most);
+    // Where some four bytes were last, counted from 1.
+    let mut known = [0u16; KNOWN];
+    let (mut at, mut from, mut missed) = (0usize, 0usize, 0usize);
+    while let Some(x) = four(s, at) {
+        let Some(place) = known.get_mut((x.wrapping_mul(0x9E37_79B1) >> 20) as usize) else { break; };
+        let before = usize::from(*place);
+        *place = at.saturating_add(1) as u16;
+        let same = match before.checked_sub(1) {
+            Some(a) if four(s, a) == Some(x) => same(s, a, at),
+            _ => 0,
+        };
+        if same < LEAST {
+            // Where nothing comes again, look less often.
+            at = at.saturating_add(1).saturating_add(missed >> 5);
+            missed = missed.saturating_add(1);
+            continue;
+        }
+        let back = at.saturating_add(1).saturating_sub(before);
+        step(out, s.get(from..at).unwrap_or_default(), Some((back, same)));
+        at = at.saturating_add(same);
+        from = at;
+        missed = 0;
+        if out.len() >= most { return false; }
+    }
+    step(out, s.get(from..).unwrap_or_default(), None);
+    out.len() < most
+}
+
 /// Whether so many packed bytes can make so many plain ones. Ask before room is
 /// made for the plain ones, as the lengths may be damaged.
 pub fn possible(packed: usize, plain: usize) -> bool { plain <= packed.saturating_mul(MOST) }
@@ -362,6 +422,30 @@ mod tests {
             packed += 1;
         }
         assert!(packed > 2500, "{}", packed);
+    }
+
+    /// `quick` makes the same form, which `unpack` and `packs` read.
+    #[test]
+    fn quick_ones_come_back() {
+        let mut dice = Dice(13);
+        let mut packed = 0;
+        for i in 0..3000 {
+            let length = if i % 7 == 0 { 8192 } else { dice.roll(9000) };
+            let s = dice.text(length, [0, 3, 40, 100][i % 4]);
+            let mut out = b"before".to_vec();
+            if !quick(&s, s.len(), &mut out) { continue; }
+            assert!(out.len() < s.len() + 6 && out.starts_with(b"before"));
+            let p = &out[6..];
+            assert!(possible(p.len(), s.len()) && back(p, s.len()).as_ref() == Some(&s) && packs(p, &s));
+            let mut less = Vec::new();
+            assert!(!quick(&s, p.len(), &mut less) && quick(&s, p.len() + 1, &mut { Vec::new() }));
+            packed += 1;
+        }
+        assert!(packed > 1500, "{}", packed);
+        // It ends with a run, if only an empty one.
+        let mut out = Vec::new();
+        assert!(quick(&[7; 300], 300, &mut out) && out.last() == Some(&0));
+        assert!(!quick(&[0; 65536], 65536, &mut out) && quick(&[0; 65535], 65535, &mut out));
     }
 
     /// The form is on disks: what was packed once must come back for ever.

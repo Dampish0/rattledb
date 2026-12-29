@@ -12,6 +12,7 @@
 //! it concerns once the lease is there (`meet`). If it doesn't fit, the files
 //! are of no use, and are either made again or done without.
 use super::*;
+use crate::images::{Making, Target};
 use crate::leafing::Leaves;
 use crate::leaves::{cut, Cut, Keys, PairEntry, Relaid, RowEntry};
 use crate::prebuilt::{Made, LEAST, PAGES};
@@ -19,7 +20,6 @@ use crate::private::{synthetic, Change};
 use crate::run::{build, Built};
 use btree::NewPair;
 use storage::{heap_page, ops};
-use wal::PageFrame;
 
 /// A table gets a new file if one of so many rows changes.
 const SHARE: usize = 8;
@@ -48,6 +48,8 @@ pub(crate) struct Files { tables: Vec<Table> }
 struct Table {
     rel: u32,
     file: u32,
+    /// Whether the log gets its pages packed.
+    packs: bool,
     xmin: u32,
     /// The commits that the files hold.
     seen: SnapshotGuard,
@@ -97,9 +99,9 @@ fn entry<'a>(all: &'a mut Vec<Changed>, last: &mut usize, rel: u32) -> Option<&'
     all.get_mut(*last)
 }
 
-fn placed(phys: u32, job: &(u32, Vec<(u16, &[u8])>)) -> Built {
+fn placed(to: Target, job: &(u32, Vec<(u16, &[u8])>)) -> Built {
     let image = heap_page::laid(&job.1)?;
-    let frame = PageFrame::new(phys, job.0, ops::IMAGE, image.as_slice())?;
+    let frame = to.frame(job.0, ops::IMAGE, &image)?;
     Ok((image, frame))
 }
 
@@ -209,6 +211,8 @@ fn rows_on(leaves: &[Cut<RowEntry>], n: u32) -> Vec<RowEntry> {
 }
 
 impl Table {
+    fn to(&self) -> Target { Target { file: self.file, packs: self.packs } }
+
     /// Put in what others have committed since. False if that doesn't go.
     fn follow(&mut self, now: &SnapshotGuard) -> Result<bool, SqlError> {
         if !now.related(&self.seen) { return Ok(false); }
@@ -238,9 +242,9 @@ impl Table {
             // Pages that others have added.
             while self.pages.len() <= at {
                 let next = u32::try_from(self.pages.len()).map_err(|_| corrupt())?;
-                self.pages.push(placed(self.file, &(next, Vec::new()))?);
+                self.pages.push(placed(self.to(), &(next, Vec::new()))?);
             }
-            *self.pages.get_mut(at).ok_or_else(corrupt)? = placed(self.file, &tuples(*n, rows))?;
+            *self.pages.get_mut(at).ok_or_else(corrupt)? = placed(self.to(), &tuples(*n, rows))?;
         }
         for index in &mut self.indexes {
             let (Some(old), Some(new)) = (self.seen.entries(index.rel), now.entries(index.rel)) else { return Ok(false); };
@@ -273,7 +277,7 @@ pub(crate) fn heap_of(change: &Change) -> Option<u32> {
 }
 
 /// The file of one index, for rows that are where `moved` says.
-fn relay_index(store: &Store, helpers: usize, whole: &SnapshotGuard, rel: u32, moved: &[(Tid, Tid)], left: &AtomicUsize)
+fn relay_index(store: &Store, with: Making, whole: &SnapshotGuard, rel: u32, moved: &[(Tid, Tid)], left: &AtomicUsize)
     -> Result<Option<Index>, SqlError> {
     let Some(entries) = whole.entries(rel) else { return Ok(None); };
     let to = |tid: Tid| moved.binary_search_by(|m| m.0.cmp(&tid)).ok().and_then(|n| moved.get(n)).map(|m| m.1);
@@ -285,16 +289,16 @@ fn relay_index(store: &Store, helpers: usize, whole: &SnapshotGuard, rel: u32, m
         if s.names.phys(store.space, rel).is_none() { return Ok(None); }
         spaces::allocate(&mut s)?
     };
-    let leaves = crate::leafing::ready(helpers, file, &keys);
+    let leaves = crate::leafing::ready(with, file, &keys);
     Ok(Some(Index { rel, file, keys, leaves, gone: Vec::new(), come: Vec::new() }))
 }
 
 /// Index files for these relations, as many at a time as there are threads.
 /// None if one of them can't be.
-fn relay_indexes(store: &Store, helpers: usize, whole: &SnapshotGuard, rels: &[u32], moved: &[(Tid, Tid)], left: &AtomicUsize)
+fn relay_indexes(store: &Store, with: Making, whole: &SnapshotGuard, rels: &[u32], moved: &[(Tid, Tid)], left: &AtomicUsize)
     -> Result<Option<Vec<Index>>, SqlError> {
-    let threads = helpers.saturating_add(1).min(rels.len()).max(1);
-    let each = (helpers.saturating_add(1) / threads).saturating_sub(1);
+    let threads = with.helpers.saturating_add(1).min(rels.len()).max(1);
+    let each = Making { helpers: (with.helpers.saturating_add(1) / threads).saturating_sub(1), ..with };
     let work = |rels: &[u32]| {
         let mut made = Vec::with_capacity(rels.len());
         for rel in rels {
@@ -355,7 +359,7 @@ impl Txn {
 
     /// Make the new files for this private set. `limit` is how many bytes of
     /// pages may be held.
-    pub(crate) fn relay(&mut self, store: &Store, helpers: usize, limit: usize) -> Result<Files, SqlError> {
+    pub(crate) fn relay(&mut self, store: &Store, with: Making, limit: usize) -> Result<Files, SqlError> {
         let mut found = Files::default();
         let changed = self.changed();
         if changed.is_empty() || !self.alone_in_view() { return Ok(found); }
@@ -365,7 +369,7 @@ impl Txn {
         let mut left = limit;
         for c in changed {
             if c.rows.saturating_mul(SHARE) < root.about(c.rel).unwrap_or(usize::MAX) { continue; }
-            if let Some(table) = self.relay_table(store, helpers, &root, &whole, &c, &mut left)? { found.tables.push(table); }
+            if let Some(table) = self.relay_table(store, with, &root, &whole, &c, &mut left)? { found.tables.push(table); }
         }
         Ok(found)
     }
@@ -380,7 +384,7 @@ impl Txn {
         match self.locks.as_ref().and_then(|l| l.check.as_ref()) { Some(c) => c.check(), None => Ok(()) }
     }
 
-    fn relay_table(&self, store: &Store, helpers: usize, root: &SnapshotGuard, whole: &SnapshotGuard, c: &Changed, left: &mut usize)
+    fn relay_table(&self, store: &Store, with: Making, root: &SnapshotGuard, whole: &SnapshotGuard, c: &Changed, left: &mut usize)
         -> Result<Option<Table>, SqlError> {
         let db = &store.inner;
         let Some(rows) = whole.pages(c.rel) else { return Ok(None); };
@@ -432,7 +436,7 @@ impl Txn {
             let some: Vec<Vec<RowEntry>> = pages.by_ref().take(TOGETHER).collect();
             if some.is_empty() { break; }
             let jobs: Vec<(u32, Vec<(u16, &[u8])>)> = (n..).zip(&some).map(|(n, rows)| tuples(n, rows)).collect();
-            for page in build(helpers, file, &jobs, placed) { made.push(page?); }
+            for page in build(with, file, &jobs, placed) { made.push(page?); }
             n = n.checked_add(u32::try_from(some.len()).map_err(|_| corrupt())?).ok_or_else(corrupt)?;
             drop(jobs);
             leaves.extend(cut(some.into_iter().flatten().collect::<Vec<RowEntry>>()));
@@ -441,10 +445,10 @@ impl Txn {
         self.go_on()?;
         let rels: Vec<u32> = c.indexes.iter().filter(|i| i.1 || !moved.is_empty()).map(|i| i.0).collect();
         let budget = AtomicUsize::new(*left);
-        let Some(indexes) = relay_indexes(store, helpers, whole, &rels, &moved, &budget)? else { return Ok(None); };
+        let Some(indexes) = relay_indexes(store, with, whole, &rels, &moved, &budget)? else { return Ok(None); };
         *left = budget.into_inner();
         let rows = Relaid { rows: leaves, late: Vec::new() };
-        Ok(Some(Table { rel: c.rel, file, xmin: self.row_xid()?, seen: root.clone(), pages: made, rows, indexes }))
+        Ok(Some(Table { rel: c.rel, file, packs: with.packs, xmin: self.row_xid()?, seen: root.clone(), pages: made, rows, indexes }))
     }
 
     /// Bring the files that `prebuild` made up to the newest commit. The caller

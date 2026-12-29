@@ -4,6 +4,7 @@
 //! page is logged once and carries one undo record. A statement on the
 //! serialized path that gathers its rows writes them the same way.
 use super::*;
+use crate::images::{Making, Target};
 use crate::private::Change;
 use crate::recovery;
 use crate::txn::{heap, KeySource, Step};
@@ -112,7 +113,7 @@ impl Records<'_> {
 impl RunLog for Records<'_> {
     fn filled(&mut self, n: u32, slots: u16, used: &[u16], op: &PageOp) -> Result<u64, SqlError> {
         self.undo(n, slots, used)?;
-        let end = self.db.wal.append(&Record::new(0, 0, recovery::page_record(self.phys, n, op)))?;
+        let end = self.db.wal.append(&self.db.page_change(self.phys, n, op))?;
         self.state.dirty.entry((self.phys, n)).or_insert(end);
         Ok(end)
     }
@@ -120,7 +121,7 @@ impl RunLog for Records<'_> {
     fn added(&mut self, first: u32, parts: &[Part<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> {
         let mut pages = Vec::with_capacity(parts.len());
         let work: Vec<(u32, Part<'_>)> = (first..).zip(parts.iter().copied()).collect();
-        let all = build(self.tx.helpers, self.phys, &work, built);
+        let all = build(self.db.making(self.tx.helpers), self.phys, &work, built);
         for (n, made) in (first..).zip(all) {
             let (image, frame) = made?;
             let end = self.page(n, &frame)?;
@@ -133,20 +134,21 @@ impl RunLog for Records<'_> {
 /// A new page and its log record.
 pub(crate) type Built = Result<(Box<Page>, PageFrame), SqlError>;
 
-pub(crate) fn built(phys: u32, job: &(u32, Part<'_>)) -> Built {
+pub(crate) fn built(to: Target, job: &(u32, Part<'_>)) -> Built {
     let image = heap_page::filled(job.1)?;
-    let frame = PageFrame::new(phys, job.0, ops::IMAGE, image.as_slice())?;
+    let frame = to.frame(job.0, ops::IMAGE, &image)?;
     Ok((image, frame))
 }
 
-fn share<J, T>(phys: u32, jobs: &[J], make: fn(u32, &J) -> T, slots: &mut [Option<T>]) {
-    for (job, slot) in jobs.iter().zip(slots) { *slot = Some(make(phys, job)); }
+fn share<J, T>(to: Target, jobs: &[J], make: fn(Target, &J) -> T, slots: &mut [Option<T>]) {
+    for (job, slot) in jobs.iter().zip(slots) { *slot = Some(make(to, job)); }
 }
 
 /// Make new pages of a file, one for each job. Most of the work is their
-/// checksums, so up to `helpers` threads take a share each.
-pub(crate) fn build<J: Sync, T: Send>(helpers: usize, phys: u32, work: &[J], make: fn(u32, &J) -> T) -> Vec<T> {
-    let shares = helpers.min(work.len() / SHARE).saturating_add(1);
+/// checksums, and packing them, so the helpers take a share each.
+pub(crate) fn build<J: Sync, T: Send>(with: Making, file: u32, work: &[J], make: fn(Target, &J) -> T) -> Vec<T> {
+    let to = Target { file, packs: with.packs };
+    let shares = with.helpers.min(work.len() / SHARE).saturating_add(1);
     let size = work.len().div_ceil(shares).max(1);
     let mut made: Vec<Option<T>> = Vec::with_capacity(work.len());
     for _ in work { made.push(None); }
@@ -155,11 +157,11 @@ pub(crate) fn build<J: Sync, T: Send>(helpers: usize, phys: u32, work: &[J], mak
         let own = shares.next();
         for (jobs, slots) in shares {
             // What a thread that can't be had leaves out is done below.
-            let _ = std::thread::Builder::new().spawn_scoped(s, move || share(phys, jobs, make, slots));
+            let _ = std::thread::Builder::new().spawn_scoped(s, move || share(to, jobs, make, slots));
         }
-        if let Some((jobs, slots)) = own { share(phys, jobs, make, slots); }
+        if let Some((jobs, slots)) = own { share(to, jobs, make, slots); }
     });
-    work.iter().zip(made).map(|(job, slot)| slot.unwrap_or_else(|| make(phys, job))).collect()
+    work.iter().zip(made).map(|(job, slot)| slot.unwrap_or_else(|| make(to, job))).collect()
 }
 
 /// The run of new rows, with their pairs, that starts at `n` and ends before
