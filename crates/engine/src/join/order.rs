@@ -254,9 +254,16 @@ fn narrowed(engine: &Execution, input: &Input, side: &mut Side, own: &[&Bound]) 
         if let Some(n) = path.counted(engine,most) {
             // What the index doesn't answer leaves a part of what it finds.
             let n = n as f64;
+            let equal = kept / rest;
             kept = own.iter().enumerate().filter(|(i,_)| !path.used.contains(i)).fold(n,|n,(_,t)| n * side.share(t).max(0.05));
             side.read = side.rows.min(n * FOUND);
             side.threads = 1.0;
+            if path.probe.is_some() {
+                // A search says nothing about the rows that another index finds for a key.
+                side.kept = kept.max(1.0);
+                side.among = equal.min(side.rows).max(side.kept);
+                return Ok(());
+            }
         } else {
             let told: Vec<bool> = own.iter().map(|t| side.told(t).is_some()).collect();
             if let Some((all,among)) = samples::share(engine,table,&terms,&told)? {

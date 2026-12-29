@@ -1852,6 +1852,11 @@ impl Engine {
         self.runtime.notices.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// Drops the notices after the first `from`: what gave them runs once more.
+    pub(crate) fn forget_notices(&self, from: usize) {
+        self.runtime.notices.lock().unwrap_or_else(|e| e.into_inner()).truncate(from);
+    }
+
     /// Takes the positions off the notices after the first `from`, for those that a text of its
     /// own raised.
     pub(crate) fn unplace_notices(&self, from: usize) {

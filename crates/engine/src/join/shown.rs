@@ -38,7 +38,7 @@ pub(crate) fn drawn(e: &Execution, inputs: &[Input], filter: Option<&Bound>, nam
     let tests = implied::tests(e,inputs,filter,total,0,&[])?;
     let alone = inputs.len() == 1 && inputs.iter().all(|i| i.steps.is_empty());
     let all = tests.all();
-    let Some(mut found) = usable(e,&tests,&all,alone,0,total)? else { return Ok(above("Result",vec!["One-Time Filter: false".to_string()],Vec::new())); };
+    let Some(mut found) = usable(e,inputs,names.len() <= total && how.lead.is_none(),&tests,&all,alone,0,total)? else { return Ok(above("Result",vec!["One-Time Filter: false".to_string()],Vec::new())); };
     if how.locked { found = locked_first(inputs,&all,found); }
     let own = names.get(..total).unwrap_or(names);
     let shown = Shown { e,outer: names.get(total..).unwrap_or_default(),how };

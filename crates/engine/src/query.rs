@@ -156,6 +156,17 @@ impl Memo {
 /// session's stack is checked as well, since the cost of a level varies.
 const MAX_PLANS: usize = 600;
 
+/// Which of the rows of a FROM list a query needs.
+#[derive(Clone,Copy,PartialEq)]
+pub(crate) enum Need {
+    /// Perhaps only the first of them.
+    First,
+    /// All, in the order that they always have.
+    All,
+    /// All, in any order.
+    Any,
+}
+
 #[derive(Clone)]
 pub(crate) struct Execution<'a> {
     pub engine: &'a Engine,
@@ -166,6 +177,8 @@ pub(crate) struct Execution<'a> {
     pub outer: Row,
     /// EXPLAIN only shows the plan: no sub-query runs for it.
     pub planning: bool,
+    /// For the joins of the FROM list that is being read.
+    pub need: Need,
     working: BTreeMap<usize,Arc<Vec<Row>>>,
     work_budget: Option<Arc<Mutex<usize>>>,
     /// With the outer aggregates where it was defined, if it reads any.
@@ -181,11 +194,14 @@ impl<'a> Execution<'a> {
     /// For a plan that is only shown.
     pub fn planning(engine: &'a Engine) -> Execution<'a> { Execution { planning:true, ..Self::new(engine) } }
 
+    /// The same for a FROM list of which `need` are needed.
+    pub fn needing(&self, need: Need) -> Execution<'a> { Execution { need, ..self.clone() } }
+
     /// An execution that shares the subquery results of others.
     pub fn sharing(engine: &'a Engine, memo: SharedMemo) -> Execution<'a> { Self::with(engine, Later::from(memo)) }
 
     fn with(engine: &'a Engine, memo: Later<SharedMemo>) -> Execution<'a> {
-        Execution { held: Default::default(), memo, engine, planning:false, outer:Vec::new(), work_budget:None, working: BTreeMap::new(),missing: Vec::new(), present: Vec::new(), ctes: BTreeMap::new() }
+        Execution { held: Default::default(), memo, engine, planning:false, need:Need::First, outer:Vec::new(), work_budget:None, working: BTreeMap::new(),missing: Vec::new(), present: Vec::new(), ctes: BTreeMap::new() }
     }
 
     /// The same, with an allowance of its own for the rows it makes.

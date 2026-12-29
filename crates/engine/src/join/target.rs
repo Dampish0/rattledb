@@ -103,7 +103,7 @@ pub(crate) fn drawn(e: &Execution, table: &Table, only: bool, inputs: &[Input], 
     let tests = implied::tests(e,inputs,filter,total,ahead,&[])?;
     let all = tests.all();
     let alone = matches!(inputs,[one] if one.steps.is_empty());
-    let Some(usable) = usable(e,&tests,&all,alone,ahead,total)? else {
+    let Some(usable) = usable(e,inputs,true,&tests,&all,alone,ahead,total)? else {
         return Ok(shown::above("Result",vec!["One-Time Filter: false".to_string()],Vec::new()));
     };
     let places: Vec<usize> = (0..total).map(|n| n.saturating_sub(ahead)).collect();

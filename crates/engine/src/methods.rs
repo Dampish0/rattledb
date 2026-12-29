@@ -43,7 +43,36 @@ impl Probe {
         }
         Ok(result.unwrap_or_default().into_iter().collect())
     }
+
+    /// At most how many rows it finds, if they are `most` at most: as many as
+    /// the group with the fewest entries has. It reads a few times `most`
+    /// entries, however many spans there are.
+    pub fn entries(&self, tx: &Txn, index: u32, most: usize) -> Option<usize> {
+        let mut left = most.saturating_mul(SPANS);
+        let mut least: Option<usize> = None;
+        for (all,spans) in &self.groups {
+            let mut sum = 0usize;
+            for (lo,hi) in spans {
+                if left == 0 { return least; }
+                let bound = least.unwrap_or(most);
+                let mut count = if *all { 0 } else { sum };
+                tx.range(index,edge(lo),edge(hi),btree::Direction::Forward,|_,_| {
+                    count = count.saturating_add(1);
+                    left = left.saturating_sub(1);
+                    Ok(count <= bound)
+                }).ok()?;
+                sum = count;
+                if *all && count <= bound { least = Some(count); }
+                if !*all && count > bound { break; }
+            }
+            if !*all && sum <= least.unwrap_or(most) { least = Some(sum); }
+        }
+        least
+    }
 }
+
+/// For how many spans that hold too many entries `Probe::entries` finds that out.
+const SPANS: usize = 4;
 
 /// Operators that probes can serve, as bound by the binder.
 pub(super) fn folds(name: &str) -> bool {

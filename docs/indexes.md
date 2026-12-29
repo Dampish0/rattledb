@@ -298,8 +298,9 @@ GIN paths print `Bitmap Heap Scan` with `Recheck Cond` and `Filter`, then
 Scan using ... Index Cond`. Commuted terms print column first, for example
 `'[1,5)'::int4range && r` becomes `Index Cond: (r && '[1,5)'::int4range)`
 and `3 <@ r` becomes `r @> 3`. rattleDB has no costs. It prefers a btree
-path with an equality (or IN) prefix or one that provides the requested
-order; otherwise a hash, GIN or GiST index serving a term beats a btree
+path with an equality (or IN) prefix, or one that provides the requested
+order unless a hash, GIN or GiST index finds few rows (at most
+`sqrt(rows) / 2`, or 32); otherwise a hash, GIN or GiST index serving a term beats a btree
 path that only bounds a range, and that beats a sequential scan. The e2e
 case sets `enable_seqscan = off` so that PostgreSQL also picks the index.
 `enable_seqscan`, `enable_indexscan` and `enable_bitmapscan` are accepted
@@ -388,7 +389,7 @@ and set `pg_index.indisclustered`; heap order does not change.
 | `ORDER BY col <-> x` | a sort | KNN index scan |
 | `pg_amop`, `pg_amproc` of `gist_trgm_ops` | no rows | present |
 | GIN pending list | none; `fastupdate` ignored | buffered inserts |
-| Planner | fixed preference: btree equality/order, then hash/GIN/GiST, then btree range | cost-based |
+| Planner | fixed preference: btree equality, few rows by hash/GIN/GiST, btree order, then hash/GIN/GiST, then btree range | cost-based |
 | bloom | a hash pair per column; `length` and `colN` size nothing | signature file |
 | `CREATE UNIQUE INDEX CONCURRENTLY` with duplicates | the error follows the commit of the invalid index | the same, after waiting for other transactions |
 | ON CONFLICT DO NOTHING with a hash/GiST exclusion constraint | `23P01` (`42704` for ON CONSTRAINT) | row skipped |

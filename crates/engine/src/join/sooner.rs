@@ -76,7 +76,7 @@ pub(crate) fn lead<'a>(engine: &Execution<'a>, inputs: &[Input], outer: &[Value]
     let within = |b: &Bound| span(b).map_or(false,|(a,b)| a >= start && b < end);
     let tests = implied::tests(engine,inputs,filter,total,0,outer)?;
     let all = tests.all();
-    let Some(usable) = usable(engine,&tests,&all,alone,0,total)? else { return Ok(None); };
+    let Some(usable) = usable(engine,inputs,outer.is_empty(),&tests,&all,alone,0,total)? else { return Ok(None); };
     // A table read alone tests its conditions in their order, but an index may
     // be asked by any: `title LIKE $1` comes before `team = $2`.
     let numbers: Vec<usize> = if alone { all.iter().enumerate().filter(|(_,t)| repeatable(t) && span(t).map_or(false,|(_,last)| last < total)).map(|(n,_)| n).collect() }

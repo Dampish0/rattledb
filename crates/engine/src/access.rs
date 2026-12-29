@@ -434,6 +434,9 @@ pub(super) const TOGETHER: usize = 128;
 /// How many rows a LIMIT asks for, as `Path::fewer` guesses.
 const SOONER: usize = 16;
 
+/// How many times as few rows a search has to find to be better than an order.
+const SEARCHED: usize = 8;
+
 impl<'a> Path<'a> {
     /// How to read `table`, with its partitions unless `only`. The rows of
     /// several partitions come in no order.
@@ -698,11 +701,13 @@ impl<'a> Path<'a> {
             }
         }
         // Like PostgreSQL, an access method index serving a term beats a
-        // btree path that only bounds a range and provides no order.
-        if !best_eq && !best.ordered {
+        // btree path that only bounds a range and provides no order. One that
+        // provides it gives way to few rows.
+        if best.ordered || !best_eq {
             // BRIN, as PostgreSQL plans it, gives way to any btree path.
             if let Some((index,probe,used)) = methods::probe(engine,table,written,tests).filter(|p| best.index.is_none() || !methods::brin(p.0)) {
-                return Path { index: Some(index), used, probe: Some(probe), ..Path::default() };
+                let path = Path { index: Some(index), used, probe: Some(probe), ..Path::default() };
+                if !best.ordered || best.counted(engine,SHORT_READ).is_none() && path.fewer(engine,table,&best) { return path; }
             }
         }
         best
@@ -762,6 +767,8 @@ impl<'a> Path<'a> {
         // What a serializable transaction only counts would count as read.
         if tx.ssi_session().is_some() { return false; }
         let most = join::samples::size(engine.engine,table).ok().flatten().map_or(0,|n| n.saturating_mul(SOONER).isqrt()).max(SHORT_READ);
+        // A search fetches and tests each of them again, and sorts the rest.
+        let most = if self.probe.is_some() { most / SEARCHED } else { most };
         let Some(rows) = self.entries(&tx,most) else { return false; };
         ordered.entries(&tx,rows).is_none()
     }
@@ -776,16 +783,27 @@ impl<'a> Path<'a> {
     pub fn counted(&self, engine: &Execution, most: usize) -> Option<usize> {
         if self.nothing { return Some(0); }
         if let Some(at) = &self.at { return Some(at.len()); }
-        if !self.parts.is_empty() || self.probe.is_some() || self.used.is_empty() { return None; }
+        if !self.parts.is_empty() || self.used.is_empty() { return None; }
         let tx = engine.engine.tx().ok()?;
         // What a serializable transaction only counts would count as read.
         if tx.ssi_session().is_some() { return None; }
         self.entries(&tx,most)
     }
 
+    /// Whether an index other than a btree finds the rows for which `term` is
+    /// true, and these are few.
+    pub fn searches(engine: &Execution, table: &Table, term: &Bound) -> Result<bool, SqlError> {
+        if table.part.key.is_some() || table.part.heirs { return Ok(false); }
+        let Some((index,probe,used)) = methods::probe(engine,table,&[term],&[term]).filter(|p| !methods::brin(p.0)) else { return Ok(false); };
+        let path = Path { index: Some(index), used, probe: Some(probe), ..Path::default() };
+        let rows = join::samples::size(engine.engine,table)?.unwrap_or(0);
+        Ok(path.few_of(engine,rows).is_some())
+    }
+
     /// How many entries of the index it reads, if they are `most` at most.
     fn entries(&self, tx: &Txn, most: usize) -> Option<usize> {
         let index = self.index?;
+        if let Some(probe) = &self.probe { return probe.entries(tx,index.oid,most); }
         let mut count = 0usize;
         for (lo, hi) in &self.spans {
             tx.range(index.oid, lo.edge(), hi.edge(), Direction::Forward, |_, _| {

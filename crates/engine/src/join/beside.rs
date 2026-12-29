@@ -53,7 +53,7 @@ pub(in super::super) fn beside(e: &Execution, inputs: &[Input], outer: &[Value],
     let total = inputs.iter().fold(0usize,|n,i| n.saturating_add(i.width));
     let tests = implied::tests(e,inputs,filter,total,0,outer)?;
     let all = tests.all();
-    let Some(found) = usable(e,&tests,&all,false,0,total)? else { return Ok(Vec::new()); };
+    let Some(found) = usable(e,inputs,outer.is_empty(),&tests,&all,false,0,total)? else { return Ok(Vec::new()); };
     let terms: Vec<&Bound> = found.iter().filter_map(|n| all.get(*n).copied()).collect();
     let at = Around { engine: e,outer,load,keep };
     let Some(order) = linked(inputs,&terms,0) else {

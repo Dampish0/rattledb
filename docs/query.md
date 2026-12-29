@@ -281,7 +281,10 @@ with constants, look each left row up in it, with all of those columns
 (`access::led`): a unique index with a value for each
 column is best, then the index with the most columns. If the lookups have given
 more rows than the table has, because the column has few values, the rest of the
-left rows go on with one read of the table (`Step::look_up`). With at
+left rows go on with one read of the table (`Step::look_up`). They do so after a
+sixteenth of that many if the query needs all rows, the table has 20,000 or more
+and both the rows found so far and a sample say that at least as many as the
+table has are still to come. With at
 least 1,000 left rows, and no more than four times as many in the table, the
 table is read once and its keys are hashed instead (`Step::hashes`). Both
 give the rows in the same order. EXPLAIN shows what follows from the size of the

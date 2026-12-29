@@ -173,6 +173,42 @@ fn keys_reach_into_groups() {
     assert!(e.close().is_ok());
 }
 
+/// An index that finds many rows for each key is given up for one read of the
+/// table before it has found as many as that has. With few rows for each, or
+/// if the first rows are enough, it isn't. The rows and their order stay.
+#[test]
+fn common_keys_read_the_table_once() {
+    let mut e = database("common_keys_read_the_table_once");
+    run(&mut e, "CREATE TABLE big(id int PRIMARY KEY, many int, few int, part int); CREATE TABLE ask(id int PRIMARY KEY, many int, few int, part int);
+        INSERT INTO big SELECT i,i*7%20,i*7%6000,i*7%15 FROM generate_series(1,30000) i; INSERT INTO ask SELECT i,i%25,i,i%15 FROM generate_series(1,300) i;
+        CREATE INDEX big_many ON big(many); CREATE INDEX big_few ON big(few); CREATE INDEX big_part ON big(part)");
+    let read = |e: &mut Engine| -> i64 {
+        let found = rows(e, "SELECT coalesce(seq_tup_read, 0) FROM pg_stat_user_tables WHERE relname = 'big'");
+        found.into_iter().flatten().flatten().next().and_then(|n| n.parse().ok()).unwrap_or(i64::MAX)
+    };
+    // How many rows are read other than by an index. The first finds just more
+    // than the table has: only a look ahead shows that before the last key.
+    for (query, count, all) in [("SELECT count(b.id) FROM ask a LEFT JOIN big b ON b.part = a.part WHERE a.id < 17", 32_000, 30_000),
+        ("SELECT count(b.id) FROM ask a LEFT JOIN big b ON b.many = a.many", 360_000, 30_000),
+        ("SELECT count(b.id) FROM ask a JOIN big b ON b.many = a.many", 360_000, 30_000),
+        ("SELECT count(b.id) FROM ask a LEFT JOIN big b ON b.many = a.many AND b.few = 7", 60, 30_000),
+        ("SELECT count(b.id) FROM ask a LEFT JOIN big b ON b.few = a.few", 1_500, 0),
+        ("SELECT count(b.id) FROM ask a JOIN big b ON b.few = a.few", 1_500, 0),
+        ("SELECT count(b.id) FROM ask a LEFT JOIN big b ON b.many = a.many WHERE a.id < 5", 6_000, 0),
+        ("SELECT count(*) FROM (SELECT b.id FROM ask a LEFT JOIN big b ON b.many = a.many LIMIT 9000) x", 9_000, 0)] {
+        let before = read(&mut e);
+        let found = lines(&mut e, query);
+        let more = read(&mut e).saturating_sub(before);
+        assert!(found == count.to_string() && more == all, "{}: {}, {} rows read", query, found, more);
+    }
+    // Rows come in the order that the index gives, before and after the change.
+    let found = rows(&mut e, "SELECT a.id, b.id FROM ask a LEFT JOIN big b ON b.many = a.many");
+    let number = |v: Option<&Option<String>>| v.and_then(|v| v.as_ref()).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let pairs: Vec<(i64, i64)> = found.iter().map(|r| (number(r.first()), number(r.get(1)))).collect();
+    assert!(pairs.len() == 360_060 && pairs.windows(2).all(|w| w.first() < w.get(1)));
+    assert!(e.close().is_ok());
+}
+
 /// A value that most rows have is no reason to read them by an index.
 #[test]
 fn common_values_read_the_table() {
@@ -251,4 +287,38 @@ fn sizes_are_estimated() {
         assert!(found == known, "{}\nestimated:\n{}\nknown:\n{}", query, found, known);
         assert!(known.contains("Index"), "{}", known);
     }
+}
+
+/// A search that finds few rows is where a query begins, also in a join or
+/// where another index has the order of a LIMIT. One that finds many isn't.
+#[test]
+fn searches_come_first() {
+    let mut e = database("searches_come_first");
+    run(&mut e, "CREATE TABLE m(id int PRIMARY KEY, room int, body text, tags int[], j jsonb);
+        INSERT INTO m SELECT i,i%300,CASE WHEN i%6000=7 THEN 'a rare word' WHEN i%2=0 THEN 'a common word' ELSE 'nothing' END,
+            ARRAY[CASE WHEN i%6000=7 THEN 1 ELSE 2 END],jsonb_build_object('k',CASE WHEN i%6000=7 THEN 1 ELSE 2 END) FROM generate_series(1,24000) i;
+        CREATE INDEX m_room ON m(room); CREATE INDEX m_body ON m USING gin (to_tsvector('simple',body));
+        CREATE INDEX m_tags ON m USING gin (tags); CREATE INDEX m_j ON m USING gin (j)");
+    let search = |word: &str| format!("to_tsvector('simple', m.body) @@ plainto_tsquery('simple', '{}')", word);
+    for (test, index, few) in [(search("rare"), "m_body", true), (search("absent"), "m_body", true), (search("common"), "m_body", false),
+        ("m.tags @> ARRAY[1]".to_string(), "m_tags", true), ("m.tags @> ARRAY[2]".to_string(), "m_tags", false), ("m.j @> '{\"k\": 1}'".to_string(), "m_j", true)] {
+        let index = format!("Bitmap Index Scan on {}", index);
+        for from in ["m JOIN g ON g.id = m.room", "g JOIN m ON g.id = m.room", "m LEFT JOIN g ON g.id = m.room", "g, m"] {
+            let more = if from == "g, m" { " AND g.id = m.room" } else { "" };
+            let plan = lines(&mut e, &format!("EXPLAIN SELECT m.id, g.name FROM {} WHERE g.id < 200 AND {}{} ORDER BY m.id DESC LIMIT 20", from, test, more));
+            assert!(plan.contains(&index) == few && plan.contains("Seq Scan on m") <= !few, "{} {}\n{}", from, test, plan);
+        }
+    }
+    // The order of the primary key would find these four at the ends of the table.
+    let plan = lines(&mut e, "EXPLAIN SELECT id FROM m WHERE j @> '{\"k\": 1}' ORDER BY id LIMIT 3");
+    assert!(plan.contains("Bitmap Index Scan on m_j"), "{}", plan);
+    let plan = lines(&mut e, "EXPLAIN SELECT id FROM m WHERE j @> '{\"k\": 2}' ORDER BY id LIMIT 3");
+    assert!(plan.contains("Index Scan using m_pkey"), "{}", plan);
+    // A join that can lack the row doesn't test it before.
+    let plan = lines(&mut e, &format!("EXPLAIN SELECT g.id FROM g LEFT JOIN m ON g.id = m.room WHERE {} IS NULL", search("rare")));
+    assert!(!plan.contains("m_body"), "{}", plan);
+    let found = rows(&mut e, &format!("SELECT m.id, g.name FROM m JOIN g ON g.id = m.room WHERE {} ORDER BY m.id DESC LIMIT 3", search("rare")));
+    let found: Vec<String> = found.into_iter().flatten().flatten().collect();
+    assert!(found == ["18007", "g7", "12007", "g7", "6007", "g7"], "{:?}", found);
+    assert!(e.close().is_ok());
 }
