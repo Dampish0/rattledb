@@ -288,6 +288,34 @@ rows' own last version. Whoever reads an older snapshot sees the older value.
 put there. The first fill sets a bit in the control file, after which
 versions before 0.7.0 refuse the directory ([catalog](catalog.md#persistence-and-visibility)).
 
+#### New values for a whole column
+
+    UPDATE t SET price = price * 2;
+
+An UPDATE that gives every row of a table a new value computes them from the
+packed arrays of the columns that it reads, in several threads, and stores them
+packed as well, in a file beside the table's (`trigger/arrays.rs`). The rows stay as they are,
+and whoever reads one gets the new value ([store](store.md#fills)). The next such
+UPDATE of the same column replaces the file. It takes a table of 5,000 rows or more, and an UPDATE
+
+- that sets up to four columns of the types `boolean`, `smallint`, `integer`, `bigint`,
+  `double precision`, `date`, `time`, `timestamp` and `timestamptz`, or `numeric`
+  without a precision, whose values and WHERE [can be computed from arrays](columns.md#conditions);
+- whose WHERE leaves out no row;
+- that stands by itself, as above; in a transaction block it takes a `LOCK TABLE` or
+  `ALTER TABLE` before it, and `max_prepared_transactions` must be 0;
+- that meets none of the obstacles in the list of [many rows](#many-rows), and isn't in a
+  repeatable read transaction.
+
+A table can have such files for eight columns. Otherwise, and when a value doesn't fit,
+a CHECK is against it or an expression fails, the UPDATE writes the rows as before. So it does if somebody else is writing
+the table or has locked rows of it, after it has tried for 10 ms. The values
+are computed before the table is locked, and once more if somebody has
+changed it since. `xmin` is the UPDATE's transaction ID, and `ctid` stays.
+
+The files go when the table gets a new one: with VACUUM FULL, CLUSTER, TRUNCATE, an ALTER TABLE that writes the rows,
+or an UPDATE that changes a large share of them. Like the fills above, the first one sets a bit in the control file.
+
 #### Joins and sub-queries
 
 A join with FROM is made by the session's thread. `WHERE id IN (SELECT ...)`, where

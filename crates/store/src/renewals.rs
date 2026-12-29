@@ -91,6 +91,15 @@ impl Renewal {
         Renewal { count: rows.len(), bytes, rows: cut(rows), keys }
     }
 
+    /// The same rows written after fill `number` of their table.
+    fn numbered(&self, number: u32) -> Result<Renewal, SqlError> {
+        let mut rows = Vec::with_capacity(self.count);
+        for (tid, (slot, version, bytes)) in self.iter() {
+            rows.push((*tid, (*slot, *version, Bytes::whole(crate::codec::numbered(&Arc::new(bytes.as_slice().to_vec()), number)?))));
+        }
+        Ok(Renewal::of(rows, self.keys.clone()))
+    }
+
     pub(crate) fn count(&self) -> usize { self.count }
 
     /// About what it takes in memory.
@@ -219,6 +228,11 @@ impl Txn {
     pub(crate) fn apply_renewal(&mut self, moved: &mut crate::run::Moved, rel: u32, new: &Arc<Renewal>) -> Result<(), SqlError> {
         let xmin = self.row_xid()?;
         let kept = self.private.kept.contains(&rel);
+        let later;
+        let new = match self.last_fill(rel)? {
+            0 => new,
+            number => { later = Arc::new(new.numbered(number)?); &later }
+        };
         // Where each row is, and what it was called when it was changed.
         let mut rows: Vec<(Tid, &RowEntry)> = Vec::with_capacity(new.count);
         let mut same = true;

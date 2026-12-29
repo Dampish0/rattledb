@@ -504,10 +504,15 @@ impl Packed {
 
     pub fn ty(&self) -> Type { self.ty }
     pub fn scale(&self) -> u32 { self.scale }
+    /// What the rows without a value have instead of 0. Empty if all have one.
+    pub(crate) fn holes(&self) -> &[u8] { &self.gaps }
     /// Whether rows can be older than the column.
     pub fn absent(&self) -> bool { self.absent }
     /// Whether it has numbers in units of its scale.
     pub fn numbers(&self) -> bool { self.words.is_none() && !matches!(self.codes,Codes::Float(_)) }
+    /// Whether its blocks begin at these rows, or it has none to tell apart.
+    pub fn divided(&self, edges: &[usize]) -> bool { self.zones.len() <= 1 || self.zones.iter().map(|z| z.from).eq(edges.iter().copied()) }
+
     /// The first row of each block. Only numbers have blocks.
     pub(crate) fn edges(&self) -> Vec<usize> { self.zones.iter().map(|z| z.from).collect() }
 

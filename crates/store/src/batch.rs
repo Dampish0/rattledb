@@ -4,7 +4,7 @@
 //! rows are kept with it for the next query, as long as memory isn't short.
 //! A row is only decoded when somebody asks for it.
 use crate::codec::{self, Input};
-use crate::leaves::{Haste, Hints, Leaf, Made, RowEntry, Run, Whole};
+use crate::leaves::{Haste, Hints, Leaf, Made, Pages, RowEntry, Run, Whole};
 use crate::{corrupt, SnapshotGuard, SqlError, Tid, Txn};
 use columns::{Maker, Part};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ impl Batch<'_> {
     /// array holds.
     pub fn columns(&self, wanted: &[usize]) -> Result<Vec<Option<Part>>,SqlError> {
         self.run.columns(wanted,|leaf,wanted| {
-            let made = gather(&Leaf::load(leaf,true)?,wanted)?;
+            let made = Leaf::gather(leaf,wanted,true)?;
             leaf.keep(wanted,&made);
             Ok(made)
         })
@@ -73,6 +73,9 @@ fn never(_: &Whole) -> Result<bool,SqlError> { Ok(false) }
 #[derive(Clone)]
 pub struct Twigs { view: SnapshotGuard, rel: u32 }
 
+/// Says whether [`Twigs`] are the same as before.
+pub struct TwigsMark(Option<Pages<RowEntry>>);
+
 impl Twigs {
     pub fn len(&self) -> usize { self.view.pages(self.rel).map_or(0,|p| p.twig_count()) }
 
@@ -81,6 +84,21 @@ impl Twigs {
     /// The columns `wanted`, in ascending order, of the rows with number `n`,
     /// if all of them are packed.
     pub fn whole(&self, n: usize, wanted: &[usize], hints: &mut Hints) -> Option<Whole> { self.view.pages(self.rel)?.whole(n,wanted,hints) }
+
+    /// The addresses of the rows with number `n`.
+    pub fn addresses(&self, n: usize) -> Result<Arc<crate::Tids>,SqlError> { self.view.pages(self.rel).ok_or_else(corrupt)?.addresses(n) }
+
+    /// Which of them begin a part of a packed column of theirs, for `Packed::of`.
+    pub fn edges(&self, n: usize) -> Vec<usize> { self.view.pages(self.rel).map_or(Vec::new(),|p| p.edges(n)) }
+
+    /// What tells these rows from any others. Unlike `self` it holds no
+    /// image, into which a transaction couldn't put changes any more.
+    pub fn mark(&self) -> TwigsMark { TwigsMark(self.view.pages(self.rel).cloned()) }
+
+    /// Whether these are the very rows that `mark` was made for.
+    pub fn same(&self, mark: &TwigsMark) -> bool {
+        matches!((self.view.pages(self.rel),&mark.0),(Some(a),Some(b)) if a.same(b))
+    }
 
     /// How many rows have number `n`.
     pub fn rows(&self, n: usize) -> usize { self.view.pages(self.rel).map_or(0,|p| p.rows_of(n)) }
@@ -142,6 +160,7 @@ fn split(bytes: &[u8], wanted: &[usize], makers: &mut [Maker]) -> Result<(),SqlE
     let count = match input.byte()? {
         1 => input.word()? as usize,
         2 => { input.word()?; usize::MAX }
+        5 => { input.long()?; usize::MAX }
         _ => return Err(corrupt()),
     };
     let mut at = 0usize;

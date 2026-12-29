@@ -12,6 +12,8 @@ use std::cmp::Ordering as Order;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+mod filled;
+use filled::{Filled, Piece};
 mod strips;
 pub(crate) use strips::{Haste, Run};
 pub use strips::{Hints, Whole};
@@ -109,6 +111,8 @@ pub(crate) trait Entry: Clone {
     /// Read what `write` wrote. `from` is at the end of `all`.
     fn read(from: &mut Input, all: &Arc<Vec<u8>>) -> Result<Self,SqlError>;
     fn hold(leaf: &Arc<Leaf<Self>>) -> Held;
+    /// The entries of a leaf after fills (leaves/filled.rs). Only rows have any.
+    fn fill(_items: &[Self], _pieces: &[Piece]) -> Result<Vec<Self>,SqlError> { Err(corrupt()) }
 }
 
 /// An entry as a load brings it, with an allocation of its own.
@@ -198,6 +202,7 @@ impl Entry for RowEntry {
         Ok((tid,(slot,version,Bytes::part(all.clone(),at,bytes.len()))))
     }
     fn hold(leaf: &Arc<Leaf<RowEntry>>) -> Held { Held::Rows(Arc::downgrade(leaf)) }
+    fn fill(items: &[RowEntry], pieces: &[Piece]) -> Result<Vec<RowEntry>,SqlError> { filled::put_together(items,pieces) }
 }
 
 impl Entry for PairEntry {
@@ -488,6 +493,9 @@ struct Body<T: Entry> {
     /// What entries and notes take in memory, 0 when they aren't there.
     held: usize,
     place: Option<Place>,
+    /// What the entries are to be made from, until somebody reads them. They
+    /// are neither in memory nor in the file then.
+    filled: Option<Arc<Filled<T>>>,
     /// Columns that were made from the entries, by number. None for one that
     /// no array holds. They go when the entries go.
     columns: Vec<(usize,Made)>,
@@ -719,7 +727,7 @@ impl<T: Entry> Leaf<T> {
         let last = items.last().ok_or_else(corrupt)?.key().clone();
         home.meter.add(held.saturating_add(SHELL));
         Ok(Leaf { last, newest, len: items.len(), bytes, home: home.clone(), entered: AtomicBool::new(false), used: AtomicBool::new(true),
-            body: Mutex::new(Body { items: Some(items), notes: Vec::new(), stale: 0, held, place: None, columns: Vec::new(), extra: 0 }) })
+            body: Mutex::new(Body { items: Some(items), notes: Vec::new(), stale: 0, held, place: None, filled: None, columns: Vec::new(), extra: 0 }) })
     }
 
     /// Where `key` is, which has the head `x`. The leaf before and this one end
@@ -758,7 +766,7 @@ impl<T: Entry> Leaf<T> {
         home.meter.add(held.saturating_add(SHELL));
         Ok(Leaf { last: this.last.clone(), newest: this.newest, len: this.len, bytes: this.bytes, home: home.clone(),
             entered: AtomicBool::new(false), used: AtomicBool::new(true),
-            body: Mutex::new(Body { items: Some(items), notes, stale, held, place: None, columns: Vec::new(), extra: 0 }) })
+            body: Mutex::new(Body { items: Some(items), notes, stale, held, place: None, filled: None, columns: Vec::new(), extra: 0 }) })
     }
 
     /// Where the entry under `key` is found, without placing the notes: a leaf
@@ -795,6 +803,11 @@ impl<T: Entry> Leaf<T> {
         let (come,behind) = (value.is_some(),*key > self.last);
         let ends = !come && *key == self.last;
         let body = inside(&mut self.body);
+        if let Some(filled) = body.filled.take() {
+            let (items,held) = filled.rows()?;
+            body.items = Some(Arc::new(items));
+            body.charge(&self.home.meter,held);
+        }
         let sole = body.items.as_mut().is_some_and(|v| Arc::get_mut(v).is_some());
         // What the vector took before and takes afterwards, and what is freed.
         let (before,after,freed);
@@ -869,17 +882,34 @@ impl<T: Entry> Leaf<T> {
         let mut body = lock(&this.body);
         body.settle(&this.home.meter);
         if let Some(items) = &body.items { return Ok(items.clone()); }
-        let cache = this.home.cache.as_ref().ok_or_else(corrupt)?;
-        let scratch = cache.scratch.as_ref().ok_or_else(corrupt)?;
-        let read = scratch.read(body.place.ok_or_else(corrupt)?).and_then(decode);
-        if read.is_err() { cache.broken.store(true,Ordering::Relaxed); }
-        let (items,held) = read?;
+        let cache = this.home.cache.as_ref();
+        let filled = body.filled.clone();
+        let (items,held) = match &filled {
+            Some(f) => {
+                let (items,held) = f.rows()?;
+                // A private set has no file for them, so one pass over a large
+                // table leaves none there.
+                if scan && cache.is_none() { return Ok(Arc::new(items)); }
+                (items,held)
+            }
+            None => {
+                let cache = cache.ok_or_else(corrupt)?;
+                let read = cache.scratch.as_ref().ok_or_else(corrupt)?.read(body.place.ok_or_else(corrupt)?).and_then(decode);
+                if read.is_err() { cache.broken.store(true,Ordering::Relaxed); }
+                read?
+            }
+        };
         let items = Arc::new(items);
         body.charge(&this.home.meter,held);
         body.items = Some(items.clone());
+        body.filled = None;
         drop(body);
-        cache.enter(T::hold(this));
-        cache.trim();
+        // The leaf before may go with it.
+        drop(filled);
+        if let Some(cache) = cache {
+            cache.enter(T::hold(this));
+            cache.trim();
+        }
         Ok(items)
     }
 
@@ -889,6 +919,10 @@ impl<T: Entry> Leaf<T> {
         let mut body = lock(&self.body);
         body.settle(&self.home.meter);
         if let Some(items) = &body.items { return Ok(items.clone()); }
+        if let Some(filled) = body.filled.clone() {
+            drop(body);
+            return Ok(Arc::new(filled.rows()?.0));
+        }
         // The place is this leaf's as long as it lives.
         let place = body.place;
         drop(body);
@@ -1448,6 +1482,30 @@ pub(crate) struct Pages<T: Entry> {
     /// Lists of texts for its strips.
     lists: Arc<Lists>,
     widths: Arc<Widths>,
+    fills: Reach,
+}
+
+/// The number of the last fill (fills.rs) that these rows have, and the columns
+/// of those that their table has, the latest one last. A new file starts
+/// without.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Reach { pub last: u32, columns: [Option<usize>; crate::filling::MOST] }
+
+impl Reach {
+    pub(crate) fn of(fills: &crate::fills::Fills) -> Reach { fills.iter().fold(Reach::default(),|all,f| all.with(f)) }
+
+    /// The same after one more, which takes the place of one for its column.
+    pub(crate) fn with(self, fill: &crate::fills::Fill) -> Reach {
+        let mut new = Reach { last: fill.number.max(self.last), ..Reach::default() };
+        let others = self.columns.iter().flatten().filter(|c| **c != fill.column).copied();
+        for (to,column) in new.columns.iter_mut().zip(others.chain(std::iter::once(fill.column))) { *to = Some(column); }
+        new
+    }
+
+    /// Whether there may be fills for these columns, too.
+    pub(crate) fn takes(&self, more: &[usize]) -> bool {
+        self.columns.iter().flatten().filter(|c| !more.contains(c)).count().saturating_add(more.len()) <= crate::filling::MOST
+    }
 }
 
 /// What is known of the length of the rows: up to a version, none has more
@@ -1460,16 +1518,21 @@ struct Widths(Mutex<Vec<(usize,u64)>>);
 const WIDTHS: usize = 32;
 
 impl<T: Entry> Clone for Pages<T> {
-    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone(), lists: self.lists.clone(), widths: self.widths.clone() } }
+    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone(), lists: self.lists.clone(), widths: self.widths.clone(), fills: self.fills } }
 }
 
 impl<T: Entry> Default for Pages<T> {
-    fn default() -> Self { Pages { twigs: Arc::new(List::of(Vec::new())), made: Vec::new(), lists: Arc::default(), widths: Arc::default() } }
+    fn default() -> Self { Pages { twigs: Arc::new(List::of(Vec::new())), made: Vec::new(), lists: Arc::default(), widths: Arc::default(), fills: Reach::default() } }
 }
 
 impl<T: Entry> Pages<T> {
     /// The length of the list of twigs; the twigs count their own leaves.
     pub(crate) fn len(&self) -> usize { self.twigs.len() }
+
+    pub(crate) fn reach(&self) -> Reach { self.fills }
+
+    /// Note that the rows have what these fills give them.
+    pub(crate) fn reaches(&mut self, reach: Reach) { self.fills = reach; }
 
     /// Whether these are the very pages of `other`, which takes no look at
     /// the entries. Equal copies aren't.

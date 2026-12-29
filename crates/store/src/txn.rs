@@ -426,6 +426,7 @@ impl Txn {
         let db = self.shared()?;
         let mut s = db.lock()?;
         let phys = self.resolve(&s, rel)?;
+        let row = if s.fills.is_empty() { row } else { row.map(|r| codec::numbered(&r, s.last_fill(phys))).transpose()? };
         let tid = self.edit(&db, &mut s, phys, target, row.as_ref().map(|r| r.as_slice()))?;
         if phys != SYSTEM && self.journal.limit != 0 {
             self.journal.push(crate::Edit::Row(rel,target,row.map(|v| (tid,v))));
@@ -480,8 +481,9 @@ impl Txn {
         if let Some(view) = self.sight(rel)? { return view.stamp(rel,tid); }
         let db = self.shared()?;
         let s = db.lock()?;
-        match heap(&s, self.resolve(&s, rel)?)?.get(tid)? {
-            Some(bytes) if !crate::spill::is_part(&bytes) => codec::stamp(&bytes),
+        let phys = self.resolve(&s, rel)?;
+        match crate::spill::get(&*heap(&s, phys)?, tid)? {
+            Some(bytes) => codec::stamp(&crate::filling::present(&s.fills(phys), tid, bytes)?),
             _ => Ok(codec::FROZEN_XID),
         }
     }
@@ -529,8 +531,9 @@ impl Txn {
         }
         let db = self.shared()?;
         let s = db.lock()?;
-        match crate::spill::get(&*heap(&s, self.resolve(&s, rel)?)?, tid)? {
-            Some(bytes) => Ok(Some(codec::decode_wanted(&bytes, keep)?)),
+        let phys = self.resolve(&s, rel)?;
+        match crate::spill::get(&*heap(&s, phys)?, tid)? {
+            Some(bytes) => Ok(Some(codec::decode_wanted(&crate::filling::present(&s.fills(phys), tid, bytes)?, keep)?)),
             None => Ok(None),
         }
     }
@@ -634,11 +637,14 @@ impl Txn {
         }
         let db = self.shared()?;
         let s = db.lock()?;
-        let h = heap(&s, self.resolve(&s, rel)?)?;
+        let phys = self.resolve(&s, rel)?;
+        let (h, fills) = (heap(&s, phys)?, s.fills(phys));
         drop(s);
+        let mut over = crate::fills::Over::new(&fills);
         let mut stopped = false;
         let result = crate::spill::scan(&h, |tid, bytes| {
-            if visit(tid, Stored::Bytes(bytes))? { return Ok(()); }
+            let made = over.row(tid, bytes)?;
+            if visit(tid, Stored::Bytes(made.as_deref().unwrap_or(bytes)))? { return Ok(()); }
             stopped = true;
             Err(invalid())
         });
@@ -862,10 +868,14 @@ impl Txn {
         }
         let db = self.shared()?;
         let s = db.lock()?;
+        let phys = self.resolve(&s, rel)?;
+        let fills = s.fills(phys);
+        let mut over = crate::fills::Over::new(&fills);
         let mut rows = Vec::new();
-        crate::spill::scan(&*heap(&s, self.resolve(&s, rel)?)?, |tid, bytes| {
+        crate::spill::scan(&*heap(&s, phys)?, |tid, bytes| {
             check()?;
-            rows.push((tid, decode_row(bytes)?));
+            let made = over.row(tid, bytes)?;
+            rows.push((tid, decode_row(made.as_deref().unwrap_or(bytes))?));
             Ok(())
         })?;
         Ok(rows)
@@ -895,7 +905,7 @@ impl Txn {
         if let Some(view) = self.sight(oid)? { return view.size(oid); }
         let db = self.shared()?;
         let s = db.lock()?;
-        Ok(i64::from(db.pool.files().num_pages(self.resolve(&s, oid)?)?) * 8192)
+        Ok(i64::from(s.pages(db.pool.files(), self.resolve(&s, oid)?)?).saturating_mul(8192))
     }
 
     /// Capture a statement start without touching disk.

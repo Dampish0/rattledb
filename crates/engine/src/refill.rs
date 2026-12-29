@@ -39,12 +39,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether TRUNCATE gives this table a new file. PREPARE TRANSACTION can
-    /// only keep changes of rows.
+    /// Whether TRUNCATE gives this table a new file.
     pub(super) fn clears(&self, t: &Table) -> Result<bool, SqlError> {
-        let prepares = self.settings.value("max_prepared_transactions").map_or(false, |n| n != "0");
-        Ok((!prepares || t.schema == temporary::TEMP) && self.renewable(t)?)
+        Ok((!self.prepares() || t.schema == temporary::TEMP) && self.renewable(t)?)
     }
+
+    /// Whether there can be a PREPARE TRANSACTION, which can only keep
+    /// changes of rows.
+    pub(super) fn prepares(&self) -> bool { self.settings.value("max_prepared_transactions").map_or(false, |n| n != "0") }
 
     /// Write `rows`, all that `t` has, to a new file, and leave the indexes
     /// to the caller. If that isn't worth it, the answer is no.

@@ -109,6 +109,37 @@ No free space map outlives the process. After a restart the heap learns its
 pages' room again ([storage](storage.md#free-space)), that of a large one in the
 background with `store.survey_wanted`.
 
+### Fills
+
+An UPDATE that gives a column of all rows a [new value](dml.md#new-values-for-a-whole-column)
+writes a fill: a heap of its own with the addresses of the rows and the new values,
+packed by column (`crates/store/src/filling.rs`). Fills are numbered. The rows
+stay as they are, and whoever reads one puts it together: each fill applies whose number is higher than the row's.
+
+* A row written while its table has fills is version 5: 5, `xmin` (u32), the
+  number of the last fill (u32), then the values as in version 2. Rows of the
+  versions 1, 2 and 3 count as number 0.
+* A row of the system heap with tag 5 and the table's file as its key leads to it: the
+  fill's file, its number, the `xmin` of the rows that it gave values, and
+  the column, u32 each.
+* The heap's rows are parts of chunks: 1, the chunk, the part and how many parts
+  it has (u32 each), then bytes. Chunk 0 has the column, how many chunks follow (u32 each), and for
+  each column before it the value of a row that was stored without it, with its length (u32).
+  Each other chunk begins with the addresses: how many rows and
+  pages it has (u32 each), and for each page its number (u32), the first slot, how many
+  rows (u16 each), and 1 if they follow each other without a gap, or else 0 and
+  the slots (u16 each). The packed column follows (`crates/columns/src/stored.rs`).
+
+The pages of a fill are logged, replayed, copied and archived like those of any heap, and
+an abort or recovery takes back the file and the row that leads to it. A fill has a value for every
+row that there is, so an older one for the same column goes with the commit. All of them go with the
+table's file, and what writes a new one puts their values into the rows. A table has eight at most.
+
+In memory a leaf of the [image](mvcc.md#snapshot-bridge) that a fill concerns gets a stand-in without rows
+(`leaves/filled.rs`). Readers by column take the packed values from the fill. The first who needs whole
+rows puts those of that leaf together, and they stay. Images of
+older snapshots keep the leaves that they had.
+
 ## Many rows at once
 
 A transaction keeps its changes to itself until COMMIT puts them into the store

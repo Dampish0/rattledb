@@ -1,5 +1,6 @@
 //! Rows are self-describing. Version two adds the writing transaction's id
-//! after the version byte; version one rows still decode. Preserve float bits and decimal
+//! after the version byte; version one rows still decode. Version five has the
+//! number of the last fill of its table after that (fills.rs). Preserve float bits and decimal
 //! scale exactly, including values that compare equal as SQL keys.
 use crate::corrupt;
 use std::sync::Arc;
@@ -51,7 +52,7 @@ pub(crate) fn add_value(out: Vec<u8>, value: &Value) -> Result<Vec<u8>, SqlError
 
 /// Whether a row says that this transaction wrote it.
 pub(crate) fn written_by(row: &[u8], xmin: u32) -> bool {
-    row.first() == Some(&2) && row.get(1..5) == Some(&xmin.to_le_bytes()[..])
+    matches!(row.first(),Some(2 | 5)) && row.get(1..5) == Some(&xmin.to_le_bytes()[..])
 }
 
 /// Put the writer's id into a row that has been encoded without it.
@@ -65,6 +66,11 @@ pub(crate) fn restamp(bytes: &Arc<Vec<u8>>, xmin: u32) -> Result<Arc<Vec<u8>>, S
     let mut input = Input(bytes);
     match input.byte()? {
         2 if input.word()? == xmin => return Ok(bytes.clone()),
+        5 => {
+            if input.word()? == xmin { return Ok(bytes.clone()); }
+            let out = add_numbered(Vec::with_capacity(bytes.len()),xmin,input.word()?);
+            return Ok(Arc::new([out.as_slice(),input.0].concat()));
+        }
         1 | 2 => {}
         _ => return Err(corrupt()),
     }
@@ -80,6 +86,7 @@ pub(crate) fn longer(bytes: &[u8], n: usize) -> Result<bool, SqlError> {
     match input.byte()? {
         1 => return Ok(input.word()? as usize > n),
         2 => { input.word()?; }
+        5 => { input.long()?; }
         _ => return Err(corrupt()),
     }
     for _ in 0..n {
@@ -98,9 +105,58 @@ pub(crate) fn stamp(bytes: &[u8]) -> Result<u32, SqlError> {
     let mut input = Input(crate::spill::start(bytes));
     match input.byte()? {
         1 => Ok(FROZEN_XID),
-        2 => input.word(),
+        2 | 5 => input.word(),
         _ => Err(corrupt()),
     }
+}
+
+/// The head of a row that was written after fill `number` of its table.
+pub(crate) fn add_numbered(mut out: Vec<u8>, xmin: u32, number: u32) -> Vec<u8> {
+    out.push(5);
+    out.extend_from_slice(&xmin.to_le_bytes());
+    out.extend_from_slice(&number.to_le_bytes());
+    out
+}
+
+/// The same row written after fill `number` of its table, if it isn't already.
+pub(crate) fn numbered(bytes: &Arc<Vec<u8>>, number: u32) -> Result<Arc<Vec<u8>>, SqlError> {
+    let mut input = Input(bytes);
+    let xmin = match input.byte()? {
+        _ if number == 0 => return Ok(bytes.clone()),
+        1 => { input.word()?; FROZEN_XID }
+        2 => input.word()?,
+        5 => {
+            let xmin = input.word()?;
+            if input.word()? >= number { return Ok(bytes.clone()); }
+            xmin
+        }
+        _ => return Err(corrupt()),
+    };
+    let mut out = add_numbered(Vec::with_capacity(input.0.len().saturating_add(9)),xmin,number);
+    out.extend_from_slice(input.0);
+    Ok(Arc::new(out))
+}
+
+/// After which fill of its table a row was written, 0 for one that says
+/// nothing. Takes a whole row or the first tuple of a long one.
+pub(crate) fn number(bytes: &[u8]) -> Result<u32, SqlError> {
+    let mut input = Input(crate::spill::start(bytes));
+    match input.byte()? {
+        1 | 2 => Ok(0),
+        5 => { input.word()?; input.word() }
+        _ => Err(corrupt()),
+    }
+}
+
+/// The values of a row, without its head.
+pub(crate) fn values(bytes: &[u8]) -> Result<&[u8], SqlError> {
+    let mut input = Input(bytes);
+    match input.byte()? {
+        1 | 2 => { input.word()?; }
+        5 => { input.long()?; }
+        _ => return Err(corrupt()),
+    }
+    Ok(input.0)
 }
 
 fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
@@ -359,6 +415,7 @@ pub(crate) fn show(bytes: &[u8], shown: &[usize], each: &mut dyn FnMut(usize,Opt
     let count = match start.byte().ok()? {
         1 => start.word().ok()? as usize,
         2 => { start.word().ok()?; usize::MAX }
+        5 => { start.long().ok()?; usize::MAX }
         _ => return None,
     };
     let (mut input,mut at) = (Input(start.0),0usize);
@@ -406,6 +463,7 @@ pub(crate) fn spell(bytes: &[u8], keys: &[usize], columns: &[btree::Column], out
     let count = match start.byte().ok()? {
         1 => start.word().ok()? as usize,
         2 => { start.word().ok()?; usize::MAX }
+        5 => { start.long().ok()?; usize::MAX }
         _ => return None,
     };
     let from = out.len();
@@ -509,6 +567,10 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
         // Each value takes at least a byte, which bounds the count.
         2 => {
             input.word()?;
+            (input.0.len(), true)
+        }
+        5 => {
+            input.long()?;
             (input.0.len(), true)
         }
         _ => return Err(corrupt()),

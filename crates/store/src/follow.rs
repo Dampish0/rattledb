@@ -4,7 +4,8 @@
 //! copied. The caller holds the installer lease, so that no log is repeated
 //! meanwhile, and the store is between two transactions.
 use super::*;
-use crate::leaves::Cursor;
+use crate::fills::{Fills, Over};
+use crate::leaves::{Cursor, Reach};
 use crate::touched::{Repeated, Seen};
 
 /// The pages whose changes are applied together.
@@ -23,6 +24,8 @@ impl First {
     /// Take in what the log has changed since. A relation that it can't tell
     /// of is left out, and has to be read once more.
     pub fn repeat(&mut self, store: &Store, changes: &Repeated) -> Result<(),SqlError> {
+        // Rows that were written after a fill are on pages that are read below.
+        self.filled(store)?;
         for (rel,(file,seen)) in &changes.relations {
             if self.image.files.get(rel) != Some(file) { self.image.forget(*rel); continue; }
             match seen {
@@ -42,11 +45,35 @@ impl First {
         Ok(())
     }
 
+    /// Give the rows what fills have for them that came since. If one doesn't
+    /// match its table is read again. A primary may be in the middle of one,
+    /// and tells `follow`.
+    fn filled(&mut self, store: &Store) -> Result<(),SqlError> {
+        let mut all: Vec<(u32,Fills)> = Vec::new();
+        {
+            let s = store.inner.lock()?;
+            if !s.replica { return Ok(()); }
+            for (phys,kept) in &s.fills {
+                let Some((space,rel)) = s.names.of(*phys) else { return Err(corrupt()); };
+                if space == store.space() && self.image.files.get(&rel) == Some(phys) { all.push((rel,kept.fills.clone())); }
+            }
+        }
+        for (rel,fills) in all {
+            let Some(had) = self.image.rows.get(&rel).map(|r| r.reach()) else { continue; };
+            for fill in fills.iter().filter(|f| f.number > had.last) {
+                if self.image.apply_all(&[(0,Edit::Filled(rel,fill.clone()))],self.budget.limit(),true).is_err() { self.image.forget(rel); break; }
+            }
+        }
+        Ok(())
+    }
+
     /// Leave out the relations that have another file by now, or none.
     pub fn renew(&mut self, store: &Store) -> Result<(),SqlError> {
         let s = store.inner.lock()?;
         for rel in self.image.files.keys() {
-            if s.names.phys(store.space(),rel) != self.image.files.get(&rel).copied() { self.image.forget(rel); }
+            let phys = self.image.files.get(&rel).copied();
+            let known = phys.map_or(true,|p| self.image.rows.get(&rel).map_or(true,|r| r.reach() == Reach::of(&s.fills(p))));
+            if s.names.phys(store.space(),rel) != phys || !known { self.image.forget(rel); }
         }
         Ok(())
     }
@@ -65,7 +92,11 @@ impl First {
     /// Have the rows of these pages, which rise, as they are.
     fn pages(&mut self, store: &Store, rel: u32, file: u32, blocks: &[u32]) -> Result<(),SqlError> {
         let pool = &store.inner.pool;
-        let heap = store.inner.lock()?.heaps.get(&file).ok_or_else(corrupt)?.clone();
+        let (heap,fills) = {
+            let s = store.inner.lock()?;
+            (s.heaps.get(&file).ok_or_else(corrupt)?.clone(),s.fills(file))
+        };
+        let mut over = Over::new(&fills);
         let count = pool.files().num_pages(file)?;
         let (mut gone,mut come) = (Vec::new(),Vec::new());
         {
@@ -76,6 +107,7 @@ impl First {
                 let found = if block < count { read(pool,file,block)? } else { Vec::new() };
                 for (tid,mut row,long) in found {
                     if long { row = crate::spill::get(&heap,tid)?.ok_or_else(corrupt)?; }
+                    if let Some(made) = over.row(tid,&row)? { row = made; }
                     while before.as_ref().map_or(false,|e| e.0 < tid) {
                         if let Some(e) = before { gone.push((0,Edit::Row(rel,Some(e.0),None))); }
                         before = within(&mut old,block)?;

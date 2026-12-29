@@ -143,6 +143,8 @@ impl Txn {
         ends: &mut BTreeMap<u32, u32>, filled: &mut BTreeSet<u32>, left: &mut usize) -> Result<Option<Load>, SqlError> {
         let Some(Change::Row(rel, ..)) = log.first() else { return Ok(None); };
         let rel = *rel;
+        // The number of its fill isn't known in the store yet.
+        if self.private.filled.contains(&rel) { return Ok(None); }
         let size = log.iter().fold(0usize, |n, c| if let Change::Row(_, _, _, Some(b)) = c { n.saturating_add(b.len()) } else { n });
         let Some(rest) = left.checked_sub(size) else { return Ok(None); };
         let (phys, first) = if let Place::New(phys) = place { (phys, ends.get(&phys).copied().unwrap_or(0)) } else {
@@ -155,11 +157,12 @@ impl Txn {
             match ends.get(&phys) { Some(n) => (phys, *n), None => match tail(&db.inner, phys, &table, size)? { Some(n) => (phys, n), None => return Ok(None) } }
         };
         let xmin = self.row_xid()?;
+        let number = db.inner.lock()?.last_fill(phys);
         let (mut names, mut rows) = (Vec::new(), Vec::new());
         for change in log {
             let Change::Row(_, name, _, Some(bytes)) = change else { continue; };
             names.push(*name);
-            rows.push(if self.private.kept.contains(&rel) { bytes.clone() } else { codec::restamp(bytes, xmin)? });
+            rows.push(codec::numbered(&if self.private.kept.contains(&rel) { bytes.clone() } else { codec::restamp(bytes, xmin)? }, number)?);
         }
         let refs: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
         let mut work: Vec<(u32, Part<'_>)> = Vec::new();

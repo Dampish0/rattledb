@@ -396,7 +396,8 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
   counts rows only for the whole statement. It shows [joins](explain.md#joins) as
   they run, which is not always PostgreSQL's way.
 - An UPDATE that gives a column the same value in all rows right after ADD
-  COLUMN [writes no rows](dml.md#the-same-value-in-a-new-column): `ctid` stays, `pg_locks`
+  COLUMN [writes no rows](dml.md#the-same-value-in-a-new-column), nor does one that gives
+  [every row a new value](dml.md#new-values-for-a-whole-column): `ctid` stays, `pg_locks`
   shows ExclusiveLock on the table until it commits, and a repeatable read
   transaction that began before it and then writes the table, or inserts rows that
   refer to it, gets 40001.

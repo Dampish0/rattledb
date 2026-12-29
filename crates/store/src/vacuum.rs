@@ -212,7 +212,11 @@ impl Txn {
         let mut s = db.lock()?;
         // Rows move in the order of their addresses and each takes a later
         // address than the one before, so index entries keep their order.
-        let old = heap(&s, self.resolve(&s, rel)?)?;
+        let phys = self.resolve(&s, rel)?;
+        let old = heap(&s, phys)?;
+        // They go with the old file, so the rows get what these have for them.
+        let fills = s.fills(phys);
+        let mut over = crate::fills::Over::new(&fills);
         let (_, target) = self.replace_file(&db, &mut s, rel)?;
         // The published image names rows by address. Dropping the relation
         // from it makes the commit read the new files.
@@ -221,6 +225,8 @@ impl Txn {
         let mut moved = BTreeMap::new();
         spill::scan(&old, |tid, row| {
             check()?;
+            let made = over.row(tid, row)?;
+            let row = made.as_deref().unwrap_or(row);
             let first = spill::pack(row, |part| packer.insert(&db, &mut s, part))?;
             moved.insert(tid, packer.insert(&db, &mut s, &first)?);
             Ok(())

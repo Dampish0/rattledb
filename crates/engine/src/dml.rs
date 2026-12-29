@@ -579,6 +579,7 @@ impl Engine {
                     events.fill(self,fill)?;
                     return events.finish(self);
                 }
+                if events.arrays(self,table,filter.as_ref(),values)? { return events.finish(self); }
             }
             let checks = if tables.len() == 1 && plan.spacious() { events.renews(self,table,filter.as_ref(),values)? } else { None };
             if let Some((checks,values)) = checks {

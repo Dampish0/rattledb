@@ -15,6 +15,7 @@ import random
 import shutil
 import sys
 import tempfile
+import threading
 import time
 
 import reopen
@@ -197,8 +198,10 @@ def cut(folder, kills):
     shown = "select md5(string_agg(concat(id, n, x), ',' order by id)), count(*) from large"
     kept = done = 0
 
-    def alter(sql, seconds):
+    def alter(sql, seconds, connected=None):
         with server.connect() as conn:
+            if connected:
+                connected.set()
             began = time.time()
             try:
                 ask(conn, sql)
@@ -220,7 +223,10 @@ def cut(folder, kills):
             # Undone, it says how long the change takes.
             assert alter(f"begin; {sql}; rollback", took)
             with ThreadPoolExecutor(1) as pool:
-                job = pool.submit(alter, sql, [])
+                connected = threading.Event()
+                job = pool.submit(alter, sql, [], connected)
+                # On a busy PC that can take longer than the ALTER TABLE.
+                assert connected.wait(60), "no connection"
                 time.sleep(took[-1] * random.uniform(0, 4))
                 server.stop()
                 answered = job.result()
