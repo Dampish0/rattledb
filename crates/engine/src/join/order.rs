@@ -126,8 +126,9 @@ impl Side {
             let used = key.iter().take_while(|i| columns.contains(i) || self.fixed.contains(i)).count();
             let led = key.get(..used).unwrap_or_default();
             if !led.iter().any(|i| columns.contains(i)) { continue; }
-            // One that knows only a part of the columns finds other rows too.
-            let read = if columns.iter().all(|i| led.contains(i)) || self.one(led) { found }
+            // One that knows only a part of the columns, or not all that have
+            // a fixed value, finds other rows too.
+            let read = if columns.iter().chain(&self.fixed).all(|i| led.contains(i)) || self.one(led) { found }
                 else { found.max(self.alike(n,used).unwrap_or(self.rows.sqrt())) };
             if least.map_or(true,|n| read < n) { least = Some(read); }
         }
@@ -242,7 +243,7 @@ fn narrowed(engine: &Execution, input: &Input, side: &mut Side, own: &[&Bound]) 
         kept *= side.share(t);
         if side.told(t).is_none() { rest *= side.share(t); }
     }
-    if let (Source::Table(id,_,_,only),true) = (&input.first,side.rows >= MANY as f64) {
+    if let (Source::Table(id,_,_,only),true) = (&input.first,side.rows >= SOME) {
         let table = engine.engine.input_table(*id)?;
         let places: Vec<usize> = (0..side.start.saturating_add(side.width)).map(|i| i.saturating_sub(side.start)).collect();
         let terms: Vec<Bound> = own.iter().filter_map(|t| { let mut t = (*t).clone(); relocate(&mut t,&places).then_some(t) }).collect();
@@ -256,7 +257,7 @@ fn narrowed(engine: &Execution, input: &Input, side: &mut Side, own: &[&Bound]) 
             kept = own.iter().enumerate().filter(|(i,_)| !path.used.contains(i)).fold(n,|n,(_,t)| n * side.share(t).max(0.05));
             side.read = side.rows.min(n * FOUND);
             side.threads = 1.0;
-        } else if side.rows >= parallel::LARGE as f64 {
+        } else {
             let told: Vec<bool> = own.iter().map(|t| side.told(t).is_some()).collect();
             if let Some((all,among)) = samples::share(engine,table,&terms,&told)? {
                 // A part that no row of the sample is in is smaller than one of them.
@@ -302,6 +303,10 @@ const NEXT: f64 = 5.0;
 /// One in how many rows of a table the entries of an index are counted for at
 /// most, to know how many rows a condition leaves.
 const COUNTED: usize = 32;
+
+/// From how many rows on it matters how many of them a condition leaves. The
+/// large table that this is about may have hundreds of rows for each.
+const SOME: f64 = 256.0;
 
 /// From how many rows on a hash table is so large that each look at it waits
 /// for the memory.
@@ -530,6 +535,19 @@ mod tests {
         assert!(cheapest(&sides,&links) == [1,0]);
         let way = sides.get(1).map(Way::from).and_then(|way| way.with(&sides,&links,&[1],0));
         assert!(way.map_or(false,|way| way.rows <= 7.0 && way.cost < 500.0));
+    }
+
+    /// The appointments of one patient with their doctors and clinics. The
+    /// index by clinic finds those of all patients.
+    #[test]
+    fn an_index_without_the_fixed_column_finds_all_rows() {
+        let visits = with_keys(Side { read: 450.0 * FOUND,among: 450.0,fixed: vec![1],..side(480_000.0,450.0,1.0) },&[&[0],&[1],&[2],&[3]]);
+        let visits = Side { repeats: vec![vec![1.0],vec![40.0],vec![530.0],vec![4_000.0]],..visits };
+        assert!(visits.seek(&[3],4.0) == Some(4_000.0));
+        assert!(visits.seek(&[0],1.0) == Some(1.0));
+        let sides = [visits,with_keys(side(900.0,900.0,1.0),&[&[0]]),with_keys(side(120.0,120.0,1.0),&[&[0]])];
+        let links = [link(0,2,1,0),link(0,3,2,0)];
+        assert!(cheapest(&sides,&links).first() == Some(&0));
     }
 
     #[test]

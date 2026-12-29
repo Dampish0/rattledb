@@ -188,6 +188,27 @@ fn common_values_read_the_table() {
     assert!(e.close().is_ok());
 }
 
+/// The rows of one patient are few, and only one index knows that. Those by
+/// clinic and by doctor would find the rows of all patients.
+#[test]
+fn an_index_finds_more_than_the_filter_keeps() {
+    let mut e = database("an_index_finds_more_than_the_filter_keeps");
+    run(&mut e, "CREATE TABLE clinic(id int PRIMARY KEY, name text); CREATE TABLE doctor(id int PRIMARY KEY, name text, town int);
+        CREATE TABLE visit(id int PRIMARY KEY, patient int, doctor int, clinic int, made int, state text);
+        INSERT INTO clinic SELECT i,'c'||i FROM generate_series(1,120) i; INSERT INTO doctor SELECT i,'d'||i,i%100 FROM generate_series(1,900) i;
+        INSERT INTO visit SELECT i,CASE WHEN i%100=0 THEN 7 ELSE i%4000 END,i*7%900+1,i*11%120+1,i,CASE i%3 WHEN 0 THEN 'booked' ELSE 'done' END FROM generate_series(1,40000) i;
+        CREATE INDEX visit_patient ON visit(patient); CREATE INDEX visit_doctor ON visit(doctor,made); CREATE INDEX visit_clinic ON visit(clinic,made)");
+    let plan = lines(&mut e, "EXPLAIN SELECT visit.id, doctor.name, clinic.name FROM visit JOIN doctor ON visit.doctor = doctor.id JOIN clinic ON visit.clinic = clinic.id
+        WHERE visit.patient = 7 ORDER BY visit.made DESC, visit.id DESC");
+    assert!(plan.contains("Index Cond: (patient = 7)") && !plan.contains("visit_clinic") && !plan.contains("visit_doctor"), "{}", plan);
+    // One doctor in a hundred: their visits are far fewer than half of all.
+    run(&mut e, "CREATE INDEX visit_state ON visit(state)");
+    let plan = lines(&mut e, "EXPLAIN SELECT count(*) FROM visit JOIN doctor ON visit.doctor = doctor.id JOIN clinic ON visit.clinic = clinic.id
+        WHERE visit.state = 'booked' AND doctor.town = 5");
+    assert!(plan.contains("visit_doctor") && !plan.contains("visit_state"), "{}", plan);
+    assert!(e.close().is_ok());
+}
+
 /// A server that has just started, or whose database is larger than the memory
 /// for its images, has to estimate how large a table is. These statements run
 /// without an image. The plans are those that the exact number gives.
