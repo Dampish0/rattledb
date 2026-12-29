@@ -4,6 +4,16 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## [0.7.1-alpha] - 2026-12-29
+
+### Changed
+
+- A full-text search, or another condition that a GIN or GiST index serves, begins with that index also in a join, if it finds few rows. Before, a query such as "the messages with this word, with their channel and author" tested the text of every row that the join gave.
+- A condition that a GIN or GiST index serves is also preferred to a B-tree index that has the order of `ORDER BY ... LIMIT`, if few rows match.
+- A join that looks up its rows by an index goes over to one read of the table sooner, if the keys turn out to have many rows each and the query needs all of them.
+
+The formats on disk are those of 0.7.0.
+
 ## [0.7.0-alpha] - 2026-12-29
 
 ### Added
@@ -320,6 +330,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 
 The first public release: the PostgreSQL 17 protocol, transactions with crash recovery, B-tree, hash, GIN and GiST indexes, streaming replication, point-in-time recovery, roles, row-level security and PL/pgSQL.
 
+[0.7.1-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.7.1-alpha
 [0.7.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.7.0-alpha
 [0.6.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.6.0-alpha
 [0.5.1-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.1-alpha
