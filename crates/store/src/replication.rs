@@ -78,6 +78,7 @@ impl Store {
     /// have logged meanwhile. After a failure only recovery can tell which
     /// of them survive, so nobody may go on.
     pub fn settle(&self, lsn: u64) -> Result<(), SqlError> {
+        let _waiting = self.inner.pool.waits().begin();
         self.inner.wal.flush_to(lsn).map_err(|e| {
             if let Ok(mut s) = self.inner.state.lock() { s.failed = true; }
             self.inner.available.notify_all();
