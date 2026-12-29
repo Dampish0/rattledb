@@ -112,6 +112,8 @@ pub struct Registry {
     parts: Vec<Part>,
     /// Held while a session is let in, so that the limits are exact.
     door: Mutex<()>,
+    /// The server is stopping: nobody is let in any more.
+    closing: AtomicBool,
     /// Each database's lock table, for pg_locks.
     tables: Mutex<Vec<(u32, std::sync::Weak<store::locks::Manager>)>>,
     /// The files that pg_reload_conf() loads again.
@@ -120,7 +122,7 @@ pub struct Registry {
 
 impl Default for Registry {
     fn default() -> Registry {
-        Registry { rounds: Default::default(), parts: (0..PARTS).map(|_| Part::default()).collect(), door: Mutex::default(), tables: Mutex::default(),
+        Registry { rounds: Default::default(), parts: (0..PARTS).map(|_| Part::default()).collect(), door: Mutex::default(), closing: AtomicBool::new(false), tables: Mutex::default(),
             config: std::sync::OnceLock::new() }
     }
 }
@@ -155,6 +157,7 @@ impl Registry {
     pub fn register(&self, mut row: Activity, role: &engine::Admission, database_limit: i32, secret: u32,
         cancel: Arc<AtomicBool>, stopped: Arc<AtomicBool>, socket: std::net::TcpStream) -> Result<(), &'static str> {
         let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closing.load(Ordering::Acquire) { return Err("closing"); }
         let client = row.backend == "client backend";
         if self.registered(row.pid) || (!role.admin && role.limit >= 0 && client
             && self.number(|b| b.row.role == role.oid && b.row.backend == "client backend") >= role.limit as usize) {
@@ -175,6 +178,29 @@ impl Registry {
     fn registered(&self, pid: u32) -> bool { self.live(pid).map_or(false, |live| live.contains_key(&pid)) }
 
     pub fn remove(&self, pid: u32) { if let Some(mut live) = self.live(pid) { live.remove(&pid); } }
+
+    /// End all sessions of clients, as pg_terminate_backend() does, let nobody
+    /// in any more, and wait until they are gone, but not longer than `most`.
+    /// Standbys stay connected: they still get the end of the log.
+    pub fn dismiss(&self, most: Duration) {
+        {
+            let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
+            self.closing.store(true, Ordering::Release);
+        }
+        let mut pids = Vec::new();
+        for part in &self.parts {
+            for (pid, b) in part.live.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if b.row.backend == "client backend" { pids.push(*pid); }
+            }
+        }
+        for pid in pids {
+            if let Err(e) = self.signal(pid, true, 0, &|_, _| true) { eprintln!("rattled: session {} not ended: {}", pid, e.message); }
+        }
+        let start = Instant::now();
+        while self.number(|b| b.row.backend == "client backend") > 0 && start.elapsed() < most {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     pub fn cancel(&self, pid: u32, key: u32) {
         let mut known = false;

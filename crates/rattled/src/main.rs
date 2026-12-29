@@ -317,6 +317,7 @@ fn main() {
     let door_file = Arc::clone(&local);
     let reload = Arc::clone(&config);
     let shutdown = Arc::clone(&engine);
+    let present = Arc::clone(&sessions);
     if let Err(e) = thread::Builder::new().spawn(move || {
         loop {
             match signals.wait() {
@@ -330,6 +331,8 @@ fn main() {
                 Err(e) => { eprintln!("rattled: signal wait failed: {}", e); break; }
             }
         }
+        // A statement or an open transaction would keep the checkpoint waiting.
+        present.dismiss(std::time::Duration::from_secs(5));
         let closed = shutdown.close();
         if let Some(local) = door_file.get() { local.close(); }
         match closed {
@@ -700,6 +703,7 @@ fn serve(socket: &mut Arc<TcpStream>, login: Login, control: std::net::TcpStream
     match sessions.register(row, &role, database_limit, secret, flag.clone(), stopped.clone(), control) {
         Ok(()) => {}
         Err("database") => return fatal(stream,"53300",&format!("too many connections for database \"{}\"",database)),
+        Err("closing") => return fatal(stream,"57P03","the database system is shutting down"),
         Err(_) => return fatal(stream,"53300",&format!("too many connections for role \"{}\"",user)),
     }
     // Asked once: a promotion between the greeting and the session's
@@ -720,12 +724,13 @@ fn serve(socket: &mut Arc<TcpStream>, login: Login, control: std::net::TcpStream
             let space = space.ok_or_else(||io::Error::from(io::ErrorKind::Other))?;
             protocol::messages(socket, engine, space, flag, admin, settings, database, pid, sessions, stopped.clone())
         });
+    // The entry goes last: a server that stops waits for it, and the client is
+    // to learn why its session ends.
+    let result = match Arc::get_mut(socket) {
+        Some(stream) if stopped.load(Ordering::Acquire) => fatal(stream, "57P01", "terminating connection due to administrator command"),
+        _ => result,
+    };
     sessions.remove(pid);
-    if stopped.load(Ordering::Acquire) {
-        if let Some(stream) = Arc::get_mut(socket) {
-            return fatal(stream, "57P01", "terminating connection due to administrator command");
-        }
-    }
     result
 }
 

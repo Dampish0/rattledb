@@ -73,7 +73,7 @@ local   all       all    peer
 
 | Signal | Effect |
 |---|---|
-| SIGTERM, SIGINT | Checkpoint, then exit with `rattled: clean shutdown` |
+| SIGTERM, SIGINT | Let nobody in any more (57P03), end all sessions (57P01), which rolls back their open transactions, checkpoint, then exit with `rattled: clean shutdown`. That is PostgreSQL's fast shutdown; there is none that waits until clients leave |
 | SIGHUP | Load the TLS certificate and key, the access rules and the users file again; established sessions stay as they are |
 | SIGUSR1 | Promote a standby |
 
