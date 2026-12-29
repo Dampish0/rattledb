@@ -194,6 +194,37 @@ fn a_large_share_gets_new_files() {
     }
 }
 
+/// Rows that go from a small table and, in the same statement, from one that
+/// gets a new file for it: that file hasn't its rows any more.
+#[test]
+fn removals_of_several_tables() {
+    for order in ["small first", "large first", "small twice"] {
+        let dir = scratch(&format!("relaid_several_{}", order.replace(' ', "_")));
+        let case = Case::new(&dir);
+        let mut tx = ok(case.db.begin());
+        let small = ok(tx.create_relation());
+        ok(tx.catalog_put(small, b"small"));
+        let tids: Vec<Tid> = (0..2000).map(|n| ok(tx.insert(small, &row(n, 40)))).collect();
+        ok(tx.commit());
+        let root = case.root();
+        let before = case.stored();
+        let mut tx = case.start(&root);
+        let few = |tx: &mut Txn, from: usize| for tid in tids.iter().skip(from).take(50) { ok(tx.delete(small, *tid)); };
+        if order != "large first" { few(&mut tx, 100); }
+        for (tid, row) in &before.0 { if number(row) % 3 != 0 { case.remove(&mut tx, *tid, number(row)); } }
+        if order != "small first" { few(&mut tx, 300); }
+        tx.prebuild(&case.db, 2);
+        let file = case.file();
+        case.commit(&root, &mut tx);
+        assert!(case.file() != file);
+        let left = case.stored();
+        assert!(left.0.len() == before.0.len() / 3 && left.0.iter().all(|r| number(&r.1) % 3 == 0));
+        let mut tx = ok(case.db.begin());
+        assert!(ok(tx.scan(small)).len() == 2000 - if order == "small twice" { 100 } else { 50 });
+        ok(tx.commit());
+    }
+}
+
 /// What others commit in between may take the place that a row was to have.
 /// The files are made again then, or done without.
 #[test]

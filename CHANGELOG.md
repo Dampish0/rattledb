@@ -9,6 +9,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 ### Fixed
 
 - `UPDATE ... FROM` and `DELETE ... USING` could skip rows that they should have changed. It happened in 0.7.0 only, if an index of the target begins with the column that is joined, and the target's own conditions leave fewer rows than that index has for the joined values, as in `DELETE FROM m USING g WHERE g.id = m.room AND m.id < 26`. **If you use 0.7.0, upgrade.** The data files are the same.
+- `COMMIT` could fail with `XX001` or `02000` after a `DELETE` that took rows from several tables at once: from partitions, or by `ON DELETE CASCADE`. It happened in 0.6.0 and 0.7.0, if one of the tables lost an eighth of its rows or more, and at least 1,000, and another one before it lost less. The transaction was undone, but in most cases the server then refused all statements until it was started again.
 
 ### Changed
 

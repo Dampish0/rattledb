@@ -17,7 +17,8 @@ const TOGETHER: usize = 16_384;
 
 /// How many removed rows, with their pairs, follow each other from `n` on and
 /// before `until`, and where they end. What is removed can go in any order.
-pub(crate) fn removals_at(log: &[Change], edits: &[(CommandId, Edit)], n: usize, until: usize) -> (usize, usize) {
+/// The tables `laid` have new files already, without what is removed of them.
+pub(crate) fn removals_at(log: &[Change], edits: &[(CommandId, Edit)], laid: &[u32], n: usize, until: usize) -> (usize, usize) {
     let next = n.saturating_add(1);
     let Some((command, _)) = edits.get(n) else { return (0, next); };
     let mut rows = 0usize;
@@ -26,8 +27,8 @@ pub(crate) fn removals_at(log: &[Change], edits: &[(CommandId, Edit)], n: usize,
         let (Some(change), Some((c, _))) = (log.get(end), edits.get(end)) else { break; };
         if c != command { break; }
         match change {
-            Change::Row(_, _, false, None) => rows = rows.saturating_add(1),
-            Change::Pair(_, _, _, _, false) => {}
+            Change::Row(rel, _, false, None) if !laid.contains(rel) => rows = rows.saturating_add(1),
+            Change::Pair(rel, _, _, _, false) if !laid.contains(rel) => {}
             _ => break,
         }
         end = end.saturating_add(1);

@@ -1385,7 +1385,7 @@ impl Txn {
                     n = end;
                     continue;
                 }
-                let (gone,last) = crate::removals::removals_at(log,edits,n,until);
+                let (gone,last) = crate::removals::removals_at(log,edits,&laid,n,until);
                 if gone >= crate::run::RUN {
                     let part = (log.get(n..last).ok_or_else(corrupt)?,edits.get(n..last).ok_or_else(corrupt)?);
                     writer.apply_removals(&moved,part.0,part.1)?;
