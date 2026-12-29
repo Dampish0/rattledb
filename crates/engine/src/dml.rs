@@ -593,19 +593,25 @@ impl Engine {
                 }
                 if events.arrays(self,table,filter.as_ref(),values)? { return events.finish(self); }
             }
-            let checks = if tables.len() == 1 && plan.spacious() { events.renews(self,table,filter.as_ref(),values)? } else { None };
-            if let Some((checks,values)) = checks {
+            let checks = if tables.len() == 1 && plan.spacious() { events.rekeys(self,table,filter.as_ref(),values)? } else { None };
+            if let Some((checks,values,turns)) = checks {
                 self.finding(|| plan.settle(&execution,table))?;
                 if plan.whole() {
-                    let mut renewal = trigger::Renewal::of(&events,table,filter.as_ref(),&values,&checks);
-                    if matches!(sources.as_slice(),[s] if s.is_empty()) { renewal.leave(&mut plan)?; }
-                    let found = self.finding(|| {
-                        let packed = renewal.find(&execution,&plan,(&lookup,&sources))?;
-                        renewal.lock(&execution,packed,(&lookup,&sources))
-                    })?;
-                    self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
-                    events.renew(self,found)?;
-                    return events.finish(self);
+                    let wanted = plan.wanted.clone();
+                    let mut renewal = trigger::Renewal::of(&events,table,filter.as_ref(),&values,&checks).turning(&turns,mode);
+                    let alone = matches!(sources.as_slice(),[s] if s.is_empty());
+                    if alone { renewal.leave(&mut plan)?; }
+                    let ready = if renewal.few(self,&plan)? { None } else { self.finding(|| renewal.ready(&execution,&plan,(&lookup,&sources)))? };
+                    plan.wanted = wanted;
+                    match ready {
+                        Some(trigger::Locked::Few(tids)) => if alone { plan.found(tids); },
+                        Some(ready) => {
+                            self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
+                            events.turn(self,ready,&turns)?;
+                            return events.finish(self);
+                        }
+                        None => {}
+                    }
                 }
             }
         }

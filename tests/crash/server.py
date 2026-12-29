@@ -1486,6 +1486,71 @@ def killed_deletes(root, rounds=10):
     print(f"{rounds} kills during long DELETEs passed, {keeps} were kept")
 
 
+def killed_updates(root, rounds=15):
+    """Kill during an UPDATE that gives all rows, a tenth of them or a few other keys, and at its
+    commit, on both paths, and after PREPARE TRANSACTION for it. `b` has an index, `a` a unique one."""
+    rows = 120000
+    small = {"RATTLEDB_SNAPSHOT_BYTES": "100000000", "RATTLEDB_SNAPSHOT_CHECK": "1"}
+    settings = {"buffers": "3000", "options": ("--max-prepared-transactions", "4")}
+    change = "update {} set a = a + 1000000, b = b + 7, c = c || '{}' where a %% %d = 1 %% %d"
+    look = "select count(*), sum(a), sum(b), sum(length(c)) from {}"
+    root.mkdir()
+
+    def verify(c, expected):
+        assert query(c, look.format("t")).rows == expected
+        query(c, "set enable_seqscan = off")
+        for column in "ab":
+            assert query(c, look.format("t") + f" where {column} >= 0").rows == expected
+        moved = query(c, "select count(*) from t where a in (77761, 1077761)").rows
+        assert moved == [["1"]], moved
+        query(c, "reset enable_seqscan")
+
+    keeps = 0
+    for r in range(rounds):
+        at, prepared, share = root / f"r{r}", r % 5 == 4, (1, 10, 40)[r % 3]
+        env, more = small if r % 2 else {}, "y" * 120 if r % 4 > 1 else ""
+        update = (change % (share, share)).format("{}", more)
+        at.mkdir()
+        with server(at, env=env, **settings) as proc, connect(120) as c:
+            for name in ("u", "t"):
+                query(c, f"create table {name}(a int primary key, b int, c text)")
+                query(c, f"insert into {name} select g, g * 7919::bigint % 120011, repeat('x', g % 90) from generate_series(1, {rows}) g")
+                query(c, f"create index on {name}(b)")
+            before = query(c, look.format("t")).rows
+            started = time.monotonic()
+            query(c, update.format("u"))
+            wait = time.monotonic() - started
+            after = query(c, look.format("u")).rows
+            if prepared:
+                query(c, "begin", "T")
+                query(c, update.format("t"), "T")
+                query(c, "prepare transaction 'long'")
+            else:
+                c._send(b"Q", update.format("t").encode() + b"\0")
+                time.sleep(random.uniform(0, wait) if r % 3 else wait * random.uniform(.7, 1.5))
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+            done = not prepared and bool(received_tag(c))
+        with server(at, env=env, **settings), connect(120) as c:
+            assert query(c, look.format("u")).rows == after
+            if prepared:
+                verify(c, before)
+                query(c, "set lock_timeout = 200")
+                error(c, "delete from t where a = 77761", "55P03")
+                error(c, "insert into t values (1077761, 1)", "55P03")
+                query(c, ("commit" if r % 2 else "rollback") + " prepared 'long'")
+                verify(c, after if r % 2 else before)
+                continue
+            seen = query(c, look.format("t")).rows
+            assert seen in (before, after) and (seen == after or not done), seen
+            keeps += seen == after
+            verify(c, seen)
+            query(c, "update t set b = b - 1")
+            verify(c, query(c, look.format("t")).rows)
+        shutil.rmtree(at)
+    print(f"{rounds} kills during long UPDATEs passed, {keeps} were kept")
+
+
 def killed_inserts(root, rounds=10):
     """Kill during an INSERT ... SELECT of many rows into a table with indexes and at its
     commit, on both paths, into an empty table and behind rows that are there, and after
@@ -1879,6 +1944,9 @@ def long_upserts(root, rounds=4):
                 th.start()
             for first in (rows // 2, rows // 4):
                 assert query(c, upsert.format(first, first + rows - 1)).tag == f"INSERT 0 {rows}"
+                # Rows with other keys, whose changes don't count here.
+                for share in (1, 10):
+                    query(c, f"update t set a = a + 1009 where id % {share} = 0")
             stop.set()
             for th in threads:
                 th.join(120)
@@ -2232,6 +2300,7 @@ if __name__ == "__main__":
             prepared_copies(root / "prepared")
             killed_deletes(root / "deletes")
             killed_inserts(root / "inserts")
+            killed_updates(root / "updates")
             long_loads(root / "long")
         elif mode == "serial":
             serials(root, int(sys.argv[2]) if len(sys.argv) > 2 else 5)

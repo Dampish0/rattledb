@@ -25,7 +25,7 @@ pub(crate) struct Marks {
 
 impl Marks {
     /// `tids` are in rising order.
-    fn of(tids: &[Tid]) -> Result<Marks, SqlError> {
+    pub(crate) fn of(tids: &[Tid]) -> Result<Marks, SqlError> {
         let pages = tids.last().map_or(0, |t| t.0 as usize).saturating_add(2);
         let mut marks = Marks { starts: Vec::with_capacity(pages), words: Vec::new() };
         let mut rest = tids;
@@ -107,22 +107,49 @@ impl Erasure {
         Ok(all)
     }
 
+    /// The entries of the rows in an index, in its order.
+    pub(crate) fn entries_in(&self, index: u32) -> Result<Vec<(crate::bytes::Key, Tid)>, SqlError> {
+        let mut all = Vec::with_capacity(self.count());
+        self.before.entries(index).ok_or_else(corrupt)?.scan(|(pair, _)| {
+            if self.has(pair.1) { all.push(pair.clone()); }
+            Ok(true)
+        })?;
+        Ok(all)
+    }
+
+    /// How the first of its indexes orders keys.
+    pub(crate) fn spec_of_first(&self) -> Result<Arc<btree::Spec>, SqlError> {
+        self.keys.first().and_then(|k| self.before.spec_held(k.0)).ok_or_else(corrupt)
+    }
+
     /// `visit` gets each row with its keys, in the order of the addresses.
-    fn each(&self, visit: &mut dyn FnMut(Tid, KeysOf) -> Result<(), SqlError>) -> Result<(), SqlError> {
+    pub(crate) fn each(&self, visit: &mut dyn FnMut(Tid, KeysOf) -> Result<(), SqlError>) -> Result<(), SqlError> {
         let mut keep = vec![false; self.keys.iter().flat_map(|k| &k.1).map(|c| c.0).max().map_or(0, |n| n.saturating_add(1))];
         for (column, _) in self.keys.iter().flat_map(|k| &k.1) { if let Some(k) = keep.get_mut(*column) { *k = true; } }
-        self.before.pages(self.rel).ok_or_else(corrupt)?.scan(|(tid, (_, _, bytes))| {
-            if !self.has(*tid) { return Ok(true); }
-            let mut all = Vec::with_capacity(self.keys.len());
-            if !self.keys.is_empty() {
-                let row = codec::decode_wanted(bytes.as_slice(), &keep)?;
-                for (index, columns) in &self.keys {
-                    all.push((*index, columns.iter().map(|(n, missing)| row.get(*n).unwrap_or(missing).clone()).collect()));
-                }
+        let pages = self.before.pages(self.rel).ok_or_else(corrupt)?;
+        if self.count().saturating_mul(crate::turns::SHARE) < pages.count() {
+            let mut finder = pages.finder();
+            for tid in &self.tids {
+                let row = finder.seek(tid)?.ok_or_else(corrupt)?;
+                visit(*tid, self.keys_of(row.1.2.as_slice(), &keep)?)?;
             }
-            visit(*tid, all)?;
+            return Ok(());
+        }
+        pages.scan(|(tid, (_, _, bytes))| {
+            if self.has(*tid) { visit(*tid, self.keys_of(bytes.as_slice(), &keep)?)?; }
             Ok(true)
         })
+    }
+
+    /// The keys of a stored row, of which these columns are needed.
+    fn keys_of(&self, row: &[u8], keep: &[bool]) -> Result<KeysOf, SqlError> {
+        let mut all = Vec::with_capacity(self.keys.len());
+        if self.keys.is_empty() { return Ok(all); }
+        let row = codec::decode_wanted(row, keep)?;
+        for (index, columns) in &self.keys {
+            all.push((*index, columns.iter().map(|(n, missing)| row.get(*n).unwrap_or(missing).clone()).collect()));
+        }
+        Ok(all)
     }
 
     /// The same as a change of each row and of each entry.
@@ -159,7 +186,21 @@ impl Erasure {
         for share in done { all.push(share?); }
         Ok(all)
     }
+
+    /// What is left of one index.
+    pub(crate) fn thin_pairs(&self, pairs: &Pages<PairEntry>, home: &Home) -> Result<Vec<Thinned<PairEntry>>, SqlError> {
+        let of = self.helpers.saturating_add(1);
+        let work: Vec<usize> = (0..of).collect();
+        let mut all = Vec::with_capacity(of);
+        let jobs: Vec<Thinning<'_>> = work.into_iter().map(|part| Thinning { pairs, marks: &self.marks, part, of, home }).collect();
+        for share in crate::run::divided(self.helpers, 1, 0, &jobs, thinned) { all.push(share?); }
+        Ok(all)
+    }
 }
+
+struct Thinning<'a> { pairs: &'a Pages<PairEntry>, marks: &'a Marks, part: usize, of: usize, home: &'a Home }
+
+fn thinned(_: u32, job: &Thinning<'_>) -> Result<Thinned<PairEntry>, SqlError> { job.pairs.thinned(job.marks, job.part, job.of, job.home) }
 
 /// How often a claim starts anew with fewer rows, when others have some.
 const TRIES: usize = 8;

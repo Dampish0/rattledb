@@ -13,6 +13,7 @@
 //! lease (`prebuilt.rs`). Both rise alike, so the pairs keep their order.
 use super::*;
 use crate::bytes::Bytes;
+use crate::erasures::Marks;
 use crate::held::merged;
 use crate::leaves::{cut, Cut, Fresh, PairEntry, RowEntry};
 use crate::locks::{Claim, Scope};
@@ -82,12 +83,14 @@ pub(crate) struct BulkKeys {
     pub index: u32,
     pub columns: Arc<Vec<usize>>,
     pub spec: Spec,
-    clash: (bool, bool),
+    pub(crate) clash: (bool, bool),
     /// As undo records have them, but for the index's file and the addresses.
     parts: Vec<Part>,
     leaves: Vec<Cut<PairEntry>>,
     /// By the place of the row, as in `Run`.
     nulls: Vec<bool>,
+    /// The same by address, for rows that have one.
+    voids: Option<Marks>,
 }
 
 /// The first bytes of a pair, which nearly always decide.
@@ -98,13 +101,13 @@ fn head(pair: &[u8]) -> u64 {
 }
 
 /// The address at the end of a pair.
-fn address(pair: &[u8]) -> Result<Tid, SqlError> {
+pub(crate) fn address(pair: &[u8]) -> Result<Tid, SqlError> {
     let [a, b, c, d, e, f] = *pair.last_chunk::<6>().ok_or_else(corrupt)?;
     Ok((u32::from_be_bytes([a, b, c, d]), u16::from_be_bytes([e, f])))
 }
 
 /// `pairs` in the order of the index.
-fn arranged(pairs: &Part) -> Result<Part, SqlError> {
+pub(crate) fn arranged(pairs: &Part) -> Result<Part, SqlError> {
     let strip = pairs.strip();
     let mut all: Vec<(u64, &[u8])> = Vec::with_capacity(strip.len());
     for n in 0..strip.len() {
@@ -119,6 +122,21 @@ fn arranged(pairs: &Part) -> Result<Part, SqlError> {
         made.undo.extend_from_slice(pair);
     }
     Ok(made)
+}
+
+/// Add the pair of a row to those of an index.
+pub(crate) fn pair_onto(pairs: &mut Part, spec: &Spec, key: &[Value], tid: Tid) -> Result<(), SqlError> {
+    let from = pairs.undo.len();
+    let start = u32::try_from(from).map_err(|_| corrupt())?;
+    pairs.undo.extend_from_slice(&[0; 2]);
+    let mut undo = spec.key_onto(std::mem::take(&mut pairs.undo), key)?;
+    undo.extend_from_slice(&tid.0.to_be_bytes());
+    undo.extend_from_slice(&tid.1.to_be_bytes());
+    let len = undo.len().saturating_sub(from).saturating_sub(2);
+    *undo.get_mut(from..).and_then(|b| b.first_chunk_mut::<2>()).ok_or_else(corrupt)? = u16::try_from(len).map_err(|_| corrupt())?.to_le_bytes();
+    pairs.undo = undo;
+    pairs.starts.push(start);
+    Ok(())
 }
 
 struct Share<'a> { press: &'a Press, at: usize, rows: &'a [NewRow<'a>] }
@@ -153,16 +171,7 @@ impl Press {
                     run.nulls.resize(rows.len(), false);
                     if let Some(null) = run.nulls.get_mut(n) { *null = true; }
                 }
-                let from = run.pairs.undo.len();
-                run.pairs.starts.push(u32::try_from(from).map_err(|_| corrupt())?);
-                run.pairs.undo.extend_from_slice(&[0; 2]);
-                let mut undo = index.spec.key_onto(std::mem::take(&mut run.pairs.undo), &key)?;
-                undo.extend_from_slice(&name.0.to_be_bytes());
-                undo.extend_from_slice(&name.1.to_be_bytes());
-                let len = undo.len().saturating_sub(from).saturating_sub(2);
-                *undo.get_mut(from..).and_then(|b| b.first_chunk_mut::<2>()).ok_or_else(corrupt)? =
-                    u16::try_from(len).map_err(|_| corrupt())?.to_le_bytes();
-                run.pairs.undo = undo;
+                pair_onto(&mut run.pairs, &index.spec, &key, name)?;
             }
         }
         for run in &mut runs { run.pairs = arranged(&run.pairs)?; }
@@ -203,7 +212,7 @@ impl Press {
                 leaves.extend(sorted.leaves);
             }
             let PlainIndex { index, columns, spec, clash } = index;
-            keys.push(BulkKeys { index, columns: Arc::new(columns), spec, clash, parts, leaves, nulls });
+            keys.push(BulkKeys { index, columns: Arc::new(columns), spec, clash, parts, leaves, nulls, voids: None });
         }
         let all = Bulk { rel: self.rel, xmin: self.xmin, first: self.first, count, size, rows: leaves, keys };
         for keys in &all.keys { if !keys.distinct(all.first)? { return Ok(None); } }
@@ -243,7 +252,7 @@ pub(crate) fn joined(log: &[Change], edits: &[(CommandId, Edit)], n: usize, help
             parts.extend(sorted.parts);
             leaves.extend(sorted.leaves);
         }
-        keys.push(BulkKeys { index: one.index, columns: one.columns.clone(), spec: one.spec.clone(), clash: one.clash, parts, leaves, nulls });
+        keys.push(BulkKeys { index: one.index, columns: one.columns.clone(), spec: one.spec.clone(), clash: one.clash, parts, leaves, nulls, voids: None });
     }
     let mut rows = Vec::new();
     for bulk in &all { rows.extend(bulk.rows.iter().cloned()); }
@@ -251,19 +260,29 @@ pub(crate) fn joined(log: &[Change], edits: &[(CommandId, Edit)], n: usize, help
 }
 
 impl BulkKeys {
+    /// New pairs of rows that are there already.
+    pub(crate) fn turned(index: &PlainIndex, parts: Vec<Part>, leaves: Vec<Cut<PairEntry>>, voids: Option<Marks>) -> BulkKeys {
+        BulkKeys { index: index.index, columns: Arc::new(index.columns.clone()), spec: index.spec.clone(), clash: index.clash, parts, leaves, nulls: Vec::new(), voids }
+    }
+
     fn null(&self, first: u32, tid: Tid) -> bool {
+        if let Some(voids) = &self.voids { return voids.has(tid); }
         !self.nulls.is_empty() && self.nulls.get(tid.0.wrapping_sub(first) as usize).copied().unwrap_or(true)
     }
 
     /// The keys that nobody else may have, in rising order.
-    fn alone(&self, first: u32) -> Result<Vec<&[u8]>, SqlError> {
+    fn alone(&self, first: u32) -> Result<Vec<&[u8]>, SqlError> { Ok(self.alone_at(first)?.into_iter().map(|k| k.0).collect()) }
+
+    /// The same with the row of each.
+    pub(crate) fn alone_at(&self, first: u32) -> Result<Vec<(&[u8], Tid)>, SqlError> {
         let mut all = Vec::new();
         if !self.clash.0 { return Ok(all); }
         for part in &self.parts {
             let strip = part.strip();
             for n in 0..strip.len() {
-                if !self.clash.1 && self.null(first, address(strip.pair(n)?)?) { continue; }
-                all.push(strip.key(n)?);
+                let tid = address(strip.pair(n)?)?;
+                if !self.clash.1 && self.null(first, tid) { continue; }
+                all.push((strip.key(n)?, tid));
             }
         }
         Ok(all)
@@ -276,7 +295,7 @@ impl BulkKeys {
         Ok(Some((first.strip().key(0)?, last.key(last.len().saturating_sub(1))?)))
     }
 
-    fn distinct(&self, first: u32) -> Result<bool, SqlError> { Ok(!self.alone(first)?.windows(2).any(|w| matches!(w, [a, b] if a == b))) }
+    pub(crate) fn distinct(&self, first: u32) -> Result<bool, SqlError> { Ok(!self.alone(first)?.windows(2).any(|w| matches!(w, [a, b] if a == b))) }
 
     /// Whether one of the rows has this key.
     fn has(&self, key: &[u8]) -> Result<bool, SqlError> {
@@ -298,8 +317,18 @@ impl BulkKeys {
     /// The pairs for the index in the file `phys`, once it is known where the
     /// rows go: the one with the name `first` to the first of `tids`.
     pub(crate) fn placed(&self, phys: u32, spec: &Spec, helpers: usize, first: u32, tids: &[Tid]) -> Result<Sorted, SqlError> {
+        self.put(phys, spec, helpers, To::Names(first, tids))
+    }
+
+    /// The same for rows of table `rel` that were there before.
+    pub(crate) fn settled(&self, phys: u32, spec: &Spec, helpers: usize, moved: &Moved, rel: u32) -> Result<Sorted, SqlError> {
+        if !moved.any(rel) { return self.put(phys, spec, helpers, To::Same); }
+        self.put(phys, spec, helpers, To::Moved(moved, rel))?.again(phys, spec, &self.columns)
+    }
+
+    fn put(&self, phys: u32, spec: &Spec, helpers: usize, to: To<'_>) -> Result<Sorted, SqlError> {
         let header = crate::index::run(phys, spec, std::iter::empty())?;
-        let work: Vec<Placing<'_>> = self.parts.iter().map(|part| Placing { keys: self, part, header: &header, unique: spec.unique, first, tids }).collect();
+        let work: Vec<Placing<'_>> = self.parts.iter().map(|part| Placing { keys: self, part, header: &header, unique: spec.unique, to }).collect();
         let mut made = Vec::with_capacity(work.len());
         for part in divided(helpers, 1, 0, &work, placed) { made.push(part?); }
         Sorted::of(made)
@@ -317,7 +346,18 @@ impl BulkKeys {
 /// So many leaves get their addresses together.
 const LEAVES: usize = 256;
 
-struct Placing<'a> { keys: &'a BulkKeys, part: &'a Part, header: &'a [u8], unique: bool, first: u32, tids: &'a [Tid] }
+/// Where the rows of some pairs are.
+#[derive(Clone, Copy)]
+enum To<'a> {
+    /// They have names from this one on, and these addresses.
+    Names(u32, &'a [Tid]),
+    /// Where the pairs say.
+    Same,
+    /// There too, but for those of this table that are noted.
+    Moved(&'a Moved, u32),
+}
+
+struct Placing<'a> { keys: &'a BulkKeys, part: &'a Part, header: &'a [u8], unique: bool, to: To<'a> }
 
 /// Some pairs of an index with the undo record that they need.
 pub(crate) type Placed = (Vec<NewPair>, Vec<u8>, KeySource);
@@ -334,12 +374,16 @@ fn placed(_: u32, job: &Placing<'_>) -> Result<Placed, SqlError> {
     for n in 0..strip.len() {
         let pair = strip.pair(n)?;
         let name = address(pair)?;
-        let tid = at(job.first, job.tids, name)?;
+        let (first, tid) = match job.to {
+            To::Names(first, tids) => (first, at(first, tids, name)?),
+            To::Same => (0, name),
+            To::Moved(moved, rel) => (0, moved.find(rel, name).unwrap_or(name)),
+        };
         undo.extend_from_slice(&u16::try_from(pair.len()).map_err(|_| corrupt())?.to_le_bytes());
         undo.extend_from_slice(strip.key(n)?);
         undo.extend_from_slice(&tid.0.to_be_bytes());
         undo.extend_from_slice(&tid.1.to_be_bytes());
-        pairs.push(NewPair::copied(strip.key(n)?, tid, job.unique && !job.keys.null(job.first, name)));
+        pairs.push(NewPair::copied(strip.key(n)?, tid, job.unique && !job.keys.null(first, name)));
     }
     Ok((pairs, undo, KeySource::Rows(job.keys.columns.clone())))
 }
@@ -359,6 +403,9 @@ fn rows_at(_: u32, job: &Hanging<'_, RowEntry>) -> Result<Vec<Cut<RowEntry>>, Sq
 }
 
 impl Bulk {
+    /// Only new pairs, of rows that are there already.
+    pub(crate) fn turned(rel: u32, xmin: u32, keys: Vec<BulkKeys>) -> Bulk { Bulk { rel, xmin, first: 0, count: 0, size: 0, rows: Vec::new(), keys } }
+
     pub fn count(&self) -> usize { self.count }
 
     /// Whether `next` has the rows after the first `count` from here on, for
@@ -461,7 +508,7 @@ impl Txn {
     pub fn waiting_room(&self) -> usize { self.journal.limit / 32 }
 
     /// Whether no index has a key of these rows that it may not have twice.
-    fn bulk_fits(&self, new: &Bulk) -> Result<bool, SqlError> {
+    pub(crate) fn bulk_fits(&self, new: &Bulk) -> Result<bool, SqlError> {
         if !new.keys.iter().any(|k| k.clash.0) { return Ok(true); }
         let latest = self.constraint_view(new.rel)?;
         let view = latest.as_ref().unwrap_or(self);

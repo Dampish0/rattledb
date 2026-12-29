@@ -12,7 +12,7 @@ mod filling;
 mod gather;
 mod removal;
 mod renewal;
-pub(super) use renewal::Renewal;
+pub(super) use renewal::{Locked, Renewal};
 pub(super) use filling::Fill;
 pub(super) use gather::settled;
 pub use gather::ROWS as COPY_ROWS;

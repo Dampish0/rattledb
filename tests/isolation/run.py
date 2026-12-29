@@ -314,6 +314,7 @@ def schedules():
     yield from bulk_updates()
     yield from bulk_deletes()
     yield from bulk_inserts()
+    yield from bulk_rekeys()
     yield from temporaries()
     yield from layers()
     yield from fires()
@@ -1577,6 +1578,59 @@ def bulk_inserts():
             ("r", "@wait " + load(1501, 3000)), ("s", load(1, 1500)), ("s", "rollback"), ("r", "@drain"), ("r", "commit")] + end
     yield "bulk-insert/child", [("w", fill), ("w", "create table iso_new2(k int references iso_new)"), ("r", "begin"), ("r", most),
         ("s", "insert into iso_new2 values(751)"), ("r", "commit"), ("s", "insert into iso_new2 values(751)"), ("w", "drop table iso_new2")] + end
+
+
+def bulk_rekeys():
+    """An UPDATE of many rows that changes keys locks the rows and what they had
+    and get in unique indexes together. Others wait for each as for any other,
+    and it waits for theirs and looks at such a row again."""
+    fill = ("create table iso_new(k int primary key, v int, note text); insert into iso_new select g, g, 'x' from generate_series(1,3000) g; "
+        "create index iso_new_v on iso_new(v)")
+    look = "select count(*),sum(k),sum(v),max(note) from iso_new"
+    near = "select k,v,note from iso_new where v between 748 and 752 or v between 5748 and 5752 or v>=9000 or k between 5750 and 5752 order by k,v"
+    end = [("w", look), ("w", near), ("w", "drop table iso_new")]
+    plain, keys = "update iso_new set v=v+5000 where v<=3000", "update iso_new set k=k+5000 where k<=3000"
+    ones = {"value": "update iso_new set v=v+9000 where k=751", "text": "update iso_new set note='y' where k=751",
+            "key": "update iso_new set k=9000 where k=751", "gone": "delete from iso_new where k=751",
+            "locked": "select k from iso_new where k=751 for update", "shared": "select k from iso_new where k=751 for key share",
+            "again": "delete from iso_new where k=751; insert into iso_new values(751,9000,'z')",
+            "taken": "insert into iso_new values(5751,9000,'z')", "old": "insert into iso_new values(751,9000,'z') on conflict do nothing",
+            "upsert": "insert into iso_new values(751,9000,'z') on conflict(k) do update set v=9000",
+            "many": "update iso_new set v=v+7000 where k between 700 and 760", "all": plain, "keys": keys}
+    free = {"new": "insert into iso_new values(20000,20000,'z')", "seen": "select count(*),max(v),max(k) from iso_new",
+            "skip": "select count(*),min(k) from (select k from iso_new for update skip locked) x"}
+    later = {"value": "update iso_new set v=9000 where k=2001", "key": "update iso_new set k=9000 where k=2001", "gone": "delete from iso_new where k=2001",
+             "taken": "insert into iso_new values(7001,9000,'z')", "again": "update iso_new set v=v+1 where k=751"}
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        start = [("w", fill), ("r", level), ("s", level), ("s", "select count(*) from iso_new")]
+        for decision in ("commit", "rollback"):
+            for way, many in (("plain", plain), ("keys", keys)):
+                for name, first in ones.items():
+                    # These have nothing to do with each other.
+                    apart = way == "plain" and name in ("taken", "shared", "old")
+                    if not apart and name != "old":
+                        yield f"bulk-rekey/{way}/then/{name}/{label}/{decision}", start + [
+                            ("r", first), ("s", "@wait " + many), ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+                    if not apart and name != {"plain": "all"}.get(way, way):
+                        yield f"bulk-rekey/{way}/first/{name}/{label}/{decision}", start + [
+                            ("r", many), ("s", "@wait " + first), ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+                # Whoever has the row that it waits for still gets those behind it.
+                for name, sql in later.items():
+                    yield f"bulk-rekey/{way}/later/{name}/{label}/{decision}", start + [("r", "update iso_new set note='y' where k=751"), ("s", "@wait " + many),
+                        ("r", sql), ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+                for name, sql in free.items():
+                    yield f"bulk-rekey/{way}/beside/{name}/{label}/{decision}", start + [("r", many), ("s", sql), ("s", "commit"), ("r", decision)] + end
+                yield f"bulk-rekey/{way}/savepoint/{label}/{decision}", start + [("r", "update iso_new set v=v where k=1"), ("r", "savepoint a"), ("r", many),
+                    ("r", "rollback to a"), ("s", "update iso_new set k=9000,v=9000 where k=751"), ("s", "@wait delete from iso_new where k=1"),
+                    ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+                yield f"bulk-rekey/{way}/given-back/{label}/{decision}", start + [("r", "savepoint a"), ("r", many),
+                    ("s", "@wait delete from iso_new where k=751"), ("r", "rollback to a"), ("s", "@drain"), ("s", decision), ("r", many), ("r", "commit")] + end
+            # A key that was given up and not taken again.
+            yield f"bulk-rekey/keys/up/{label}/{decision}", start + [("r", keys), ("s", "@wait insert into iso_new values(752,9000,'z')"),
+                ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+        yield f"bulk-rekey/deadlock/{label}", start + [("r", "update iso_new set v=v+5000 where k<=1500"), ("s", "update iso_new set v=v+5000 where k>1500"),
+            ("r", "@wait update iso_new set v=v+5000 where k>1500"), ("s", "update iso_new set v=v+5000 where k<=1500"), ("s", "rollback"), ("r", "@drain"),
+            ("r", "commit")] + end
 
 
 def temporaries():
