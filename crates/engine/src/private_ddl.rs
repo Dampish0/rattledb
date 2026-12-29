@@ -216,7 +216,7 @@ fn alters(action: &Alter, names: &Names<'_>, depth: usize) -> bool {
 
 /// Whether a lock on the table covers a change of it. Partitions and heirs
 /// are written through other tables too, and views are read through them.
-fn lockable(t: &Table) -> bool {
+pub(super) fn lockable(t: &Table) -> bool {
     t.oid >= 16384 && t.schema != temporary::TEMP && t.view.is_none() && t.part.plain()
 }
 
@@ -365,7 +365,7 @@ impl Engine {
     }
 
     /// What goes with a table: its indexes and the sequences that it owns.
-    fn parts(&self, t: &Table) -> Vec<u32> {
+    pub(super) fn parts(&self, t: &Table) -> Vec<u32> {
         let mut parts: Vec<u32> = t.indexes.iter().map(|x| x.oid).collect();
         for s in self.owned_sequences(&t.key(), None) { parts.extend([s.id, s.heap]); }
         parts

@@ -1014,6 +1014,9 @@ impl SnapshotGuard {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.runs(part,of,wanted,haste,whole,visit)
     }
 
+    /// No version of a row that was committed up to this image is later.
+    pub(crate) fn cut(&self) -> u64 { self.0.image.cut }
+
     pub(crate) fn pages(&self, rel: u32) -> Option<&crate::leaves::Pages<crate::leaves::RowEntry>> { self.0.image.rows.get(&rel) }
 
     pub(crate) fn entries(&self, index: u32) -> Option<&Pages<PairEntry>> { self.0.image.indexes.get(&index).map(|i| &i.pairs) }

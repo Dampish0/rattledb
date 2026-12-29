@@ -74,6 +74,22 @@ pub(crate) fn restamp(bytes: &Arc<Vec<u8>>, xmin: u32) -> Result<Arc<Vec<u8>>, S
     Ok(Arc::new(out))
 }
 
+/// Whether a stored row has more than `n` values.
+pub(crate) fn longer(bytes: &[u8], n: usize) -> Result<bool, SqlError> {
+    let mut input = Input(bytes);
+    match input.byte()? {
+        1 => return Ok(input.word()? as usize > n),
+        2 => { input.word()?; }
+        _ => return Err(corrupt()),
+    }
+    for _ in 0..n {
+        if input.0.is_empty() { return Ok(false); }
+        let tag = input.byte()?;
+        if !skip(&mut input, tag)? { return Ok(decode_row(bytes)?.len() > n); }
+    }
+    Ok(!input.0.is_empty())
+}
+
 /// A row written before version two counts as frozen, PostgreSQL's id 2.
 pub(crate) const FROZEN_XID: u32 = 2;
 
@@ -705,6 +721,21 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `longer` tells the length that `decode_row` finds, whatever the values,
+    /// and gets by with bytes that somebody cut.
+    #[test]
+    fn longer_like_decoded() {
+        let numeric = types::parse_text(types::Type::Numeric,"-12.50").unwrap_or(Value::Null);
+        let array = types::parse_text(types::Type::Array(25),"{a,NULL}").unwrap_or(Value::Null);
+        let all = [Value::Int4(-5),Value::Null,Value::Text("a\u{e9}".into()),numeric,Value::Float8(1.5),array,Value::Bool(true),Value::Int8(7)];
+        for len in 0..=all.len() {
+            let bytes = encode_row(all.get(..len).unwrap_or(&[])).unwrap_or_default();
+            assert!(!bytes.is_empty());
+            for n in 0..10 { assert!(matches!(longer(&bytes,n),Ok(l) if l == (len > n)), "{} {}", len, n); }
+            for cut in 0..bytes.len() { for n in 0..10 { let _ = longer(bytes.get(..cut).unwrap_or(&[]),n); } }
+        }
+    }
 
     /// `show` gives what `decode_row` has, in any order, or nothing at all.
     #[test]

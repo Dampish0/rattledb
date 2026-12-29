@@ -66,6 +66,7 @@ pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, Fi
 mod temp;
 mod surveyor;
 mod vacuum;
+mod widths;
 pub use vacuum::Emptied;
 pub use temp::{Temporary, TEMPORARY_OIDS};
 
@@ -81,6 +82,7 @@ mod renewals_tests;
 mod remake_tests;
 
 pub use codec::{decode_row, encode_row, unstamped_row, Field};
+pub use wal::Feature;
 pub use storage::Tid;
 pub use txn::{Getter, Mark, Txn};
 use spaces::Names;
@@ -204,6 +206,8 @@ struct Shared {
     /// By the files of tables that `relay` wrote: the one that first had the
     /// addresses of their rows.
     origins: Mutex<BTreeMap<u32, u32>>,
+    /// The bits of the features in use.
+    features: AtomicU64,
 }
 
 impl Shared {
@@ -323,6 +327,7 @@ impl Store {
             prepared: Mutex::default(),
             running: Arc::default(),
             origins: Mutex::default(),
+            features: AtomicU64::new(0),
         }), space: DEFAULT_SPACE };
         store.inner.running.reach(report.next_xid);
         store.inner.running.follow(received.is_some());
@@ -382,6 +387,17 @@ impl Store {
             return Ok(tx);
         }
     }
+
+    /// Before the first record is logged that a server without the feature
+    /// can't read. Costs next to nothing once it is in use.
+    // Stand-in until the control file keeps the bits.
+    pub fn need(&self, feature: Feature) -> Result<(), SqlError> {
+        if !self.has(feature) { self.inner.features.fetch_or(feature.bit(), Ordering::Relaxed); }
+        Ok(())
+    }
+
+    /// Whether the cluster uses the feature.
+    pub fn has(&self, feature: Feature) -> bool { self.inner.features.load(Ordering::Relaxed) & feature.bit() != 0 }
 
     /// A handle whose transactions run in another database.
     pub fn in_space(&self, space: u32) -> Store {

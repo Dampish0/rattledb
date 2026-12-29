@@ -395,6 +395,11 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
 - [EXPLAIN](explain.md) takes every option and format, but has no costs and
   counts rows only for the whole statement. It shows [joins](explain.md#joins) as
   they run, which is not always PostgreSQL's way.
+- An UPDATE that gives a column the same value in all rows right after ADD
+  COLUMN [writes no rows](dml.md#the-same-value-in-a-new-column): `ctid` stays, `pg_locks`
+  shows ExclusiveLock on the table until it commits, and a repeatable read
+  transaction that began before it and then writes the table, or inserts rows that
+  refer to it, gets 40001.
 - `xmin` is per transaction, not per subtransaction. `ctid` stays where an
   update fits in place. `cmin` and `cmax` are 0, `xmax` is 0 outside DELETE and
   ON CONFLICT DO UPDATE RETURNING, and `pg_typeof(cmin)` says `xid`.

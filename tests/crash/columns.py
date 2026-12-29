@@ -34,7 +34,7 @@ class Gone(Exception):
     pass
 
 
-def ask(conn, sql):
+def answer(conn, sql):
     try:
         results = conn.query(sql).results
     except (OSError, reopen.pgclient.ProtocolError) as e:
@@ -44,7 +44,11 @@ def ask(conn, sql):
             if r.error["C"].startswith("57P"):
                 raise Gone(r.error["M"])
             raise AssertionError((sql[:300], r.error))
-    return results[-1].rows
+    return results
+
+
+def ask(conn, sql):
+    return answer(conn, sql)[-1].rows
 
 
 class Table:
@@ -283,3 +287,5 @@ def main(rounds=6, seconds=4, kills=12):
 
 if __name__ == "__main__":
     main(*map(int, sys.argv[1:]))
+    import fills  # uses this module
+    fills.main(2)
