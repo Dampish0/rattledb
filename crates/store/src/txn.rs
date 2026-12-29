@@ -114,6 +114,7 @@ impl EditLog for Noting<'_> {
             self.tx.last = end;
             self.tx.steps.push(Step { start, prev, before: Undo::Heap(before), ddl: None });
             self.previous = Some(tid);
+            self.tx.trace();
             if let Some(live) = &self.live { self.tx.tell(live)?; }
         }
         let end = match (done, &logged) {
@@ -189,6 +190,8 @@ pub struct Txn {
     pub(crate) held: Vec<crate::held::Held>,
     /// See `keep_plain`.
     plain: BTreeMap<u32, Vec<bool>>,
+    /// While it writes to the store: where the rows of open cursors are.
+    pub(crate) trail: std::cell::RefCell<Option<Box<crate::trail::Trail>>>,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -286,7 +289,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), plain: BTreeMap::new(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, packs: false, prebuilt: None, images: Vec::new(), held: Vec::new() }
+            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, packs: false, prebuilt: None, images: Vec::new(), held: Vec::new(), trail: Default::default() }
     }
 
     /// Readers deliberately have no capability to access the live store.
@@ -295,7 +298,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), plain: BTreeMap::new(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, packs: false, prebuilt: None, images: Vec::new(), held: Vec::new() }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, packs: false, prebuilt: None, images: Vec::new(), held: Vec::new(), trail: Default::default() }
     }
 
     /// What this transaction reads from, its own changes included, for
@@ -426,8 +429,10 @@ impl Txn {
             };
             let first = self.steps.len();
             let tid = self.edit_noting(db, s, rel, target, long.as_deref().or(row), target)?;
-            if let (Some(from), Some(live)) = (target.filter(|from| *from != tid), s.live(self.space)) {
-                live.moved(self.xid, self.steps.len().saturating_sub(1), rel, from, tid);
+            if let Some(from) = target.filter(|from| *from != tid) {
+                let last = self.steps.len().saturating_sub(1);
+                if let Some(live) = s.live(self.space) { live.moved(self.xid, last, rel, from, tid); }
+                if let Some(trail) = self.trail.get_mut() { trail.moved(last, rel, from, tid); }
             }
             // The first step is about the slot that the row was in.
             let old = match self.steps.get(first).map(|step| &step.before) {
@@ -995,9 +1000,47 @@ impl Txn {
     }
 
     /// Whoever reads the store meanwhile has to know of the last step before
-    /// anything changes.
-    pub(crate) fn told(&self, s: &State) -> Result<(), SqlError> {
+    /// anything changes, and so has the trail of the cursors.
+    pub(crate) fn told(&mut self, s: &State) -> Result<(), SqlError> {
+        self.trace();
         s.live(self.space).map_or(Ok(()), |live| self.tell(&live))
+    }
+
+    fn trace(&mut self) {
+        let Some(trail) = self.trail.get_mut() else { return; };
+        if let Some(Undo::Heap(before)) = self.steps.last().map(|step| &step.before) {
+            trail.step(self.steps.len().saturating_sub(1), before);
+        }
+    }
+
+    /// From now on, know where the rows of these tables go: a cursor is open
+    /// that has read them. Returns the number of the step from which
+    /// `whither` follows them. None if this transaction doesn't write to the
+    /// store itself, so that `whereabouts` finds them.
+    pub fn watch(&self, tables: &std::collections::BTreeSet<u32>) -> Result<Option<usize>, SqlError> {
+        if self.snapshot.is_some() { return Ok(None); }
+        let mut trail = self.trail.try_borrow_mut().map_err(|_| corrupt())?;
+        let db = self.shared()?;
+        let s = db.lock()?;
+        for &table in tables.iter().filter(|table| !self.temp.contains(**table)) {
+            // One that its private set makes will have the file of its number.
+            trail.get_or_insert_with(Default::default).watch(table, self.resolve(&s, table).unwrap_or(table));
+        }
+        Ok(Some(self.steps.len()))
+    }
+
+    /// Where the row of a watched table is now. It was at `tid` when `watch`
+    /// returned `since`; without that, `tid` is what its private set called
+    /// it, or where the newest commit had it before the set was replayed.
+    /// None if it is gone.
+    pub fn whither(&self, rel: u32, tid: Tid, since: Option<usize>) -> Result<Option<Tid>, SqlError> {
+        // A temporary table never uses a place again.
+        if self.temp.contains(rel) { return Ok(Some(tid)); }
+        let trail = self.trail.try_borrow().map_err(|_| corrupt())?;
+        let Some(trail) = trail.as_ref().filter(|t| t.watches(rel) && !t.is_lost(rel)) else { return Err(crate::locks::stale()); };
+        let db = self.shared()?;
+        let Some(file) = db.lock()?.names.phys(self.space, rel) else { return Ok(None); };
+        Ok(match since { Some(since) => trail.follow(file, tid, since), None => trail.find(rel, file, tid) })
     }
 
     fn tell(&self, live: &crate::Space) -> Result<(), SqlError> {
@@ -1038,6 +1081,7 @@ impl Txn {
             self.steps.pop();
             if let Some(live) = s.live(self.space) { live.undone(self.xid, self.steps.len()); }
         }
+        if let Some(trail) = self.trail.get_mut() { trail.undone(depth); }
         Ok(())
     }
 

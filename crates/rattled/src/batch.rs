@@ -501,9 +501,15 @@ impl<'a> Batch<'a> {
         }
         // A snapshot that is kept is a published one.
         if repeatable && self.pinned.is_none() { self.confirm()?; }
-        let mut apart = eligible && self.is_apart(stmt,text,control,repeatable)?;
-        let mut root = self.space.lock();
-        if root.drop_lost(self.space.budget.limit()) { self.space.locks.publish(None); }
+        let (mut apart,mut root) = loop {
+            let apart = eligible && self.is_apart(stmt,text,control,repeatable)?;
+            if eligible && data && !apart && self.pinned.is_none() { self.revive(&client,stream)?; }
+            let mut root = self.space.lock();
+            if !root.drop_lost(self.space.budget.limit()) { break (apart,root); }
+            // Without it, a BEGIN needs no lease that it would keep for as long
+            // as its client waits.
+            self.space.locks.publish(None);
+        };
         let mut read = eligible && (root.image.is_some() || self.pinned.is_some() || apart);
         let mut private = false;
         while read && data {

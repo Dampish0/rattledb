@@ -1166,14 +1166,28 @@ impl Txn {
     pub fn whereabouts(&self,then:&SnapshotGuard,rel:u32,tid:Tid) -> Result<Option<Tid>,SqlError> {
         // Nobody else knows such a row, and no other gets its number.
         if synthetic(tid) || self.private.remade.contains_key(&rel) || !then.has_table(rel) { return Ok(Some(tid)); }
-        let newest = match (&self.snapshot,&self.locks) {
-            (Some(view),_) => view.clone(),
-            (None,Some(l)) => l.latest()?.ok_or_else(locks::stale)?,
-            (None,None) => return Ok(Some(tid)),
-        };
-        if !newest.related(then) { return Err(locks::stale()); }
+        self.led(then,self.snapshot.as_ref().ok_or_else(corrupt)?,rel,tid)
+    }
+
+    fn led(&self,then:&SnapshotGuard,now:&SnapshotGuard,rel:u32,tid:Tid) -> Result<Option<Tid>,SqlError> {
+        if !now.related(then) { return Err(locks::stale()); }
         if then.row_id(rel,tid).map_err(|e| self.spill(e))?.is_none() { return Ok(None); }
-        Ok(newest.follow(then,rel,tid).map_err(|e| self.spill(e))?.map(|(at,_)| at))
+        Ok(now.follow(then,rel,tid).map_err(|e| self.spill(e))?.map(|(at,_)| at))
+    }
+
+    /// Those of the rows that `then` had at `spots` which the newest commit has
+    /// elsewhere or not at all. A transaction asks before it writes to the
+    /// store itself: from then on, `whither` tells where they are.
+    pub fn astray<'a>(&self,then:&SnapshotGuard,spots:impl Iterator<Item=&'a (u32,Tid)>) -> Result<BTreeMap<(u32,Tid),Option<Tid>>,SqlError> {
+        let mut gone = BTreeMap::new();
+        let newest = match &self.locks { Some(l) => l.latest()?, None => None };
+        if newest.as_ref().map_or(false,|now| now.related(then) && now.changes().csn == then.changes().csn) { return Ok(gone); }
+        for &(rel,tid) in spots {
+            if synthetic(tid) || self.private.remade.contains_key(&rel) || !then.has_table(rel) { continue; }
+            let now = self.led(then,newest.as_ref().ok_or_else(locks::stale)?,rel,tid)?;
+            if now != Some(tid) { gone.insert((rel,tid),now); }
+        }
+        Ok(gone)
     }
 
     /// Whether this transaction's snapshot has a row at `tid`. A row an
@@ -1293,19 +1307,23 @@ impl Txn {
 
     /// Translate private savepoints before replaying their next change.
     /// No lock acquisition or user expression is allowed under installation.
-    /// Returns where the rows are now that this set wrote.
-    pub fn replay(&self,writer:&mut Txn,marks:&mut [Mark]) -> Result<crate::run::Moved,SqlError> {
+    /// What `writer` watches learns where the rows are now that this set wrote.
+    pub fn replay(&self,writer:&mut Txn,marks:&mut [Mark]) -> Result<(),SqlError> {
         writer.journal.limit = self.journal.limit;
         writer.private.kept = self.private.kept.clone();
         if self.private.reserved.get() != 0 { writer.log_oids(self.private.reserved.get())?; }
         let laid = writer.lay_files()?;
+        if let Some(trail) = writer.trail.get_mut() { for rel in &laid { trail.lose(*rel); } }
         let mut moved = crate::run::Moved::default();
+        // After which step each run was in the store.
+        let mut ran: Vec<usize> = Vec::new();
         let mut marks = marks.iter_mut().peekable();
         let (log,edits) = (&self.private.log,&self.private.edits);
         let mut n = 0usize;
         // Up to here, changes go in one by one.
         let mut single = 0usize;
         loop {
+            ran.resize(moved.runs.len(),writer.steps.len().saturating_sub(1));
             while marks.peek().map_or(false,|m|m.intents==n) {
                 let m = marks.next().ok_or_else(corrupt)?;
                 let mut physical = writer.mark();
@@ -1347,7 +1365,11 @@ impl Txn {
                 single = end.max(last);
             }
             // Its rows may get addresses that others of it had.
-            if let Change::Clear(rel) = change { moved.forget(*rel); }
+            if let Change::Clear(rel) = change {
+                let mut runs = moved.runs.iter();
+                ran.retain(|_| runs.next().map_or(false,|run| run.rel != *rel));
+                moved.forget(*rel);
+            }
             if !writer.apply_renewed(n,change)? { writer.apply_change(&mut moved,change)?; }
             n = n.saturating_add(1);
         }
@@ -1356,7 +1378,13 @@ impl Txn {
         for (&rel,c) in self.private.counters.try_borrow().map_err(|_|corrupt())?.iter() {
             if self.created(rel) { writer.update(rel,(0,0),&[Value::Int8(c.value),Value::Bool(c.called)])?; }
         }
-        Ok(moved)
+        if let Some(trail) = writer.trail.get_mut() { trail.ran(ran.into_iter().zip(moved.runs).collect()); }
+        Ok(())
+    }
+
+    /// Tell the trail where the row is that the private set calls `name`.
+    fn named(&mut self,rel:u32,name:Tid,tid:Tid) {
+        if let Some(trail) = self.trail.get_mut() { trail.named(self.steps.len().saturating_sub(1),rel,name,tid); }
     }
 
     /// Apply one logical edit to this physical writer. `moved` holds the
@@ -1368,18 +1396,25 @@ impl Txn {
                 if let Some(bytes) = row {
                     let physical = self.put_bytes(*rel,if *insert { None } else { Some(tid) },bytes)?;
                     moved.note(*rel,*t,physical);
+                    self.named(*rel,*t,physical);
                 } else { self.delete(*rel,tid)?; }
             }
             Change::Rewrite(rel,t,bytes,keys) => {
                 let tid = moved.find(*rel,*t).unwrap_or(*t);
                 let physical = self.put_bytes(*rel,Some(tid),bytes)?;
                 moved.note(*rel,*t,physical);
+                self.named(*rel,*t,physical);
                 if physical == tid { return Ok(()); }
                 for (index,key) in keys {
                     if !self.index_edit(*index,key,tid,false)? || !self.index_edit(*index,key,physical,true)? { return Err(corrupt()); }
                 }
             }
-            Change::Renew(rel,new) => self.apply_renewal(moved,*rel,new)?,
+            Change::Renew(rel,new) => {
+                self.apply_renewal(moved,*rel,new)?;
+                if self.trail.get_mut().as_ref().map_or(false,|trail| trail.watches(*rel)) {
+                    for row in new.iter() { if let Some(tid) = moved.find(*rel,row.0) { self.named(*rel,row.0,tid); } }
+                }
+            }
             Change::Erase(rel,gone) => self.apply_erasure(moved,*rel,gone)?,
             Change::Pair(heap,index,t,key,add) => {
                 let tid = moved.find(*heap,*t).unwrap_or(*t);

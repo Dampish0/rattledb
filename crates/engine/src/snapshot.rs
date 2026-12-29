@@ -51,10 +51,9 @@ impl Engine {
             let crew = helpers(&self.settings,old.edit_count());
             writer.helpers = crew.as_ref().map_or(0,Crew::size);
             writer.take_prebuilt(old);
-            match old.replay(&mut writer,&mut marks) {
-                Ok(moved) => self.temporary.cursors.moved(moved,self.savepoints.len()),
-                Err(e) => { writer.abort()?; return Err(e); }
-            }
+            let read = self.temporary.cursors.settle(old);
+            let replayed = if read.is_empty() { Ok(None) } else { writer.watch(&read) }.and_then(|_| old.replay(&mut writer,&mut marks));
+            if let Err(e) = replayed { writer.abort()?; return Err(e); }
             writer.temp = std::mem::take(&mut old.temp);
             writer.attach_ssi(old.ssi_session());
             writer.inherit_altered(old);

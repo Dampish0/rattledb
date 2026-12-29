@@ -1,8 +1,9 @@
 """A database that has outgrown both the memory for images and the scratch
 file: who reads nothing isn't stopped, who waits for its client keeps nobody
 waiting, and every wait ends with statement_timeout, a cancel or the client.
-After a start that holds until somebody has committed alone. From then on
-writers go side by side, and nobody waits to read (`writers`).
+That is so with a budget of 0. With a small one writers go side by side and
+nobody waits to read (`writers`), also right after a start, a very large commit
+or a very large rollback (`revived`).
 It starts its own server, so it runs where rattled was built:
 
     python3 -B tests/clients/vacant.py [case ...]
@@ -383,11 +384,60 @@ def refused():
     assert one(a, "SELECT count(*) FROM small WHERE a = 600") == "0"
 
 
-CASES = [writers, refused, read_committed, repeatable_read, serializable, a_report, beside_writer, goes_on, locks, slow_clients]
+def revived():
+    """Nobody waits for an open transaction of few rows, whatever came before it."""
+    def idle(after, rows=ROWS):
+        a = connect()
+        run(a, "BEGIN; INSERT INTO small SELECT 700 FROM generate_series(1, 100)")
+        w = soon("SELECT count(*) FROM big")
+        assert w.rows == [[str(rows)]], (after, w.rows)
+        soon("UPDATE big SET v = v WHERE id = 5")
+        soon("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM small; COMMIT")
+        run(a, "ROLLBACK")
+        a.close()
+
+    more = "INSERT INTO big SELECT i, i, repeat('y', 200) FROM generate_series(100001, 130000) i"
+    idle("a start")
+    c = connect()
+    run(c, more)
+    idle("a large commit", ROWS + 30000)
+    run(c, "DELETE FROM big WHERE id > 100000")
+    idle("a large delete")
+    run(c, "BEGIN; " + more)
+    run(c, "ROLLBACK")
+    idle("a large rollback")
+    run(c, "BEGIN; " + more + "; ROLLBACK")
+    run(a := connect(), "BEGIN")
+    soon("SELECT count(*) FROM big")
+    run(a, "ROLLBACK")
+    # The rows that somebody has locked stay locked, whatever is made anew.
+    a = connect()
+    run(a, "BEGIN; SELECT * FROM big WHERE id = 7 FOR UPDATE")
+    limit = ["SET statement_timeout = '400ms'"]
+    for sql in (more, "UPDATE big SET v = v WHERE id = 7"):
+        soon(sql, "57014", limit)
+    soon("SELECT count(*) FROM big")
+    soon("UPDATE big SET v = v WHERE id = 7", "57014", limit)
+    run(a, "COMMIT")
+    soon("UPDATE big SET v = v WHERE id = 7")
 
 
-def start(data, log, prepared=0):
-    env = dict(os.environ, RATTLEDB_SNAPSHOT_BYTES=str(1 << 20), RATTLEDB_SNAPSHOT_SCRATCH_BYTES=str(1 << 20))
+def current_of():
+    """A cursor's row stays the same one wherever its own transaction moves it."""
+    r = subprocess.run([sys.executable, "-B", str(ROOT / "tests/e2e/run.py"), "--check", "--server", f"127.0.0.1:{PORT}",
+                        "current_of_moves"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    assert r.returncode == 0, r.stdout.decode(errors="replace")[-400:]
+
+
+# With 1 MiB the snapshots read the store, without a budget there are none.
+SMALL, NONE = 1 << 20, 0
+CASES = [(writers, SMALL), (revived, SMALL), (current_of, SMALL), (refused, SMALL), (a_report, SMALL),
+         (current_of, NONE), (refused, NONE), (read_committed, NONE), (repeatable_read, NONE), (serializable, NONE),
+         (a_report, NONE), (beside_writer, NONE), (goes_on, NONE), (locks, NONE), (slow_clients, NONE)]
+
+
+def start(data, log, prepared=0, budget=SMALL):
+    env = dict(os.environ, RATTLEDB_SNAPSHOT_BYTES=str(budget), RATTLEDB_SNAPSHOT_SCRATCH_BYTES=str(budget))
     server = subprocess.Popen([BIN, "--data", str(data), "--listen", f"127.0.0.1:{PORT}",
                                "--max-prepared-transactions", str(prepared)],
                               stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
@@ -414,21 +464,21 @@ def main(names):
                 run(c, "CREATE TABLE small(a int)")
                 run(c, "CREATE FUNCTION rows_of_big() RETURNS bigint LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT count(*) FROM big); END'")
                 total = None
-                for case in CASES:
+                for case, budget in CASES:
                     if names and case.__name__ not in names:
                         continue
                     # What one leaves behind is no matter for the next one, nor is a crash.
                     server.kill()
                     server.wait()
-                    server = start(work / "data", log, 4 if case is writers else 0)
+                    server = start(work / "data", log, 4 if case is writers else 0, budget)
                     began = time.monotonic()
                     try:
                         case()
                         assert server.poll() is None, "the server ended"
-                        print(f"ok   {case.__name__} {time.monotonic() - began:.1f}s", flush=True)
+                        print(f"ok   {case.__name__} {budget >> 10} kB {time.monotonic() - began:.1f}s", flush=True)
                     except (AssertionError, OSError, pgclient.ProtocolError) as e:
                         failed += 1
-                        print(f"FAIL {case.__name__}: {e!r}"[:600], flush=True)
+                        print(f"FAIL {case.__name__} {budget >> 10} kB: {e!r}"[:600], flush=True)
                         if server.poll() is not None:
                             server = start(work / "data", log)
                 server.kill()

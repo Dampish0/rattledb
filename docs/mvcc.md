@@ -627,10 +627,9 @@ Two RR sessions holding the same cut are charged separately in the latter.
 A database that has outgrown the budget and the scratch file is read through
 the buffer pool (`--buffers`, in pages of 8 kB, 128 MB by default). Its
 snapshots [read the store](#snapshots-that-read-the-store), and transactions
-that write are open side by side as with an image. There are no such snapshots
-from a start, or from the moment when one could not go on, until somebody
-commits while nobody else writes, nor on a standby or with a budget of 0. Then
-[one session at a time](#one-at-a-time) works with the store.
+that write are open side by side as with an image. There are none on a standby
+or with a budget of 0. Then [one session at a time](#one-at-a-time) works with
+the store.
 
 ### Snapshots that read the store
 
@@ -651,7 +650,8 @@ have the lease only while they install their commit.
 - **Memory.** What no open snapshot needs is forgotten with the next commit. The
   rest may take a quarter of the budget, but at least 1 MiB. Beyond that all
   snapshots but the newest are lost, and if that isn't enough the newest one
-  too, and the database goes on one at a time. A READ COMMITTED statement that
+  too. That takes a change that exceeds the write-set allowance, so nobody else
+  has written then. A READ COMMITTED statement that
   loses its snapshot runs again with the lease. In REPEATABLE READ that gives
   `40001`. A cursor that a transaction goes on with, or a `COPY TO` that has
   sent rows, fails with `53200`.
@@ -667,6 +667,15 @@ have the lease only while they install their commit.
   transaction exceeds its allowance while another one waits for its rows, or two
   with earlier changes exceed theirs at once, one of the two gets `40P01`, where
   PostgreSQL has no deadlock.
+- **A first snapshot.** After a start, or after a commit or a rollback that was
+  too large for the memory above, there is no snapshot. The next statement that
+  needs rows makes one before it runs (`Batch::revive`): it takes the lease for
+  as long as it takes to read the definitions, publishes the snapshot and goes
+  on like all others. If a commit waits for its sync just then, it waits for that. So nobody waits for an open transaction of a few rows. A
+  new snapshot numbers the rows anew, so nobody may have locked any by the old
+  numbers: it is made only while no open transaction has written or locked rows.
+  Otherwise, and for the next 64 commits if the definitions don't fit the
+  budget, the database goes on one at a time.
 - **Back to an image.** If the database has become small enough, a commit that
   has no other writers beside it makes an image again.
 
