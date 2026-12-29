@@ -1,10 +1,18 @@
 //! How much the server may load in the background. Nobody knows beforehand what
-//! a disk does with a long read beside short ones: one that counts requests
-//! serves both at the same price, another takes as long as for the bytes. So it
-//! is tried out, again and again. For a moment nothing is loaded, then
-//! something is, and what a page took that somebody waited for is compared, as
-//! is what the log's syncs took. Whoever waits may lose a little of that for a
-//! while, as each long read spares many short ones later.
+//! a disk does with long reads beside short ones, so it is tried out, again and
+//! again. For a moment nothing is loaded, then something is, and what a page
+//! took that somebody waited for is compared, as is what the log's syncs took.
+//!
+//! **Nobody gets less than without the loader.** If two of three pages would have
+//! been read, but were loaded, the third may take three times as long, and those
+//! who wait are as fast as if they had to read all three. So what was loaded pays
+//! for loading more, and the more is here, the faster comes the rest. Pages that
+//! were asked for before don't count, as they would be here anyway. To begin with
+//! the loader borrows a little, for the indexes: once those are here, one of the
+//! two reads for a row is spared, and half of the disk is free. If what it brings
+//! isn't asked for, it doesn't get more for long.
+//! Loading at three times the wait from the start would fill memory a quarter
+//! sooner, and gain 3 % over ten minutes, but at a third of the speed meanwhile.
 
 /// How often somebody waited, how long together, and the sum of the squares of
 /// that, all in microseconds. Differences are right even when it overflows.
@@ -20,7 +28,8 @@ impl Sum {
         Sum { count: self.count.saturating_add(other.count), us: self.us.saturating_add(other.us), squares: self.squares.saturating_add(other.squares) }
     }
 
-    fn less(self) -> Sum { Sum { count: self.count / 8 * 7, us: self.us / 8 * 7, squares: self.squares / 8 * 7 } }
+    /// Older numbers count less, but a few are better than none.
+    fn less(self) -> Sum { if self.count < 4 * ENOUGH { self } else { Sum { count: self.count / 4, us: self.us / 4, squares: self.squares / 4 } } }
 
     pub fn mean(self) -> u64 { self.us.checked_div(self.count).unwrap_or(0) }
 
@@ -32,100 +41,68 @@ impl Sum {
 }
 
 /// What was seen in one stretch of time: pages that somebody waited for the
-/// disk for, and syncs of the log.
+/// disk for, syncs of the log, and pages that needn't be read as they had been loaded.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(crate) struct Seen { pub misses: Sum, pub syncs: Sum }
+pub(crate) struct Seen { pub misses: Sum, pub syncs: Sum, pub spared: u64 }
 
 impl Seen {
-    pub fn since(self, before: Seen) -> Seen { Seen { misses: self.misses.since(before.misses), syncs: self.syncs.since(before.syncs) } }
-    fn and(self, other: Seen) -> Seen { Seen { misses: self.misses.and(other.misses), syncs: self.syncs.and(other.syncs) } }
-    fn less(self) -> Seen { Seen { misses: self.misses.less(), syncs: self.syncs.less() } }
-    fn some(self) -> bool { self.misses.count.max(self.syncs.count) >= ENOUGH }
+    pub fn since(self, before: Seen) -> Seen { Seen { misses: self.misses.since(before.misses), syncs: self.syncs.since(before.syncs), spared: self.spared.wrapping_sub(before.spared) } }
+    fn and(self, other: Seen) -> Seen { Seen { misses: self.misses.and(other.misses), syncs: self.syncs.and(other.syncs), spared: self.spared.saturating_add(other.spared) } }
+    fn less(self) -> Seen { Seen { misses: self.misses.less(), syncs: self.syncs.less(), spared: self.spared } }
+
+    /// How long a read may take now, in percent of what it takes without
+    /// loading, so that those who wait keep a part of what they are spared.
+    fn even(self) -> f64 { 100.0 + SHARED * self.spared as f64 / self.misses.count.max(1) as f64 }
 }
 
-/// What to do in the next one.
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(crate) struct Plan {
-    /// So many pieces are on their way at a time.
-    pub depth: usize,
-    /// Whoever needs a page reads its neighbours with it.
-    pub around: bool,
-}
+/// At most so many pieces of 256 kB are on their way, 64 MB.
+pub(crate) const MOST: usize = 256;
+/// The first try. If that is far too much, the first stretch shows it.
+const FIRST: usize = 8;
 
-/// At most so many pieces of 256 kB are on their way, 16 MB.
-pub(crate) const MOST: usize = 64;
-/// The first try. If that is far too much, a quarter of a second shows it.
-const FIRST: usize = 16;
-
-/// In percent of what it took while nothing was loaded: up to the first number
-/// more may be loaded, and above the second less has to be.
-const MORE: f64 = 107.0;
-const LESS: f64 = 100.0 + SHARE;
-const SHARE: f64 = 12.0;
-/// Those who wait for a page may get so much of the speed that they would have
-/// with nothing in memory, in percent. What is loaded pays that back: with a
-/// quarter of all pages here they are a third faster, and may lose that again
-/// until the rest is here as well. A cloud disk with 64 clients took 18 % for
-/// loading 64 MB/s, 31 % for 105 and 49 % for 153. With the last one memory is
-/// full in less than half the time, and those who wait are even after the same
-/// 40 seconds.
-const LEFT: f64 = 68.0;
-/// But one read takes at most so much longer, in percent, and the sync of a
-/// commit, which gets nothing back.
+/// So much longer than without loading may a read of a page take in any case, in
+/// percent, and at most.
+const LEND: f64 = 112.0;
 const LONGER: f64 = 300.0;
+/// So much of what loading spares, in percent, may loading more take.
+const SHARED: f64 = 80.0;
+/// More than what it spares is lent for so many stretches. Then nothing is
+/// loaded for so many, and half as much is lent again.
+const LOAN: u32 = 48;
+const PAUSE: u32 = 192;
+/// But no read should take longer than a second. The slowest take about three
+/// times as long as the mean, which may be so long, in microseconds.
+const SLOWEST: f64 = 330_000.0;
+/// So much longer may the sync of a commit take where those who commit miss
+/// few pages: they get nothing back.
 const SYNCS: f64 = 150.0;
-/// A read of all neighbours may take so much longer than that of one page. It
-/// brings 32 times as much.
-const AROUND: f64 = 125.0;
+/// Below this, in percent, a disk is as good as idle.
+const LEAST: f64 = 110.0;
+/// What is allowed is met if it is off by less than such a share.
+const NEAR: f64 = 0.15;
 /// A mean of fewer than this says nothing.
 const ENOUGH: u64 = 16;
 
-/// So many stretches with loading follow one without, while the right amount is
-/// looked for and once it is found.
-const SHORT: u32 = 3;
-const LONG: u32 = 8;
-/// While the numbers scatter too much to say, so many rounds are put together
-/// at most. Then half of that certainty has to do.
-const ROUNDS: u32 = 4;
-/// After so many rounds something that was too much is tried again. The number
-/// doubles each time, up to the second one, and halves when more was right.
-const AGAIN: u32 = 2;
-const RARELY: u32 = 32;
-
-/// When to try something that has failed.
-struct Retry { wait: u32, next: u32 }
-
-impl Retry {
-    fn new() -> Retry { Retry { wait: 0, next: AGAIN } }
-    fn failed(&mut self) {
-        self.wait = self.next;
-        self.next = self.next.saturating_mul(2).min(RARELY);
-    }
-    fn worked(&mut self) { self.next = (self.next / 2).max(AGAIN); }
-    /// Whether it is time, asked once in each round.
-    fn due(&mut self) -> bool {
-        self.wait = self.wait.saturating_sub(1);
-        self.wait == 0
-    }
-}
+/// So many stretches with loading follow one without: at first, and later.
+const SHORT: u32 = 4;
+const LONG: u32 = 16;
+/// If even one piece at a time is too much, so many are left out.
+const REST: u32 = 8;
 
 pub(crate) struct Pace {
     /// How many pieces on their way are thought right.
     depth: usize,
-    around: bool,
-    /// Reading the neighbours is being tried out.
-    trial: bool,
-    /// How long more of them, and that, are left alone.
-    more: Retry,
-    whole: Retry,
-    /// What was seen without loading and with it since the plan is what it is,
-    /// in so many rounds, and how many stretches of the latter are to come.
+    /// What was seen without loading, the latest counting most, and with it
+    /// since `depth` is what it is.
     without: Seen,
     with: Seen,
-    rounds: u32,
+    /// So many stretches are to come until the next one without loading, and
+    /// how many there will be then.
     left: u32,
-    settled: bool,
-    /// The next thing seen was without loading.
+    next: u32,
+    /// For so many stretches more was lent than came back.
+    lent: u32,
+    /// The stretch that ends was one without loading.
     quiet: bool,
 }
 
@@ -133,122 +110,96 @@ pub(crate) struct Pace {
 /// may be: twice the deviation, as those who wait in one queue wait alike. None
 /// if too few waited to say so.
 fn ratio(without: Sum, with: Sum) -> Option<(f64, f64)> {
-    if without.count < ENOUGH || with.count < ENOUGH { return None; }
+    // A few who waited very long are enough to say so.
+    if without.count < ENOUGH || with.count < ENOUGH && (with.mean() as f64) < SLOWEST { return None; }
     let percent = with.mean() as f64 * 100.0 / without.mean().max(1) as f64;
     Some((percent, 2.0 * percent * (without.doubt() + with.doubt()).sqrt()))
 }
 
 impl Pace {
     pub fn new() -> Pace {
-        Pace { depth: FIRST, around: false, trial: false, more: Retry::new(), whole: Retry::new(), without: Seen::default(), with: Seen::default(),
-            rounds: 0, left: 0, settled: false, quiet: true }
+        Pace { depth: FIRST, without: Seen::default(), with: Seen::default(), left: SHORT, next: SHORT, lent: 0, quiet: true }
     }
 
     /// Nothing is loaded any more, whatever the last plan was.
     pub fn pause(&mut self) {
-        self.quiet = true;
-        self.trial = false;
-        self.left = 0;
-        self.anew();
-    }
-
-    fn anew(&mut self) {
-        self.rounds = 0;
         self.without = Seen::default();
         self.with = Seen::default();
+        self.next = SHORT;
+        self.quiet = true;
     }
 
-    /// What was seen while the last plan held, which has none at first, and
-    /// what to do now.
-    /// `here` is the share of all pages that are in memory.
-    pub fn step(&mut self, seen: Seen, here: f64) -> Plan {
+    /// What was seen while the last plan held, which was to load nothing at
+    /// first. Returns how many pieces may be on their way now, `most` at most.
+    pub fn step(&mut self, seen: Seen, most: usize) -> usize {
+        self.depth = self.depth.min(most);
         if self.quiet {
             self.quiet = false;
-            self.trial = !self.around && self.whole.due();
-            if self.trial { self.anew(); }
-            self.without = self.without.and(seen);
-            self.left = if self.trial { 1 } else if self.settled { LONG } else { SHORT };
-        } else {
-            self.with = self.with.and(seen);
-            self.left = self.left.saturating_sub(1);
-            // One is enough to see that it is far too much.
-            if self.left > 0 && self.repaid(here).map_or(false, |(p, off)| p - off > LESS + SHARE) { self.left = 0; }
+            self.without = self.without.less().and(seen);
+            self.with = Seen::default();
+            self.left = self.next;
+            self.next = LONG;
+            // One more try after a rest.
+            self.depth = self.depth.max(1);
+            return self.depth;
         }
-        if self.left > 0 { return self.plan(); }
-        self.rounds = self.rounds.saturating_add(1);
-        self.judge(here);
-        self.quiet = true;
-        Plan::default()
+        self.with = self.with.and(seen);
+        self.left = self.left.saturating_sub(1);
+        // Nothing is loaded in a rest, so there is nothing to judge.
+        if self.depth > 0 {
+            let even = seen.even();
+            let paid = seen.spared as f64 * 100.0 >= seen.misses.count as f64 * (LEND - 100.0);
+            self.lent = if !paid { self.lent.saturating_add(1) } else { self.lent.saturating_sub(1) };
+            if self.lent >= LOAN && seen.misses.count > 0 {
+                self.lent = LOAN / 2;
+                self.left = PAUSE;
+                self.depth = 0;
+                return 0;
+            }
+            self.judge(even.clamp(LEND, LONGER), most);
+        }
+        if self.left == 0 {
+            self.quiet = true;
+            return 0;
+        }
+        self.depth
     }
 
-    fn plan(&self) -> Plan {
-        if self.trial { return Plan { depth: 0, around: true }; }
-        Plan { depth: self.depth, around: self.around }
-    }
-
-    /// The worse of the two ratios. None if nobody waited for anything.
-    fn price(&self) -> Option<(f64, f64)> { self.dearer(100.0 + SHARE, 100.0 + SHARE) }
-
-    /// The same for what is loaded in order, which is paid back.
-    fn repaid(&self, here: f64) -> Option<(f64, f64)> {
-        let longer = (100.0 * 100.0 / (LEFT * (1.0 - here.clamp(0.0, 0.9)))).min(LONGER);
-        self.dearer(longer, longer.min(SYNCS))
-    }
-
-    /// Both as if `LESS` were the limit where these are.
-    fn dearer(&self, misses: f64, syncs: f64) -> Option<(f64, f64)> {
-        let scaled = |limit: f64, without: Sum, with: Sum| ratio(without, with).map(|(p, off)| (100.0 + (p - 100.0) * SHARE / (limit - 100.0), off * SHARE / (limit - 100.0)));
-        match (scaled(misses, self.without.misses, self.with.misses), scaled(syncs, self.without.syncs, self.with.syncs)) {
-            (Some(a), Some(b)) => Some(if a.0 - a.1 >= b.0 - b.1 { a } else { b }),
+    /// How much of what is allowed is used up by what loading costs now, 1.0
+    /// being all of it, and how far off that may be. None if nobody waited.
+    fn used(&self, longer: f64) -> Option<(f64, f64)> {
+        let misses = longer.min(SLOWEST * 100.0 / self.without.misses.mean().max(1) as f64).max(LEAST);
+        // Who waits more for the log than for pages has little use for them.
+        let syncs = if self.with.syncs.us > self.with.misses.us { longer.min(SYNCS) } else { longer }.max(LEAST);
+        let share = |limit: f64, without: Sum, with: Sum| ratio(without, with).map(|(p, off)| ((p - 100.0) / (limit - 100.0), off / (limit - 100.0)));
+        match (share(misses, self.without.misses, self.with.misses), share(syncs, self.without.syncs, self.with.syncs)) {
+            (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
             (a, b) => a.or(b),
         }
     }
 
-    fn judge(&mut self, here: f64) {
-        let price = self.price();
-        if self.trial {
-            self.trial = false;
-            // Who misses nothing has no use for it.
-            let some = ratio(self.without.misses, self.with.misses).is_some();
-            self.around = some && price.map_or(false, |(p, _)| p <= AROUND);
-            if !self.around { self.whole.failed(); }
-            // With that the rest begins anew.
-            else { self.depth = 0; self.settled = true; self.more.failed(); }
-            self.anew();
-            return;
-        }
-        let (price, off) = match if self.around { price } else { self.repaid(here) } {
-            Some(p) => p,
-            // Somebody waited, but there is nothing to compare that with.
-            None if self.with.some() || self.without.some() => return,
-            None => (0.0, 0.0),
-        };
-        if self.around {
-            if price > AROUND + LESS - 100.0 {
-                self.around = false;
-                self.whole.failed();
-                self.depth = 1;
+    /// In one queue the wait grows by as much for each piece in it, so that
+    /// says at once how many are right. At most four times as many as before,
+    /// as other disks may do otherwise.
+    fn judge(&mut self, longer: f64, most: usize) {
+        let depth = match self.used(longer) {
+            Some((used, off)) if (used - 1.0).abs() <= NEAR.max(off) => return,
+            // A single piece costs next to nothing, or a lot.
+            Some((used, _)) if self.depth == 1 && used > 1.0 && used < 4.0 => return,
+            Some((used, _)) => {
+                // The disk itself may have become slower, so look at it again.
+                if used > 2.0 { self.left = self.left.min(1); }
+                ((self.depth as f64 / used.max(0.25)) as usize).max(self.depth / 4)
             }
-            self.anew();
-            return;
-        }
-        let known = self.rounds >= ROUNDS;
-        if price - if known { off / 2.0 } else { off } > LESS {
-            self.depth /= 2;
-            self.settled = true;
-            self.more.failed();
-            self.anew();
-        } else if price <= MORE && (known || price + off <= LESS) && self.depth < MOST && (!self.settled || self.more.due()) {
-            self.depth = self.depth.saturating_mul(2).clamp(1, MOST);
-            self.settled = false;
-            self.more.worked();
-            self.anew();
-        } else if known {
-            self.settled = true;
-            // What was long ago counts less and less.
-            self.without = self.without.less();
-            self.with = self.with.less();
-        }
+            // Somebody waited, but there is nothing to compare that with yet.
+            None if self.with.misses.count.max(self.with.syncs.count) >= ENOUGH => { self.left = 0; return; }
+            // The next stretches tell more.
+            None if self.with.misses.count.max(self.with.syncs.count) > 0 => return,
+            None => self.depth.saturating_mul(2),
+        };
+        if depth == 0 { self.left = REST; }
+        self.depth = depth.min(most);
+        self.with = Seen::default();
     }
 }
 
@@ -256,99 +207,127 @@ impl Pace {
 mod tests {
     use super::*;
 
-    /// A disk by what one read costs in it, with 64 clients that wait. In half
-    /// a second it does `turns`, of which a long read takes `long` and one with
-    /// all neighbours `around`.
-    struct Disk { turns: u64, long: f64, around: f64, clients: u64, sync: f64, here: f64 }
+    /// A disk with one queue, by how many turns a piece takes in it, with
+    /// clients that wait. In half a second it does `turns`. A sync takes 2 ms
+    /// and so much longer for each piece on its way. `here` is the share of
+    /// pages that needn't be read.
+    #[derive(Clone, Copy)]
+    struct Disk { turns: u64, long: f64, clients: u64, sync: f64, here: f64 }
 
     impl Disk {
-        /// What is loaded is in the same queue as the clients' reads.
-        fn serve(&self, plan: Plan) -> (Seen, u64) {
-            let each = if plan.around { self.around } else { 1.0 };
-            let depth = plan.depth as f64;
-            let round = self.clients as f64 * each + depth * self.long;
-            let rounds = self.turns as f64 / round;
+        fn serve(&self, depth: usize) -> (Seen, u64) {
+            let depth = depth as f64;
+            let rounds = self.turns as f64 / (self.clients as f64 + depth * self.long);
             let misses = (rounds * self.clients as f64) as u64;
             let us = (500_000.0 / rounds) as u64;
             let syncs = if self.sync > 0.0 { 100 } else { 0 };
             let sum = |count: u64, us: u64| Sum { count, us: count * us, squares: count * us * us };
-            (Seen { misses: sum(misses, us), syncs: sum(syncs, (2000.0 * (1.0 + self.sync * depth)) as u64) },
-                (rounds * depth * 32.0) as u64 + if plan.around { misses * 31 } else { 0 })
+            let asked = if self.clients == 0 { 1000.0 } else { misses as f64 / (1.0 - self.here) };
+            let spared = (asked * self.here) as u64;
+            (Seen { misses: sum(misses, us), syncs: sum(syncs, (2000.0 * (1.0 + self.sync * depth)) as u64), spared }, (rounds * depth * 32.0) as u64)
         }
 
-        /// Answers and pages loaded beside them in so many steps, and the last plan with loading.
-        fn run(&self, pace: &mut Pace, steps: usize) -> (u64, u64, Plan) {
-            let mut plan = Plan::default();
-            let (mut answers, mut loaded, mut last) = (0, 0, plan);
+        /// Pages asked for and loaded beside that in so many steps, and how many pieces were right at the end.
+        fn run(&self, pace: &mut Pace, steps: usize) -> (u64, u64, usize) {
+            let mut depth = 0;
+            let (mut asked, mut loaded) = (0, 0);
             for _ in 0..steps {
-                let (seen, more) = self.serve(plan);
-                answers += seen.misses.count;
+                let (seen, more) = self.serve(depth);
+                asked += seen.misses.count + seen.spared;
                 loaded += more;
-                if plan != Plan::default() { last = plan; }
-                plan = pace.step(seen, self.here);
+                depth = pace.step(seen, MOST);
             }
-            (answers, loaded, last)
+            (asked, loaded, pace.depth)
         }
     }
 
-    /// Long reads take the turn of a short one, but those of all neighbours
-    /// more than two: the machine whose files are on a loop device.
+    const CLOUD: Disk = Disk { turns: 450, long: 0.8, clients: 64, sync: 0.0, here: 0.0 };
+
+    /// Each client waits for as much longer as it misses less.
     #[test]
-    fn a_disk_where_neighbours_cost() {
-        let disk = Disk { turns: 394, long: 1.0, around: 2.2, clients: 64, sync: 0.0, here: 0.0 };
-        let mut pace = Pace::new();
-        let (answers, loaded, last) = disk.run(&mut pace, 200);
-        assert!(!last.around && last.depth >= 8);
-        // Together they lost less than a third, and many pages came for each lost answer.
-        let lost = 394 * 200 - answers;
-        assert!(lost < 394 * 200 / 3 && loaded > lost * 20);
-        // A single client pays for each long read that is in its way.
-        let disk = Disk { turns: 300, long: 5.0, around: 2.2, clients: 1, sync: 0.0, here: 0.0 };
-        let mut pace = Pace::new();
-        let (answers, ..) = disk.run(&mut pace, 400);
-        assert!(answers > 300 * 400 * 9 / 10);
+    fn one_queue() {
+        for (here, least, most) in [(0.12, 7, 13), (0.5, 50, 80), (0.6, 80, 115), (0.9, 135, 190)] {
+            let (asked, loaded, depth) = Disk { here, ..CLOUD }.run(&mut Pace::new(), 60);
+            assert!((least..=most).contains(&depth), "{} for {}", depth, here);
+            assert!(asked * 100 > 450 * 60 * 96 && loaded > 0, "{} for {}", asked, here);
+        }
+        // One client is in nobody's way but the loader's.
+        let (_, _, depth) = Disk { clients: 1, here: 0.8, ..CLOUD }.run(&mut Pace::new(), 60);
+        assert!((1..=3).contains(&depth), "{}", depth);
     }
 
-    /// Those of all neighbours cost little more: a disk that counts requests.
+    /// A whole course: 1.6 million pages, of which half of what is asked for
+    /// are the first eighth. Nobody gets much less than without loading at any
+    /// time, and it is over in two minutes.
     #[test]
-    fn a_disk_that_counts_requests() {
-        let disk = Disk { turns: 720, long: 4.0, around: 1.2, clients: 64, sync: 0.0, here: 0.0 };
+    fn from_cold_to_full() {
+        const PAGES: f64 = 1_600_000.0;
         let mut pace = Pace::new();
-        let (_, loaded, last) = disk.run(&mut pace, 100);
-        assert!(last.around && loaded > 720 * 100 * 15);
-        // It gets slower, and that is noticed.
-        let disk = Disk { around: 3.0, ..disk };
-        assert!(!disk.run(&mut pace, 100).2.around);
+        let (mut depth, mut have, mut steps) = (0, 0.0, 0);
+        while have < PAGES * 0.95 {
+            let index = (have / PAGES * 8.0).min(1.0);
+            let table = ((have - PAGES / 8.0) / (PAGES * 7.0 / 8.0)).max(0.0);
+            let (seen, loaded) = Disk { here: (index + table) / 2.0, ..CLOUD }.serve(depth);
+            let asked = seen.misses.count + seen.spared;
+            assert!(asked >= if have < PAGES / 32.0 { 390 } else { 440 }, "{} in {} with {}", asked, steps, depth);
+            have += loaded as f64;
+            depth = pace.step(seen, MOST);
+            steps += 1;
+        }
+        assert!(steps < 240, "{}", steps);
     }
 
-    /// The more pages are here, the more may be loaded beside those who wait.
+    /// What nobody asks for costs little, and less with time.
     #[test]
-    fn what_is_here_pays() {
-        let disk = Disk { turns: 394, long: 1.0, around: 2.2, clients: 64, sync: 0.0, here: 0.0 };
-        assert!(disk.run(&mut Pace::new(), 60).2.depth < MOST);
-        let disk = Disk { here: 0.3, ..disk };
-        assert!(disk.run(&mut Pace::new(), 60).2.depth == MOST);
-        let disk = Disk { long: 25.0, here: 0.0, ..disk };
-        assert!(disk.run(&mut Pace::new(), 60).2.depth <= 1);
+    fn what_nobody_wants() {
+        let mut pace = Pace::new();
+        let (first, _, _) = CLOUD.run(&mut pace, 100);
+        let (then, loaded, _) = CLOUD.run(&mut pace, 1000);
+        assert!(first * 100 > 450 * 100 * 92 && then * 100 > 450 * 1000 * 97 && loaded > 0, "{} {} {}", first, then, loaded);
     }
 
+    /// A slow disk has a queue of a third of a second already.
     #[test]
-    fn syncs_come_first() {
-        let disk = Disk { turns: 394, long: 0.1, around: 2.2, clients: 64, sync: 0.3, here: 0.0 };
-        let mut pace = Pace::new();
-        disk.run(&mut pace, 60);
-        // Two pieces are too much already, so little is loaded.
-        let (_, loaded, _) = disk.run(&mut pace, 200);
-        let free = Disk { sync: 0.0, ..disk };
-        assert!(loaded * 5 < free.run(&mut Pace::new(), 200).1);
+    fn nobody_waits_for_long() {
+        let (_, _, depth) = Disk { turns: 100, here: 0.9, ..CLOUD }.run(&mut Pace::new(), 60);
+        assert!(depth <= 9, "{}", depth);
+        // A piece as long as many pages: only now and then one.
+        let disk = Disk { long: 400.0, here: 0.5, ..CLOUD };
+        let (asked, loaded, depth) = disk.run(&mut Pace::new(), 200);
+        assert!(depth <= 1 && loaded > 0 && asked * 2 > 450 * 200, "{} {} {}", depth, loaded, asked);
+    }
+
+    /// Others take the disk for some seconds: that isn't the loader's doing for
+    /// longer than it lasts.
+    #[test]
+    fn after_a_slow_moment() {
+        let disk = Disk { here: 0.5, ..CLOUD };
+        for slow in [1, 3, 10, 40] {
+            let mut pace = Pace::new();
+            disk.run(&mut pace, 20);
+            Disk { turns: 40, ..disk }.run(&mut pace, slow);
+            let (_, loaded, depth) = disk.run(&mut pace, 40);
+            assert!((50..=80).contains(&depth) && loaded > 450 * 40 * 32 / 5, "{} {} after {}", depth, loaded, slow);
+        }
+    }
+
+    /// Those who commit and miss little lose little. If they miss much, it is
+    /// worth more to them.
+    #[test]
+    fn syncs_of_those_who_miss_nothing() {
+        let quick = Disk { turns: 40_000, clients: 0, sync: 0.05, long: 1.0, here: 1.0 };
+        let depth = quick.run(&mut Pace::new(), 60).2;
+        assert!((8..=12).contains(&depth), "{}", depth);
+        assert!(Disk { sync: 0.01, here: 0.9, ..CLOUD }.run(&mut Pace::new(), 60).2 > 120);
     }
 
     #[test]
     fn nobody_waits() {
         let mut pace = Pace::new();
         let mut most = 0;
-        for _ in 0..60 { most = most.max(pace.step(Seen::default(), 0.0).depth); }
+        for _ in 0..12 { most = most.max(pace.step(Seen::default(), MOST)); }
         assert!(most == MOST);
+        assert!((0..12).all(|_| pace.step(Seen::default(), 9) <= 9));
     }
 
     /// Waits that scatter a lot, as those for syncs do, don't end the loading
@@ -364,9 +343,9 @@ mod tests {
                 let us = [1500, 2500, 9000][dice.roll(3)] + dice.roll(1000) as u64;
                 seen.syncs = seen.syncs.and(Sum { count: 1, us, squares: us * us });
             }
-            let plan = pace.step(seen, 0.0);
-            if i > 40 && plan.depth > 0 { depth += plan.depth; steps += 1; }
+            let plan = pace.step(seen, MOST);
+            if i > 40 && plan > 0 { depth += plan; steps += 1; }
         }
-        assert!(depth > 16 * steps && steps > 200, "{} in {}", depth, steps);
+        assert!(depth > MOST / 2 * steps && steps > 200, "{} in {}", depth, steps);
     }
 }

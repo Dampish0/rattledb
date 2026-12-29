@@ -1,10 +1,13 @@
 //! Fills memory that is free with pages from the files, while the data doesn't
-//! fit into it. Whoever misses a page reads just that one and goes on. One
-//! thread then loads what lies around such pages, as far as those who wait for
-//! the disk allow (`pace`). It goes through the files in order, round and
-//! round, and tells the system what comes next: that is what gets the most out
-//! of a disk for what the others lose. Nothing that is here already has to
-//! leave for it, and with no free room it stops.
+//! fit into it. Whoever misses a page reads just that one and goes on. A few
+//! threads then load what lies around such pages, as far as those who wait for
+//! the disk allow (`pace`). Together they are one reader that goes through the
+//! files in order, round and round, and tells the system what comes next: that
+//! is what gets the most out of a disk for what the others lose. Nothing that is
+//! here already has to leave for it, and with no free room it stops.
+//!
+//! An index of which a page is missed is loaded first, and all of it: its pages
+//! are few, and every search needs one.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -13,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use types::SqlError;
 use crate::changes::Noted;
-use crate::pace::{Pace, Plan, Seen, Sum};
+use crate::pace::{Pace, Seen, Sum, MOST};
 use crate::{internal, page, DataFiles, Page, PAGE_SIZE};
 
 /// What lies around a page is 1 MB, and is loaded in pieces of 256 kB.
@@ -28,10 +31,26 @@ const WISHES: usize = 65_536;
 /// loaded as well.
 const BETWEEN: u32 = 16;
 
+/// All of an index is loaded if it has at most one part in so many of what may
+/// be kept. Of a larger one, what lies around the misses.
+const SHARE: usize = 2;
+
+/// So many threads load at most, and at most one for four processors. Each reads
+/// and packs its own pieces: in the dense form one packs 130 to 160 MB/s, which
+/// is less than a cloud disk brings.
+const HANDS: usize = 4;
+
+/// What is on its way is in the system's cache, and takes at most one part in
+/// so many of what may be kept, but always so many pieces.
+const COMING: usize = 16;
+const FEW: usize = 4;
+/// So many pieces are announced before one is taken in again.
+const AT_ONCE: usize = 16;
+
 /// Less than this wasn't the disk but the system's cache, or no wait at all.
 const DISK: Duration = Duration::from_micros(40);
 
-/// The loader rests half as long as it works, for the sake of the processors.
+/// Each thread rests half as long as it works, for the sake of the processors.
 /// While it waits for the disk it has nothing to do anyway: a piece that took
 /// longer than this wasn't there yet.
 const QUICK: Duration = Duration::from_millis(1);
@@ -86,14 +105,32 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// Runs to load, and the one that was loaded last.
+#[derive(Default)]
+struct Round { todo: BTreeSet<(u32, u32)>, at: (u32, u32) }
+
+impl Round {
+    /// The next one in the order of the files, from the first again after the last.
+    fn next(&self) -> Option<(u32, u32)> {
+        let (rel, run) = self.at;
+        self.todo.range((rel, run.saturating_add(1))..).next().or_else(|| self.todo.first()).copied()
+    }
+
+    fn take(&mut self, next: (u32, u32)) -> Option<(u32, u32)> {
+        self.todo.remove(&next);
+        self.at = next;
+        Some(next)
+    }
+}
+
 /// Which runs of pages to load, and which had their turn.
 #[derive(Default)]
 struct Wishes {
-    todo: BTreeSet<(u32, u32)>,
+    /// Those of indexes come before all others.
+    indexes: Round,
+    tables: Round,
     /// A bit for each run of a file that was wished for.
     known: BTreeMap<u32, Vec<u64>>,
-    /// The one that was loaded last.
-    at: (u32, u32),
 }
 
 impl Wishes {
@@ -110,26 +147,49 @@ impl Wishes {
     }
 
     fn add(&mut self, rel: u32, run: u32) {
-        if self.todo.len() < WISHES && self.mark(rel, run) { self.todo.insert((rel, run)); }
+        if self.tables.todo.len() < WISHES && self.mark(rel, run) { self.tables.todo.insert((rel, run)); }
     }
 
-    /// The next one in the order of the files, from the first again after the
-    /// last. With `all`, those shortly before it come first.
+    /// Note a run of an index and, if `all` is so many runs, all others of it.
+    fn add_index(&mut self, rel: u32, run: u32, all: Option<u32>) {
+        if self.indexes.todo.len() >= WISHES || !self.mark(rel, run) { return; }
+        self.indexes.todo.insert((rel, run));
+        for run in 0..all.unwrap_or(0) {
+            if self.mark(rel, run) { self.indexes.todo.insert((rel, run)); }
+        }
+    }
+
+    fn none(&self) -> bool { self.indexes.todo.is_empty() && self.tables.todo.is_empty() }
+
+    /// The next one. With `all`, those shortly before it come first.
     fn next(&mut self, all: bool) -> Option<(u32, u32)> {
-        let (rel, run) = self.at;
-        let after = (rel, run.saturating_add(1));
-        let next = self.todo.range(after..).next().or_else(|| self.todo.first()).copied()?;
-        if all && next.0 == rel && next.1 > after.1 && next.1.saturating_sub(after.1) <= BETWEEN {
-            for between in after.1..next.1 {
+        if let Some(next) = self.indexes.next() { return self.indexes.take(next); }
+        let next = self.tables.next()?;
+        let (rel, run) = self.tables.at;
+        let after = run.saturating_add(1);
+        if all && next.0 == rel && next.1 > after && next.1.saturating_sub(after) <= BETWEEN {
+            for between in after..next.1 {
                 if !self.mark(rel, between) { continue; }
-                self.at = (rel, between);
-                return Some(self.at);
+                self.tables.at = (rel, between);
+                return Some(self.tables.at);
             }
         }
-        self.todo.remove(&next);
-        self.at = next;
-        Some(next)
+        self.tables.take(next)
     }
+}
+
+/// Some pages one after the other: the file, the first one and how many.
+type Piece = (u32, u32, u32);
+
+/// What all threads that load have in common.
+#[derive(Default)]
+struct Line {
+    /// Announced, the first one first.
+    coming: VecDeque<Piece>,
+    /// The rest of the run that is being announced.
+    rest: VecDeque<Piece>,
+    /// So many are being read, checked and packed.
+    taken: usize,
 }
 
 struct State {
@@ -144,12 +204,15 @@ struct State {
 pub(crate) struct Loader {
     files: Arc<DataFiles>,
     misses: Meter,
+    /// Pages that were in the system's cache, as they were on their way.
+    near: AtomicU64,
     waits: Waits,
     wishes: Mutex<Wishes>,
-    /// The plan.
+    line: Mutex<Line>,
+    /// So many pieces may be on their way.
     depth: AtomicUsize,
-    around: AtomicBool,
-    running: AtomicBool,
+    /// So many threads load.
+    hands: AtomicUsize,
     /// Whether all files fit into memory, as far as one can tell.
     all: AtomicBool,
     state: Mutex<State>,
@@ -161,14 +224,16 @@ pub struct Room { pub bytes: usize, pub alone: bool }
 
 impl Loader {
     pub fn new(files: Arc<DataFiles>) -> Loader {
-        Loader { files, misses: Meter::default(), waits: Waits::default(), wishes: Mutex::default(), depth: AtomicUsize::new(0),
-            around: AtomicBool::new(false), running: AtomicBool::new(false), all: AtomicBool::new(false),
+        Loader { files, misses: Meter::default(), near: AtomicU64::new(0), waits: Waits::default(), wishes: Mutex::default(), line: Mutex::default(),
+            depth: AtomicUsize::new(0), hands: AtomicUsize::new(0), all: AtomicBool::new(false),
             state: Mutex::new(State { pace: Pace::new(), looked: None, since: None, wait: Duration::ZERO }) }
     }
 
     pub fn waits(&self) -> &Waits { &self.waits }
 
     fn wishes(&self) -> MutexGuard<'_, Wishes> { self.wishes.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    fn line(&self) -> MutexGuard<'_, Line> { self.line.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// A page that the pool lacks.
     pub fn read(&self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
@@ -177,25 +242,20 @@ impl Loader {
         let mut p = Box::new([0; PAGE_SIZE]);
         if kept.get((rel, n), &mut p, true) { return Ok(p); }
         let begun = Instant::now();
-        let around = self.around.load(Ordering::Relaxed) && kept.roomy();
-        let p = if around { self.with_neighbours(rel, n)? } else { self.files.read_to_keep(rel, n)? };
+        let p = self.files.read_to_keep(rel, n)?;
         let took = begun.elapsed();
         self.misses.note(took);
-        if !around && took >= DISK && kept.roomy() { self.wishes().add(rel, n / RUN); }
+        if took < DISK { self.near.fetch_add(1, Ordering::Relaxed); }
+        if took >= DISK && kept.roomy() { self.wish(rel, n, page::of_index(&p)); }
         Ok(p)
     }
 
-    fn with_neighbours(&self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
-        let first = n.saturating_sub(n % PIECE);
-        let count = self.files.num_pages(rel)?.saturating_sub(first).min(PIECE);
-        if n.saturating_sub(first) >= count { return self.files.read_to_keep(rel, n); }
-        let noted = self.files.note(rel, first, count);
-        let bytes = self.files.read_run(rel, first, count, true)?;
-        let own = bytes.chunks_exact(PAGE_SIZE).nth(n.saturating_sub(first) as usize).ok_or_else(internal)?;
-        let p: Box<Page> = Box::new(<Page>::try_from(own).map_err(|_| internal())?);
-        self.files.check(rel, n, &p)?;
-        keep(&self.files, rel, first, &bytes, &noted);
-        Ok(p)
+    /// Have the neighbours of a page loaded.
+    fn wish(&self, rel: u32, n: u32, index: bool) {
+        if !index { self.wishes().add(rel, n / RUN); return; }
+        let pages = self.files.num_pages(rel).unwrap_or(0);
+        let few = (pages as usize).saturating_mul(PAGE_SIZE) <= self.files.kept().limit() / SHARE;
+        self.wishes().add_index(rel, n / RUN, few.then_some(pages.div_ceil(RUN)));
     }
 
     /// Do what is due, and say when to come back. For a thread of its own.
@@ -205,25 +265,24 @@ impl Loader {
         let Ok(mut s) = me.state.lock() else { return IDLE; };
         if s.looked.map_or(true, |t| t.elapsed() >= LOOK) {
             s.looked = Some(Instant::now());
-            let (held, pages) = kept.size();
+            let held = kept.size().0;
             let now = room(held, me.files.total());
-            let each = held.checked_div(pages).unwrap_or(PAGE_SIZE) as u64;
-            me.all.store((me.files.total() / PAGE_SIZE as u64).saturating_mul(each) <= now.bytes as u64, Ordering::Relaxed);
             let less = (now.bytes != 0 || kept.on()) && kept.set_limit(now.bytes);
             me.files.set_alone(now.alone && kept.on());
             let mut wishes = me.wishes();
+            me.all.store(me.fit() >= 1.0, Ordering::Relaxed);
             // What was loaded may be gone, and files may be.
             if less { *wishes = Wishes::default(); }
             wishes.known.retain(|rel, _| me.files.num_pages(*rel).is_ok());
         }
-        let quiet = me.wishes().todo.is_empty() && !me.running.load(Ordering::Relaxed) && !me.around.load(Ordering::Relaxed);
+        let quiet = me.wishes().none() && me.hands.load(Ordering::Relaxed) == 0;
         if !kept.on() || !kept.roomy() || quiet {
-            me.follow(Plan::default());
+            me.depth.store(0, Ordering::Relaxed);
             s.since = None;
             s.pace.pause();
             return if kept.on() { LOOK } else { IDLE };
         }
-        let now = Seen { misses: me.misses.read(), syncs: me.waits.meter.read() };
+        let now = Seen { misses: me.misses.read(), syncs: me.waits.meter.read(), spared: kept.spared().wrapping_add(me.near.load(Ordering::Relaxed)) };
         match s.since.take() {
             None => {
                 s.since = Some(now);
@@ -232,65 +291,77 @@ impl Loader {
             Some(before) => {
                 let seen = now.since(before);
                 s.wait = Duration::from_micros(seen.misses.mean().max(seen.syncs.mean()));
-                let plan = s.pace.step(seen, me.here());
-                me.follow(plan);
+                let depth = s.pace.step(seen, me.most());
+                me.depth.store(depth, Ordering::Relaxed);
                 Loader::hire(me);
                 s.wait.saturating_mul(SETTLED).clamp(SETTLE, LONGEST)
             }
         }
     }
 
-    fn follow(&self, plan: Plan) {
-        self.depth.store(plan.depth, Ordering::Relaxed);
-        self.around.store(plan.around, Ordering::Relaxed);
+    /// The share of all pages that there is room for.
+    fn fit(&self) -> f64 {
+        let kept = self.files.kept();
+        let all = (self.files.total() / PAGE_SIZE as u64) as f64 * kept.each() as f64;
+        kept.limit() as f64 / all.max(1.0)
     }
 
-    /// The share of all pages that is kept.
-    fn here(&self) -> f64 {
-        let all = self.files.total() / PAGE_SIZE as u64;
-        self.files.kept().size().1 as f64 / all.max(1) as f64
+    /// So many pieces may be on their way at most.
+    fn most(&self) -> usize {
+        (self.files.kept().limit() / COMING / (PIECE as usize * PAGE_SIZE)).clamp(FEW, MOST)
     }
 
-    /// Have the thread run, if the plan is to load and there is something to do.
+    /// Have threads run, if there is something to do for them.
     fn hire(me: &Arc<Loader>) {
-        if me.depth.load(Ordering::Relaxed) == 0 || me.wishes().todo.is_empty() || me.running.swap(true, Ordering::Relaxed) { return; }
-        let own = me.clone();
-        let began = thread::Builder::new().spawn(move || {
-            own.work();
-            own.running.store(false, Ordering::Relaxed);
-        });
-        if began.is_err() { me.running.store(false, Ordering::Relaxed); }
+        if me.wishes().none() { return; }
+        let processors = thread::available_parallelism().map_or(1, |n| n.get());
+        let wanted = me.depth.load(Ordering::Relaxed).min((processors / 4).clamp(1, HANDS));
+        while me.hands.load(Ordering::Relaxed) < wanted {
+            me.hands.fetch_add(1, Ordering::Relaxed);
+            let own = me.clone();
+            let began = thread::Builder::new().spawn(move || {
+                own.work();
+                own.hands.fetch_sub(1, Ordering::Relaxed);
+            });
+            if began.is_err() { me.hands.fetch_sub(1, Ordering::Relaxed); return; }
+        }
     }
 
-    /// Load what is wished for, with so many pieces announced as the plan says.
+    /// Load what is wished for, until nothing is on its way any more.
     fn work(&self) {
-        let mut coming: VecDeque<(u32, u32, u32)> = VecDeque::new();
-        // The rest of the run that is being announced.
-        let mut rest: VecDeque<(u32, u32, u32)> = VecDeque::new();
-        loop {
-            let depth = self.depth.load(Ordering::Relaxed);
-            let more = depth > 0 && self.files.kept().roomy();
-            while more && coming.len() < depth {
-                if rest.is_empty() {
-                    let Some((rel, run)) = self.wishes().next(self.all.load(Ordering::Relaxed)) else { break; };
-                    rest.extend(self.pieces(rel, run));
-                }
-                let Some((rel, first, count)) = rest.pop_front() else { continue; };
-                self.files.announce(rel, first, count);
-                coming.push_back((rel, first, count));
-            }
-            // What was announced is on its way and is taken in any case, but
-            // the rest of its run has to be wished for again.
-            let Some((rel, first, count)) = coming.pop_front() else { break; };
+        while let Some((rel, first, count)) = self.take() {
             // Dropped, or damaged. Whoever needs a page of it is told.
             let _ = self.load(rel, first, count);
+            let mut line = self.line();
+            line.taken = line.taken.saturating_sub(1);
         }
-        let mut wishes = self.wishes();
-        for (rel, first, _) in rest { wishes.todo.insert((rel, first / RUN)); }
     }
 
-    fn pieces(&self, rel: u32, run: u32) -> Vec<(u32, u32, u32)> {
-        let Ok(pages) = self.files.num_pages(rel) else { return Vec::new(); };
+    /// Announce what may be, and take the first piece. What was announced is on
+    /// its way and is taken in any case.
+    fn take(&self) -> Option<Piece> {
+        let kept = self.files.kept();
+        let depth = if kept.roomy() { self.depth.load(Ordering::Relaxed) } else { 0 };
+        let mut line = self.line();
+        let mut announced = 0;
+        while announced < AT_ONCE && line.coming.len().saturating_add(line.taken) < depth {
+            let Some((rel, first, count)) = line.rest.pop_front() else {
+                let Some((rel, run)) = self.wishes().next(self.all.load(Ordering::Relaxed)) else { break; };
+                line.rest = self.pieces(rel, run);
+                continue;
+            };
+            if kept.has_most(rel, first, count) { continue; }
+            self.files.announce(rel, first, count);
+            line.coming.push_back((rel, first, count));
+            announced += 1;
+        }
+        let piece = line.coming.pop_front()?;
+        line.taken = line.taken.saturating_add(1);
+        Some(piece)
+    }
+
+    fn pieces(&self, rel: u32, run: u32) -> VecDeque<Piece> {
+        let Ok(pages) = self.files.num_pages(rel) else { return VecDeque::new(); };
         let first = run.saturating_mul(RUN);
         (0..PIECES).map(|i| first.saturating_add(i.saturating_mul(PIECE))).filter(|&n| n < pages)
             .map(|n| (rel, n, pages.saturating_sub(n).min(PIECE))).collect()
@@ -361,7 +432,13 @@ mod tests {
         w.add(1, 60);
         assert!([6, 7, 8, 60].iter().all(|n| w.next(true) == Some((1, *n))) && w.next(true).is_none());
         w.add(1, 7);
-        assert!(w.todo.is_empty());
+        assert!(w.none());
+        // Indexes come first, whole if they are small.
+        w.add(1, 100);
+        w.add_index(7, 2, Some(4));
+        w.add_index(5, 9, None);
+        w.add_index(5, 9, Some(20));
+        assert!([(5, 9), (7, 0), (7, 1), (7, 2), (7, 3), (1, 100)].iter().all(|r| w.next(false) == Some(*r)) && w.none());
     }
 
     /// A page that is changed while others load it is never seen as it was.
@@ -437,11 +514,11 @@ mod tests {
         limit = 0;
         thread::sleep(LOOK);
         assert!(pool.tend(&|_, _| Room { bytes: limit, alone: false }) == IDLE);
-        assert!(files.kept().size() == (0, 0) && pool.loader().wishes().todo.is_empty());
+        assert!(files.kept().size() == (0, 0) && pool.loader().wishes().none());
         assert!(page::lsn(pool.pin_read(1, 7).unwrap().page().unwrap()) == 8);
     }
 
-    /// The page that was asked for is checked, its neighbours aren't in the way.
+    /// A damaged page isn't kept, its neighbours are, and who asks for it is told.
     #[test]
     fn with_a_damaged_neighbour() {
         let files = some("damaged", 40);
@@ -452,9 +529,46 @@ mod tests {
         let mut lane = crate::Lane::new(files.clone());
         lane.write_run(1, 35, &bad).unwrap();
         let loader = Loader::new(files.clone());
-        assert!(page::lsn(&loader.with_neighbours(1, 33).unwrap()) == 34);
+        loader.load(1, 32, 8).unwrap();
         assert!((32..40).all(|n| files.kept().has((1, n)) == (n != 35)));
-        assert!(loader.with_neighbours(1, 35).is_err() && loader.read(1, 35).is_err());
-        assert!(loader.with_neighbours(1, 40).is_err());
+        assert!(page::lsn(&loader.read(1, 33).unwrap()) == 34);
+        assert!(loader.read(1, 35).is_err() && loader.load(1, 33, 8).is_err());
+    }
+
+    /// Several threads load each piece once, no more of them at a time than may
+    /// be, and an index before the table.
+    #[test]
+    fn many_hands_in_one_line() {
+        let files = some("hands", 2000);
+        files.create(2).unwrap();
+        files.extend_by(2, 300).unwrap();
+        for n in 0..300 {
+            let mut p = image(u64::from(n) + 1);
+            p[13] = 2;
+            files.write_page(2, n, &p).unwrap();
+        }
+        files.kept().set_limit(64 << 20);
+        let loader = Arc::new(Loader::new(files.clone()));
+        for run in 0..16 { loader.wishes().add(1, run); }
+        loader.wish(2, 299, true);
+        loader.depth.store(3, Ordering::Relaxed);
+        let first: Vec<Piece> = (0..3).map(|_| loader.take().unwrap()).collect();
+        assert!(first == [(2, 0, 32), (2, 32, 32), (2, 64, 32)] && loader.take().is_none());
+        for (rel, first, count) in first {
+            loader.load(rel, first, count).unwrap();
+            loader.line().taken -= 1;
+        }
+        loader.depth.store(40, Ordering::Relaxed);
+        Loader::hire(&loader);
+        assert!(loader.hands.load(Ordering::Relaxed) <= HANDS);
+        for _ in 0..2000 {
+            if loader.hands.load(Ordering::Relaxed) == 0 { break; }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(files.kept().size().1 == 2300 && loader.wishes().none() && loader.line().taken == 0);
+        // What is here isn't read again.
+        loader.wishes().known.clear();
+        loader.wish(2, 5, true);
+        assert!(loader.take().is_none() && loader.wishes().none());
     }
 }

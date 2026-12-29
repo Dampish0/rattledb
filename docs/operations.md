@@ -158,17 +158,20 @@ system's cache, which holds whole pages. `--packed-pages` takes:
   can't see how much it may use.
 - `off`: nothing. The system's cache is all there is, as in earlier versions.
 
-The limit covers all that the packed pages take. Beside it are up to 16 MB that
-the system holds for the thread that loads, and 32 MB for each of the two scans
+The limit covers all that the packed pages take. Beside it are up to 64 MB, and
+at most a sixteenth of the limit, that the system holds for the threads that load, and 32 MB for each of the two scans
 that may read ahead at a time.
 
-While there is room, a thread goes through the files and reads what lies around
-the pages that sessions miss. It goes by what a page and a sync of the log take
-with it and without. Sessions keep about two thirds of the speed that they have
-with nothing in memory, so it reads the more, the more pages are there already;
-a page takes at most three times as long meanwhile, and a sync one and a half
-times. On disks where a read of 256 kB takes no longer
-than one of 8 kB, sessions read the neighbours themselves.
+While there is room, up to four threads, one for four processors, read what lies around the pages that
+sessions miss: first all of an index of which a page was missed, then the tables,
+in the order of the files. The loader compares what a page and a sync of the log
+take with it and without. It begins with little, about an eighth of the time that
+sessions wait for the disk. Then it takes four fifths of what it has spared them, so
+sessions should be about as fast as without it, or faster, while memory fills. A
+single read takes longer meanwhile, up to three times as long. If sessions
+don't ask for what was loaded, it pauses.
+
+Once memory is full, pages of tables leave long before those of indexes.
 
 After a start this memory is empty, and it fills as pages are read.
 

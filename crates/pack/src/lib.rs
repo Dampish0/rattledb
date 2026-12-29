@@ -18,6 +18,8 @@
 //! No bytes make this crate panic, read or write outside its slices, or
 //! allocate more than its caller asked for.
 
+pub mod dense;
+
 use std::cell::RefCell;
 
 /// The shortest repetition that is worth naming.
@@ -63,6 +65,7 @@ fn same(s: &[u8], a: usize, b: usize) -> usize {
 
 /// Copy `n` bytes from `s` at `from` to `out` at `to`. Up to 16 bytes behind
 /// them may change too, as a copy of a fixed length is a good deal faster.
+#[inline(always)]
 fn copy(out: &mut [u8], to: usize, s: &[u8], from: usize, n: usize) -> Option<()> {
     if n <= 16 {
         if let (Some(a), Some(b)) = (s.get(from..)?.first_chunk::<16>(), out.get_mut(to..)?.first_chunk_mut::<16>()) {
