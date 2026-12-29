@@ -1272,3 +1272,31 @@ fn the_form_of_the_keys_is_part_of_the_signature() {
         assert!(Btree::open(pool, 1, own.clone()).is_ok());
     }
 }
+
+/// Whoever waits for a leaf, as for one that has to be read first, keeps no
+/// page above it from the others.
+#[test]
+fn a_leaf_that_is_waited_for_is_in_nobodys_way() {
+    let (tree, log) = start("waited", 64, spec(Type::Int8, true));
+    let mut append = |r: u32, n: u32, op: &BtreeOp| log.append(r, n, op);
+    for i in 0..5000i64 { tree.insert(&[Value::Int8(i)], (1, 1), &mut append).unwrap(); }
+    let meta = tree.meta().unwrap();
+    assert!(meta.height > 1);
+    let first = tree.spec.key(&[Value::Int8(0)]).unwrap();
+    let (n, held) = tree.descend(&meta, Some(first.as_slice()), false).unwrap();
+    assert!(n != meta.root);
+    let (tell, told) = std::sync::mpsc::channel();
+    let tree = &tree;
+    std::thread::scope(|s| {
+        let other = tell.clone();
+        s.spawn(move || { tell.send((0, tree.lookup(&[Value::Int8(0)]).unwrap().len())).unwrap(); });
+        // It has come as far as it can by then.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        s.spawn(move || { other.send((1, tree.lookup(&[Value::Int8(4999)]).unwrap().len())).unwrap(); });
+        let got = told.recv_timeout(std::time::Duration::from_secs(20));
+        // So that both end in any case.
+        drop(held);
+        assert!(got.unwrap() == (1, 1));
+        assert!(told.recv().unwrap() == (0, 1));
+    });
+}
