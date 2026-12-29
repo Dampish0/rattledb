@@ -148,20 +148,13 @@ impl Temporary {
     pub(super) fn range<F>(&self,id: u32,lo: Bound,hi: Bound,direction: Direction,mut visit: F) -> Result<(),SqlError>
     where F: FnMut(&[u8],Tid) -> Result<bool,SqlError> {
         let (spec,pairs) = self.objects.get(&id).and_then(|r| r.index.as_ref()).ok_or_else(corrupt)?;
-        let edge = |b: Bound| -> Result<Option<Vec<u8>>,SqlError> {
-            match b { Bound::Unbounded => Ok(None),Bound::Included(v)|Bound::Excluded(v) => Ok(Some(btree::encode(&spec.columns,v)?)) }
-        };
-        let low = edge(lo)?;
-        let high = edge(hi)?;
-        let mut iter = pairs.iter();
+        let Some((from,to)) = btree::interval(&spec.columns,lo,hi)? else { return Ok(()); };
+        // A map has no range whose end comes before its start.
+        if to.as_ref().map_or(false,|to| *to <= from) { return Ok(()); }
+        let end = to.map_or(std::ops::Bound::Unbounded,std::ops::Bound::Excluded);
+        let mut iter = pairs.range((std::ops::Bound::Included(from),end));
         let backward = direction == Direction::Backward;
         while let Some((k,tids)) = if backward { iter.next_back() } else { iter.next() } {
-            if let Some(a) = &low {
-                if k < a || (matches!(lo,Bound::Excluded(_)) && k.starts_with(a)) { continue; }
-            }
-            if let Some(b) = &high {
-                if k >= b && (!k.starts_with(b) || matches!(hi,Bound::Excluded(_))) { continue; }
-            }
             let mut list = tids.iter();
             while let Some(&tid) = if backward { list.next_back() } else { list.next() } {
                 if !visit(k,tid)? { return Ok(()); }

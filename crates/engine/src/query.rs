@@ -654,6 +654,14 @@ impl Plan {
 
     pub(super) fn unlimited(&self) -> bool { self.limit.is_none() }
 
+    /// Whether it wants the first rows in some order, `most` at most and the
+    /// same number each time.
+    pub(super) fn wants_first(&self, engine: &Execution, most: i64) -> bool {
+        if self.sort.is_empty() || self.offset.is_some() || self.with_ties || self.distinct.is_some() { return false; }
+        let limit = self.limit.as_ref().and_then(|b| access::literal(engine,b,Type::Int8));
+        matches!(limit,Some(Value::Int8(n)) if n <= most)
+    }
+
     /// Whether its LIMIT leaves at least one of the rows that there are, as
     /// [`Plan::for_exists`] has it.
     pub(super) fn leaves_one(&self) -> bool {

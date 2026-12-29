@@ -1262,22 +1262,16 @@ impl SnapshotGuard {
 
     pub(crate) fn range<F>(&self, rel: u32, lo: Bound, hi: Bound, dir: Direction, mut visit: F)
         -> Result<(),SqlError> where F: FnMut(&[u8],Tid) -> Result<bool,SqlError> {
-        if let Some(live) = self.live() {
-            let Some((from,to)) = btree::interval(&self.spec(rel)?.columns,lo,hi)? else { return Ok(()); };
-            return live.range(rel,from,to,dir == Direction::Backward,&mut visit);
-        }
-        let index = self.0.image.indexes.get(&rel).ok_or_else(corrupt)?;
-        let pred = self.range_pred(rel, lo, hi)?;
+        let Some((from,to)) = btree::interval(&self.spec(rel)?.columns,lo,hi)? else { return Ok(()); };
         let backward = dir == Direction::Backward;
-        let from = pred.low.as_ref().map(|a| (Key::of(a),(0,0)));
-        index.pairs.walk(from.as_ref(),backward,|((k,tid),_)| {
+        if let Some(live) = self.live() { return live.range(rel,from,to,backward,&mut visit); }
+        let index = self.0.image.indexes.get(&rel).ok_or_else(corrupt)?;
+        // It begins at one bound and stops at the other.
+        let first = if backward { to.as_ref() } else { Some(&from).filter(|k| !k.is_empty()) }.map(|k| (Key::of(k),(0,0)));
+        index.pairs.walk(first.as_ref(),backward,|((k,tid),_)| {
             let k = k.as_slice();
-            if let Some(a) = &pred.low {
-                if k < a.as_slice() || (!pred.lo_inc && k.starts_with(a)) { return Ok(!backward); }
-            }
-            if let Some(b) = &pred.high {
-                if k >= b.as_slice() && (!k.starts_with(b) || !pred.hi_inc) { return Ok(backward); }
-            }
+            let past = if backward { k < from.as_slice() } else { to.as_ref().map_or(false,|b| k >= b.as_slice()) };
+            if past { return Ok(false); }
             visit(k,*tid)
         })
     }

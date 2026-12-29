@@ -790,6 +790,23 @@ impl<'a> Path<'a> {
         self.entries(&tx,most)
     }
 
+    /// Whether its index has more than `most` rows with the values that its
+    /// one range begins with, whatever the ends of that are.
+    pub fn crowded(&self, engine: &Engine, most: usize) -> Result<bool, SqlError> {
+        let (Some(index),[(lo,hi)]) = (self.index,self.spans.as_slice()) else { return Ok(false); };
+        let key: Row = lo.key.iter().zip(&hi.key).take_while(|(a,b)| a == b).map(|(a,_)| a.clone()).collect();
+        let key = Endpoint { key, inclusive: true };
+        let mut found = 0usize;
+        let tx = engine.tx()?;
+        // What a serializable transaction only counts would count as read.
+        if tx.ssi_session().is_some() { return Ok(true); }
+        tx.range(index.oid,key.edge(),key.edge(),Direction::Forward,|_,_| {
+            found = found.saturating_add(1);
+            Ok(found <= most)
+        })?;
+        Ok(found > most)
+    }
+
     /// Whether an index other than a btree finds the rows for which `term` is
     /// true, and these are few.
     pub fn searches(engine: &Execution, table: &Table, term: &Bound) -> Result<bool, SqlError> {

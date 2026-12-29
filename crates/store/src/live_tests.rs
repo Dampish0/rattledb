@@ -332,3 +332,119 @@ fn lost_snapshots() {
     let anew = world.first();
     ok(compare(world.rel, world.index, &anew.live, &anew.whole, &mut world.dice));
 }
+
+/// Reads that begin and end at bounds: many equal keys at them, NULLs at
+/// either end, falling columns and bounds beyond both ends. An image, a
+/// snapshot of the store, both below private changes, the files and a
+/// temporary index give what a search through all pairs gives.
+#[test]
+fn bounds_from_either_end() {
+    for form in 0..8usize {
+        let column = |desc: bool, nulls_first: bool| btree::Column { ty: types::Type::Int4, desc, nulls_first, short: false };
+        let spec = || btree::Spec { name: "ends".to_string(), unique: false,
+            columns: vec![column(form & 1 != 0, form & 2 != 0), column(form & 4 != 0, form & 1 != 0)] };
+        let mut dice = Dice(0x9e37_79b9 + form as u64);
+        let number = |n: usize, none: usize| if n >= none { Value::Null } else { Value::Int4(n as i32) };
+        // Key 3 alone takes more than one leaf, and 7 to 9 aren't there.
+        let mut rows: Vec<(Vec<Value>, Tid)> = (0..6000u32).map(|i| {
+            let a = if dice.next(3) == 0 { 3 } else { dice.next(24) };
+            (vec![number(if (7..10).contains(&a) { 12 } else { a }, 21), number(dice.next(9), 7)], (i + 1, 0))
+        }).collect();
+        rows.sort_by_key(|(row, tid)| (ok(spec().key(row)), *tid));
+        let db = ok(Store::open(&scratch(&format!("ends{form}")), Options { frames: 256, segment_size: 1 << 22, checkpoint_bytes: 0,
+            synchronous_commit: true, packed: crate::Keep::Auto }));
+        let mut tx = ok(db.begin());
+        let index = ok(tx.build_index(spec(), &rows));
+        ok(tx.commit());
+        let begin = || { let mut tx = ok(db.begin()); ok(tx.open_index(index, spec())); tx.statement(1, 1 << 16); tx };
+        let (some, all) = (Budget::new(1 << 26), Budget::new(1 << 28));
+        let mut tx = begin();
+        let Some(live) = ok(tx.prepare_first_live(&some, 1, 1)) else { panic!("no snapshot"); };
+        ok(tx.commit());
+        let mut tx = begin();
+        let Some(whole) = ok(tx.prepare_image(None, &all, 1, 1)) else { panic!("no image"); };
+        ok(tx.commit());
+        assert!(live.is_live() && !whole.is_live());
+        let mut temporary = crate::Temporary::default();
+        let keys = |rows: &[(Vec<Value>, Tid)]| {
+            let mut keys: Vec<(Vec<u8>, Tid)> = rows.iter().map(|(row, tid)| (ok(spec().key(row)), *tid)).collect();
+            keys.sort();
+            keys
+        };
+        let kept = ok(temporary.build(spec(), crate::Keys::new(keys(&rows))));
+        let stored = begin();
+        for changed in [false, true] {
+            let (mut live, mut whole) = (live.clone(), whole.clone());
+            if changed {
+                // Own changes, most of them at keys that are bounds below.
+                let mut edits = Vec::new();
+                for i in 0..400u32 {
+                    let place = dice.next(rows.len());
+                    if i % 2 == 0 {
+                        let (row, tid) = rows.swap_remove(place);
+                        assert!(ok(temporary.pair(kept, &row, tid, false)));
+                        edits.push((1, Edit::Pair(index, ok(spec().key(&row)), tid, false)));
+                    } else {
+                        let row = vec![number([3, 8, 0, 20, 22][dice.next(5)], 21), number(dice.next(9), 7)];
+                        let tid = (10_000 + i, 0);
+                        assert!(ok(temporary.pair(kept, &row, tid, true)));
+                        edits.push((1, Edit::Pair(index, ok(spec().key(&row)), tid, true)));
+                        rows.push((row, tid));
+                    }
+                }
+                live = ok(live.fork(&live.private_meter()));
+                ok(live.stage_all(&edits, usize::MAX));
+                whole = ok(whole.fork(&whole.private_meter()));
+                ok(whole.stage_all(&edits, usize::MAX));
+            }
+            let sorted = keys(&rows);
+            let mut met = 0;
+            for _ in 0..400 {
+                // One column, both or none; -1 and 40 are beyond all keys.
+                let mut edge = || -> (usize, Vec<Value>) {
+                    let first = [Value::Int4(-1), Value::Int4(0), Value::Int4(3), Value::Int4(3), Value::Int4(8), Value::Int4(20),
+                        Value::Int4(40), Value::Null][dice.next(8)].clone();
+                    let second = number(dice.next(9), 7);
+                    (dice.next(5), if dice.next(2) == 0 { vec![first] } else { vec![first, second] })
+                };
+                let (low, high) = (edge(), edge());
+                let (lo, hi) = (as_bound(&low), as_bound(&high));
+                let (a, b) = (ok(btree::encode(&spec().columns, &low.1)), ok(btree::encode(&spec().columns, &high.1)));
+                let mut right: Vec<(Vec<u8>, Tid)> = sorted.iter().filter(|(k, _)| {
+                    let above = match lo { Bound::Unbounded => true, Bound::Included(_) => *k >= a, Bound::Excluded(_) => *k > a && !k.starts_with(&a) };
+                    let below = match hi { Bound::Unbounded => true, Bound::Included(_) => *k < b || k.starts_with(&b), Bound::Excluded(_) => *k < b };
+                    above && below
+                }).cloned().collect();
+                if !right.is_empty() { met += 1; }
+                let most = if dice.next(2) == 0 { 1 + dice.next(5) } else { usize::MAX };
+                for dir in [Direction::Forward, Direction::Backward] {
+                    let wanted: Vec<_> = right.iter().take(most).cloned().collect();
+                    let mut found = Vec::new();
+                    let mut take = |key: &[u8], tid: Tid| { found.push((key.to_vec(), tid)); Ok(found.len() < most) };
+                    ok(live.range(index, lo, hi, dir, &mut take));
+                    assert!(found == wanted);
+                    found.clear();
+                    let mut take = |key: &[u8], tid: Tid| { found.push((key.to_vec(), tid)); Ok(found.len() < most) };
+                    ok(whole.range(index, lo, hi, dir, &mut take));
+                    assert!(found == wanted);
+                    found.clear();
+                    let mut take = |key: &[u8], tid: Tid| { found.push((key.to_vec(), tid)); Ok(found.len() < most) };
+                    ok(temporary.range(kept, lo, hi, dir, &mut take));
+                    assert!(found == wanted);
+                    if !changed {
+                        found.clear();
+                        let mut take = |key: &[u8], tid: Tid| { found.push((key.to_vec(), tid)); Ok(found.len() < most) };
+                        ok(stored.range(index, lo, hi, dir, &mut take));
+                        assert!(found == wanted);
+                    }
+                    right.reverse();
+                }
+            }
+            assert!(met > 100);
+        }
+    }
+}
+
+fn as_bound(edge: &(usize, Vec<Value>)) -> Bound<'_> {
+    match edge.0 { 0 => Bound::Unbounded, 1 | 2 => Bound::Included(&edge.1), _ => Bound::Excluded(&edge.1) }
+}

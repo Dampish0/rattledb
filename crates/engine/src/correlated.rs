@@ -3,7 +3,8 @@
 //!
 //! Read once for each outer row, their tables would be scanned as often.
 //! If an index finds what one outer row asks for, that is how the first
-//! thousand are answered. Otherwise from the second row on, the rows that pass the subquery's own conditions
+//! thousand are answered, and all if it has the few rows of a LIMIT next to
+//! each other. Otherwise from the second row on, the rows that pass the subquery's own conditions
 //! are kept for the statement, by the values that have to be equal. The
 //! subquery then runs over the few that match, and applies its whole WHERE
 //! to them again. PostgreSQL gets there with semi-joins, hashed subplans
@@ -36,6 +37,15 @@ const RUN: f64 = 1000.0;
 /// How often an index finds the rows before they are kept: a few lookups cost
 /// less than a big table.
 pub(super) const LOOKUPS: usize = 1000;
+
+/// How many first rows an index finds sooner than the kept rows are sorted.
+const FIRST: i64 = 32;
+
+/// Of how many rows of a key the index gives the first ones sooner.
+const CROWD: usize = 32;
+
+/// How many outer rows may ask for a key with fewer before those are kept.
+const TRIES: usize = 8;
 
 /// The rows of a subquery by the values that outer rows are compared with.
 pub(crate) struct Matches {
@@ -568,6 +578,7 @@ impl Plan {
         let Some(id) = self.id.0 else { return Ok(None); };
         if outer.is_empty() || self.filter.is_none() || self.alone() || e.engine.settings.changing() { return Ok(None); }
         let seen = e.memo()?.matches.get(&id).cloned();
+        let leads = match &seen { Some(Seen::Ran(n)) if *n <= TRIES => self.leads(e, outer)?, _ => None };
         let next = match seen {
             Some(Seen::Plain | Seen::Known(_)) => return Ok(None),
             Some(Seen::Kept(m)) => return match m.find(e, outer) {
@@ -575,6 +586,8 @@ impl Plan {
                 found => found.map(Some),
             },
             None => if self.steady(e) { Seen::Ran(1) } else { Seen::Plain },
+            Some(Seen::Ran(_)) if leads == Some(true) => Seen::Plain,
+            Some(Seen::Ran(n)) if leads == Some(false) => Seen::Ran(if n < TRIES { n.saturating_add(1) } else { LOOKUPS }),
             Some(Seen::Ran(n)) if n < LOOKUPS && self.looks_up(e, outer)? => Seen::Ran(n.saturating_add(1)),
             Some(Seen::Ran(n)) if n < LOOKUPS && (n > 1 || self.turns(e, outer)? > 1) =>
                 Seen::Ran(if n > 1 { n.saturating_add(1) } else { LOOKUPS.saturating_sub(self.turns(e, outer)?).max(2) }),
@@ -615,6 +628,19 @@ impl Plan {
         let asked: BTreeSet<usize> = terms.iter().enumerate()
             .filter(|(_, t)| matches!(reads(t, self.width), Some((true, true)))).map(|(n, _)| n).collect();
         Ok(self.path(e, table, only, outer)?.looks_up(&asked))
+    }
+
+    /// Whether an index has the few rows that it wants for one outer row next
+    /// to each other and in its order, as for `WHERE k = o.k AND day <= o.day
+    /// ORDER BY day DESC LIMIT 1`, and if so, whether the key has many more.
+    fn leads(&self, e: &Execution, outer: &[Value]) -> Result<Option<bool>, SqlError> {
+        if !self.wants_first(e, FIRST) { return Ok(None); }
+        let Some((table, only)) = self.base(e.engine)? else { return Ok(None); };
+        if table.oid < join::FIRST_USER { return Ok(None); }
+        let terms = access::terms(self.filter.as_ref()).len();
+        let path = self.path(e, table, only, outer)?;
+        if !path.follows() || !(0..terms).all(|n| path.used.contains(&n)) { return Ok(None); }
+        Ok(Some(path.crowded(e.engine, CROWD)?))
     }
 
     /// Whether another scan of its sources gives the same rows.

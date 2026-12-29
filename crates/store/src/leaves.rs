@@ -1762,34 +1762,44 @@ impl<T: Entry> Pages<T> {
         Ok(())
     }
 
-    /// Visit the entries from `from` on while `each` returns true;
-    /// backwards, from the end down to the leaf where `from` belongs.
+    /// Visit the entries from `from` on while `each` returns true, or
+    /// backwards those before `from`, the last of them first. Without `from`
+    /// it begins at the end where the reading starts.
     pub(crate) fn walk<F>(&self, from: Option<&T::Key>, backward: bool, mut each: F) -> Result<(),SqlError>
     where F: FnMut(&T) -> Result<bool,SqlError> {
-        let first = from.map_or(0, |k| self.twig(k));
-        let mut at = if backward { self.twigs.len() } else { first };
-        let mut low = from.filter(|_| !backward);
+        // What comes after all entries belongs behind the last part.
+        let last = self.twigs.len().saturating_sub(1);
+        let mut at = match from {
+            Some(k) if backward => self.twig(k).min(last),
+            Some(k) => self.twig(k),
+            None => if backward { last } else { 0 },
+        };
+        let mut edge = from;
         loop {
-            if backward {
-                if at <= first { return Ok(()); }
-                at = at.saturating_sub(1);
-            }
             let Some(twig) = self.twigs.at(at) else { return Ok(()); };
-            let start = match from { Some(k) if at == first => twig.leaf(k), _ => 0 };
-            let mut places = start..twig.leaves.len();
+            let leaves = twig.leaves.len();
+            let mut places = match edge {
+                Some(k) if backward => 0..twig.leaf(k).saturating_add(1).min(leaves),
+                Some(k) => twig.leaf(k)..leaves,
+                None => 0..leaves,
+            };
             while let Some(n) = if backward { places.next_back() } else { places.next() } {
                 let Some(leaf) = twig.leaves.at(n) else { break; };
                 let items = Leaf::load(leaf,false)?;
-                let before = match low.take() {
-                    Some(k) => match items.binary_search_by(|e| e.key().cmp(k)) { Ok(i) | Err(i) => i },
-                    None => 0,
+                let before = edge.take().map(|k| match items.binary_search_by(|e| e.key().cmp(k)) { Ok(i) | Err(i) => i });
+                let part = match before {
+                    Some(i) if backward => items.get(..i),
+                    Some(i) => items.get(i..),
+                    None => items.get(..),
                 };
-                let mut rows = items.get(before..).unwrap_or(&[]).iter();
+                let mut rows = part.unwrap_or(&[]).iter();
                 while let Some(e) = if backward { rows.next_back() } else { rows.next() } {
                     if !each(e)? { return Ok(()); }
                 }
             }
-            if !backward { at = at.saturating_add(1); }
+            if !backward { at = at.saturating_add(1); continue; }
+            if at == 0 { return Ok(()); }
+            at = at.saturating_sub(1);
         }
     }
 
@@ -2906,6 +2916,36 @@ mod tests {
         assert!(merged.clone().merge((0..9).map(|i| entry(100_000 + i)).collect(), &home, helpers).is_err());
         drop((merged, single));
         assert!(meter.live() == 0);
+    }
+
+    /// A walk gives at once what belongs to its edge, from either side of it,
+    /// and nothing that lies before: what it passed over would be read in vain.
+    #[test]
+    fn walks_begin_at_the_edge() {
+        let home = Home { meter: Arc::new(Meter::new(1 << 30, None)), cache: None };
+        let entry = |n: u32| ((Key::of(&n.to_be_bytes()), (n, 1)), ());
+        let mut pages: Pages<PairEntry> = Pages::default();
+        let mut all: std::collections::BTreeSet<u32> = Default::default();
+        assert!(pages.walk(Some(&entry(5).0), true, |_| Ok(true)).is_ok());
+        // Many twigs, then parts that were replaced here and there.
+        for (from, step, count) in [(1000u32, 10u32, 40_000u32), (1003, 5000, 60), (200_001, 10, 900), (500_000, 1, 300)] {
+            assert!(pages.merge((0..count).map(|i| entry(from + i * step)).filter(|e| all.insert(e.0.1.0)).collect(), &home, 0).is_ok());
+            assert!(pages.twigs.len() > 1);
+            for i in 0..3000u32 {
+                let edge = match i { 0 => 0, 1 => 1000, 2 => u32::MAX, _ => i.wrapping_mul(2_654_435_761) % 520_000 };
+                for backward in [false, true] {
+                    let mut seen = Vec::new();
+                    let most = 1 + (i as usize % 3) * 150;
+                    assert!(pages.walk(Some(&entry(edge).0), backward, |e| { seen.push(e.0.1.0); Ok(seen.len() < most) }).is_ok());
+                    let right: Vec<u32> = if backward { all.range(..edge).rev().take(most).copied().collect() }
+                        else { all.range(edge..).take(most).copied().collect() };
+                    assert!(seen == right);
+                }
+            }
+            let mut seen = Vec::new();
+            assert!(pages.walk(None, true, |e| { seen.push(e.0.1.0); Ok(true) }).is_ok());
+            assert!(seen.iter().rev().eq(all.iter()));
+        }
     }
 
     /// A short lookup gives what a whole one does or nothing, and mostly the
