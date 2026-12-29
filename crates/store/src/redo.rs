@@ -2,7 +2,7 @@
 //! several threads if the log is long. Each thread has its own pages, by their
 //! place, so that every page sees its changes in the order of the log. What
 //! isn't a change of one page is done by the thread that reads (`Restart`).
-use crate::corrupt;
+use crate::{corrupt, images};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{Builder, JoinHandle};
@@ -50,11 +50,12 @@ pub(crate) struct Change {
     pub block: u32,
 }
 
-pub(crate) fn is_index(payload: &[u8]) -> bool { matches!(payload.first(), Some(32..=42 | 44..=47)) }
+pub(crate) fn is_index(payload: &[u8]) -> bool { matches!(images::told(payload).first(), Some(32..=42 | 44..=47)) }
 
 /// Whether a change replaces the whole page.
 pub(crate) fn is_image(payload: &[u8]) -> bool {
-    if is_index(payload) { btree::is_image(payload) } else { storage::is_image(payload) }
+    let told = images::told(payload);
+    if is_index(told) { btree::is_image(told) } else { storage::is_image(told) }
 }
 
 /// The pages of late. A long log changes the same ones again and again, in no
@@ -149,6 +150,9 @@ impl Pages {
 }
 
 fn change(page: &mut Page, c: Change, payload: &[u8]) -> Result<(), SqlError> {
+    if page::lsn(page) >= c.lsn { return Ok(()); }
+    let plain = images::plain(payload)?;
+    let payload = plain.as_deref().unwrap_or(payload);
     if is_index(payload) { btree::redo(page, payload, c.lsn) } else { storage::redo(page, payload, c.lsn) }
 }
 

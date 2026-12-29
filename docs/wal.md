@@ -220,7 +220,7 @@ are `Feature` in `crates/wal/src/features.rs`:
 | 0 | fills: values that an UPDATE gave a column [without writing the rows](dml.md#the-same-value-in-a-new-column) | yes, since the first such UPDATE |
 | 1 | [packed long values](store.md#packed-values) | yes, since the first long value that saves an eighth of its room |
 | 2 | [short time keys](indexes.md#short-keys-of-dates-and-times) in indexes | yes, since the first index on a date or time that 0.7.0 builds |
-| 3 | packed page images in the log | no |
+| 3 | [packed page images](#packed-page-images) in the log | yes, since the first transaction with `wal_compression` on |
 
 Before the first byte of a new form can reach the log or a file, the writer
 calls `Store::need`. The first call for a feature takes these steps, and later
@@ -253,6 +253,32 @@ reads always has its bit in the file.
 0.6.0 refuses a version 4 file with `wrong control file length`, and a
 log with tag 10 with `unknown WAL record type 10`. As a standby it stops at the
 record and keeps what it has. So upgrade the standbys before the primary.
+
+### Packed page images
+
+The first change of a page after a checkpoint logs all of it, 8 kB, and most of
+the log of scattered small changes is that. With
+[`wal_compression`](settings.md#wal_compression) on, such an image is packed if
+that saves a sixteenth of the page. It is off by default.
+
+The payload of a PageRedo record is then:
+
+| Bytes | Content |
+| --- | --- |
+| 1 | 9 |
+| 1 | the tag that it would have as it is: 6 for a [page of rows](storage.md), 32, 33, 34, 37, 38, 42 or 44 for one of an [index](btree.md) |
+| | the page in the form of [packed values](store.md#packed-values), to the end of the record |
+
+All images of a page are packed, those of loads, new indexes and rollbacks too.
+What reads the log, which is recovery, standbys and base backups, unpacks an
+image before it applies it, and skips it before that if the page has a newer
+state (`crates/store/src/images.rs`). An image is unpacked into the room of one
+page. Bytes that don't make exactly one page are a damaged log, XX001.
+
+Feature 3 is set when the first transaction begins to write with the setting
+on, not with the first image, since images are also made by threads that can't wait
+for a sync. A small commit packs up to 512 images before it is its
+turn to commit, so that it doesn't hold up others with them.
 
 The records of runs of rows and pairs ([row store](store.md)) are new in
 0.5.0. They travel inside Logical and PageRedo records, whose format stays the

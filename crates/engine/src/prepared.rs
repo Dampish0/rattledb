@@ -75,6 +75,7 @@ impl Engine {
     pub fn open_prepared(&mut self, xid: u64) -> Result<(), SqlError> {
         if self.batch.get_mut().is_some() { return Err(no_transaction()); }
         let mut tx = self.store()?.begin_as(xid)?;
+        tx.pack_images(self.store()?,snapshot::packs(&self.settings));
         tx.temp = std::mem::take(&mut self.temporary.data);
         *self.batch.get_mut() = Some(tx);
         Ok(())

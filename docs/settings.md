@@ -37,6 +37,27 @@ An unknown name gives `42704`, and a value of the wrong type or outside its
 range gives `22023`, both with PostgreSQL's message and hint.
 `synchronous_commit = remote_apply` gives `0A000`.
 
+### `wal_compression`
+
+Off by default. `on` or `pglz` [packs the page images](wal.md#packed-page-images) in the log,
+which makes the log shorter. With 400,000 rows of 90 bytes, a third of them
+random, an `UPDATE` of one row in 100 after a checkpoint logged 5.0 kB per row
+instead of 8.4, one of every tenth row 0.8 kB instead of 1.2, one of all rows 63 bytes
+instead of 108, and an `INSERT ... SELECT` 84 instead of 136. That is less to
+write, to send to standbys and to keep in an archive, but one processor packs
+about 45,000 pages per second: with the log in memory, the first two took 121 ms
+instead of 54 and 190 instead of 109. So it pays where the disk or the network is slow.
+
+Only a superuser can set it, for a session, a role or a database, as in
+PostgreSQL. Both values mean rattleDB's own form, and `SHOW` says `pglz` for
+both. `lz4` and `zstd` give `22023`. It counts from the next transaction on; for the
+one that is open it may or may not. Work that belongs to no session, such as the
+background vacuum, leaves its images as they are.
+
+Once a transaction has written with it on, 0.6.0 and older can't open the
+data directory any more, also after it is off again, and a standby of such a
+build stops there. Upgrade the standbys first ([needed features](wal.md#needed-features)).
+
 ## Server settings
 
 | Setting | Value | Set by |

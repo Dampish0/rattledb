@@ -78,8 +78,8 @@ struct Noting<'a> {
 
 impl EditLog for Noting<'_> {
     fn image(&mut self, n: u32, lsn: u64) -> Result<Option<u64>, SqlError> {
-        let Some(i) = self.tx.images.iter().position(|r| r.rel == self.rel && r.n == n) else { return Ok(None); };
-        let ready = self.tx.images.swap_remove(i);
+        let Ok(i) = self.tx.images.binary_search_by_key(&(self.rel, n), |r| (r.rel, r.n)) else { return Ok(None); };
+        let ready = self.tx.images.remove(i);
         // Another commit was faster.
         if ready.lsn != lsn { return Ok(None); }
         let end = self.db.wal.append_page(&ready.frame)?;
@@ -90,7 +90,7 @@ impl EditLog for Noting<'_> {
     fn change(&mut self, tid: Tid, page: &Page, op: &PageOp) -> Result<u64, SqlError> {
         // An image is encoded without a copy in between.
         let logged = match op {
-            PageOp::FullImage(p) => Logged::Page(PageFrame::new(self.rel, tid.0, storage::IMAGE, p.as_slice())?),
+            PageOp::FullImage(p) => Logged::Page((crate::images::Target { file: self.rel, packs: self.db.packs() }).frame(tid.0, storage::IMAGE, p)?),
             _ => Logged::Change(Record::new(0, 0, recovery::page_record(self.rel, tid.0, op))),
         };
         let mut done = None;
@@ -176,6 +176,8 @@ pub struct Txn {
     pub(crate) part: Option<(usize,usize)>,
     /// How many other threads may help to put a private set into the store.
     pub helpers: usize,
+    /// See `pack_images`.
+    pub(crate) packs: bool,
     /// What was made of its private set before the installer lease.
     pub(crate) prebuilt: Option<crate::prebuilt::Prebuilt>,
     /// Records of whole pages for the same purpose.
@@ -281,7 +283,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), plain: BTreeMap::new(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
+            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, packs: false, prebuilt: None, images: Vec::new(), held: Vec::new() }
     }
 
     /// Readers deliberately have no capability to access the live store.
@@ -290,7 +292,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), plain: BTreeMap::new(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, packs: false, prebuilt: None, images: Vec::new(), held: Vec::new() }
     }
 
     /// What this transaction reads from, its own changes included, for
@@ -491,9 +493,10 @@ impl Txn {
         db.map_or(Ok(()), |db| db.need(crate::Feature::PackedValues))
     }
 
-    /// Whether tables may have packed values.
-    pub fn has_packed(&self) -> bool {
-        self.owner.as_ref().or(self.sequencer.as_ref().map(|s| s.home())).map_or(false, |db| db.has(crate::Feature::PackedValues))
+    /// Whether tables may have long values that new rows can get as they are
+    /// stored. Those that didn't pack don't count before one was tried.
+    pub fn has_long(&self) -> bool {
+        codec::failed() || self.owner.as_ref().or(self.sequencer.as_ref().map(|s| s.home())).map_or(false, |db| db.has(crate::Feature::PackedValues))
     }
 
     /// The columns of a table whose long values stay as they are when this
@@ -981,9 +984,8 @@ impl Txn {
                     let op = b.inverse(pin.page()?)?;
                     // A whole page for each row would fill the disk when many are undone.
                     let whole = db.pool.needs_image(pin.page()?);
-                    let redo = if whole { recovery::page_record(b.rel, b.tid.0, &op) }
-                        else { recovery::page_record(b.rel, b.tid.0, &b.blind()) };
-                    let end = db.wal.append(&Record::new(0, 0, redo))?;
+                    let redo = if whole { db.page_change(b.rel, b.tid.0, &op) } else { db.page_change(b.rel, b.tid.0, &b.blind()) };
+                    let end = db.wal.append(&redo)?;
                     s.dirty.entry((b.rel, b.tid.0)).or_insert(end);
                     heap = Some((pin, op));
                 }

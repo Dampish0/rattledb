@@ -29,8 +29,9 @@ CMD = [str(ROOT / "bazel-bin/crates/rattled/rattled"), "--listen", ADDR,
        "--buffers", "2", "--data"]
 
 
-def connect(timeout=30):
-    return pgclient.connect("127.0.0.1", PORT, timeout=timeout)
+def connect(timeout=30, packs=False):
+    """With `packs`, the session logs whole pages packed."""
+    return pgclient.connect("127.0.0.1", PORT, timeout=timeout, **({"wal_compression": "on"} if packs else {}))
 
 
 @contextmanager
@@ -717,7 +718,7 @@ def crash(root, n, audit=False):
               ",".join(f"({i},repeat('x',800))" for i in range(96)))
     with (root / "acks").open("w") as log:
         for i in range(1, n + 1):
-            with server(root) as proc, connect() as c:
+            with server(root) as proc, connect(packs=i % 2 == 0) as c:
                 verify(c, committed, pending, audit, copied)
                 pending = None
                 # Both the ledger and its independent checksum must survive.

@@ -149,6 +149,9 @@ fn pages_numbered_later() {
     let mut short = ok(PageFrame::new(7, 9, &[2], &image[..100]));
     ok(short.renumber(77));
     assert!(short.bytes() == ok(PageFrame::new(7, 77, &[2], &image[..100])).bytes());
+    let mut long = ok(PageFrame::new(7, 9, &[2, 3], &image));
+    ok(long.renumber(77));
+    assert!(long.bytes() == ok(PageFrame::new(7, 77, &[2, 3], &image)).bytes() && long.payload() == [&[2, 3], image.as_slice()].concat());
 }
 
 /// With a thread that syncs the log behind a load, everything still gets to
@@ -427,7 +430,7 @@ fn control_file_with_features() {
         let detail = e.and_then(|e| e.detail).unwrap_or_default();
         assert!(detail.contains(named) || detail.contains("bit 40."), "{}", detail);
     }
-    assert!(supported(8).is_err_and(|e| e.detail.unwrap_or_default().contains("3 (packed page images)")));
+    assert!(supported(15).is_ok() && supported(Feature::Nobodys.bit() | 8).is_err_and(|e| e.detail.unwrap_or_default().ends_with(": bit 60.")));
     // So does a later version of the file, however long it is.
     let mut later = ok(features(4, 0).encode());
     if let Some(v) = later.get_mut(4) { *v = 5; }
@@ -492,7 +495,7 @@ fn a_feature_is_set_once_and_kept() {
     assert!(!wal.has(Feature::TimeKeys) && bits() == Some(0));
     // What this build can't read it can't set either.
     let end = ok(wal.end_lsn());
-    assert!(wal.need(Feature::PackedImages).is_err_and(|e| e.code == "55000") && ok(wal.end_lsn()) == end);
+    assert!(wal.need(Feature::Nobodys).is_err_and(|e| e.code == "55000") && ok(wal.end_lsn()) == end);
 
     // The control file can't be written: the feature isn't there yet.
     let tmp = format!("{}/krait.control.tmp", dir);

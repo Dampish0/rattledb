@@ -135,6 +135,7 @@ impl Engine {
             self.tx_start = micros()?;
             self.settings.begin(self.replication.as_ref().map_or(false, |node| node.standby()));
             let mut tx = store.begin()?;
+            tx.pack_images(store,snapshot::packs(&self.settings));
             tx.temp = std::mem::take(&mut self.temporary.data);
             *self.batch.get_mut() = Some(tx);
         }

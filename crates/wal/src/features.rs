@@ -16,12 +16,15 @@ pub enum Feature {
     TimeKeys = 2,
     /// Page images packed in the log.
     PackedImages = 3,
+    /// No build reads this one.
+    #[cfg(test)]
+    Nobodys = 60,
 }
 
 /// What this build reads: `need` refuses the others. A feature comes in here
 /// together with the code that reads it, or a build would open data that it
 /// takes for something else.
-const BUILT: [Feature; 3] = [Feature::Fills, Feature::PackedValues, Feature::TimeKeys];
+const BUILT: [Feature; 4] = [Feature::Fills, Feature::PackedValues, Feature::TimeKeys, Feature::PackedImages];
 
 impl Feature {
     pub fn bit(self) -> u64 { 1u64.wrapping_shl(self as u32) }

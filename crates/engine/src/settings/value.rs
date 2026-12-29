@@ -125,6 +125,11 @@ fn fraction(s: &Setting, v: f64) -> String {
     general(v)
 }
 
+/// PostgreSQL shows a value that has two names with the first.
+fn named(s: &Setting, choice: &str) -> String {
+    if s.name == "wal_compression" && choice == "on" { "pglz" } else { choice }.to_string()
+}
+
 /// The value SHOW prints for this input.
 pub fn normal(s: &Setting, raw: &str) -> Result<String, SqlError> {
     match s.kind {
@@ -133,11 +138,11 @@ pub fn normal(s: &Setting, raw: &str) -> Result<String, SqlError> {
             None => Err(SqlError::new("22023", format!("parameter \"{}\" requires a Boolean value", s.name))),
         },
         Kind::Enum => {
-            if let Some(c) = s.choices.split(',').find(|c| c.eq_ignore_ascii_case(raw)) { return Ok(c.to_string()); }
+            if let Some(c) = s.choices.split(',').find(|c| c.eq_ignore_ascii_case(raw)) { return Ok(named(s, c)); }
             // PostgreSQL takes Boolean spellings for on and off without listing them.
             if s.choices.split(',').any(|c| c == "off") && !raw.eq_ignore_ascii_case("t") && !raw.eq_ignore_ascii_case("f") {
                 match raw.to_ascii_lowercase().as_str() {
-                    "true" | "yes" | "1" => return Ok("on".to_string()),
+                    "true" | "yes" | "1" => return Ok(named(s, "on")),
                     "false" | "no" | "0" => return Ok("off".to_string()),
                     _ => {}
                 }
@@ -290,7 +295,8 @@ mod tests {
             ("vacuum_cost_delay", "2.5", "2500us"), ("vacuum_cost_delay", "1500us", "1500us"), ("tcp_keepalives_idle", "2min", "2min"),
             ("random_page_cost", "1e10", "1e+10"), ("seq_page_cost", "1.5", "1.5"), ("geqo_seed", "0.33333333333", "0.333333"),
             ("enable_sort", "tr", "on"), ("enable_hashjoin", "of", "off"), ("plan_cache_mode", "FORCE_generic_plan", "force_generic_plan"),
-            ("synchronous_commit", "true", "on")] {
+            ("synchronous_commit", "true", "on"), ("wal_compression", "on", "pglz"), ("wal_compression", "1", "pglz"),
+            ("wal_compression", "PGLZ", "pglz"), ("wal_compression", "no", "off")] {
             assert!(show(name, raw) == Ok(want.to_string()), "{} {} {:?}", name, raw, show(name, raw));
         }
     }
@@ -305,6 +311,7 @@ mod tests {
             ("work_mem", "5000TB", "invalid value for parameter \"work_mem\": \"5000TB\""),
             ("seq_page_cost", "-1", "-1 is outside the valid range for parameter \"seq_page_cost\" (0 .. 1.79769e+308)"),
             ("geqo_seed", "nan", "invalid value for parameter \"geqo_seed\": \"nan\""),
+            ("wal_compression", "lz4", "invalid value for parameter \"wal_compression\": \"lz4\""),
             ("enable_sort", "o", "parameter \"enable_sort\" requires a Boolean value"),
             ("geqo_effort", "11", "11 is outside the valid range for parameter \"geqo_effort\" (1 .. 10)")] {
             assert!(show(name, raw) == Err(want.to_string()), "{} {} {:?}", name, raw, show(name, raw));

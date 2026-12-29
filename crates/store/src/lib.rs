@@ -6,6 +6,7 @@ pub use leaves::{Hints, Whole};
 mod codec;
 mod index;
 mod leafing;
+mod images;
 mod pile;
 pub use pile::{arranged, Alone, Arranged, Pile};
 pub use leaves::Keys;
@@ -81,6 +82,8 @@ mod load_tests;
 mod features_tests;
 #[cfg(test)]
 mod relay_tests;
+#[cfg(test)]
+mod images_tests;
 #[cfg(test)]
 mod renewals_tests;
 #[cfg(test)]
@@ -217,6 +220,8 @@ struct Shared {
     attended: AtomicBool,
     /// The directory was initialized by this open.
     created: bool,
+    /// See `Shared::packs`.
+    packs: AtomicBool,
     prepared: Mutex<prepared::Registry>,
     running: Arc<running::Running>,
     /// By the files of tables that `relay` wrote: the one that first had the
@@ -347,7 +352,7 @@ impl Store {
             replica: received.is_some(), eligible: None, behind: false, touched: None, failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), written: None, counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
         let store = Store { inner: Arc::new(Shared {
             dir: dir.to_string(), options, managed, pool, wal, gate, state: Mutex::new(state),
-            available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), created: control.is_none(),
+            available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), packs: AtomicBool::new(false), created: control.is_none(),
             prepared: Mutex::default(),
             running: Arc::default(),
             origins: Mutex::default(),
@@ -404,6 +409,7 @@ impl Store {
             let reuse = early != 0 && early < self.inner.running.next();
             let xid = if reuse { self.inner.running.install(early); early } else { self.inner.running.draw()? };
             s.active = Some((xid, 0));
+            self.inner.packs.store(false, Ordering::Relaxed);
             let tx = Txn::new(self.inner.clone(), xid, self.space);
             // The ID stays visibly assigned (backend_xid) before any write.
             if reuse { tx.early.set(xid); }

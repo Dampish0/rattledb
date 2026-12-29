@@ -209,6 +209,7 @@ bytes with the CRC field zero. Cache edits invalidate the stored CRC.
 Each eight-byte heap pointer holds a little-endian u16 offset, length,
 state (0 unused, 1 live, 2 dead) and reserved word. Tuples grow downward.
 Compaction preserves live slots and packs in slot order.
+PageOp tag 9 is a [packed image](wal.md#packed-page-images), which the store unpacks before `decode`.
 PageOp tags 1 through 6 denote Init, Insert, Delete, Update, Compact and
 FullImage. Init carries a type byte. Row edits carry a little-endian u16
 slot and, except for Delete, a u16 length and bytes. Images are 8192 bytes.

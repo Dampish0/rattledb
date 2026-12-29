@@ -127,7 +127,7 @@ The packed bytes are a list of steps. Each has a byte with two numbers of four
 bits: how many bytes to copy from here, and how many after that from the value
 so far, less four. 15 says that more follows, in bytes that add up until one is
 not 255. Then come the bytes to copy from here, and how far back the others
-begin (u16). The last step has no second part. There is no other compression
+begin (u16). The last step has no second part, and may have no bytes either. There is no other compression
 on top, such as of single letters: unpacking takes about 1 ms per megabyte.
 
 Reading a packed value checks each length against what is there and against
@@ -141,14 +141,18 @@ leaves a long value as it is copies the stored bytes, and a `DELETE` reads only
 the columns that a key, a condition or somebody else needs. Indexes hold keys as
 they are, not packed.
 
-`INSERT ... SELECT`, `CREATE TABLE AS` and materialized views pass a packed value on
+`INSERT ... SELECT`, `CREATE TABLE AS` and materialized views pass a long value on
 as it is stored (`crates/store/src/kept.rs`, `crates/engine/src/query/passing.rs`) if
 the query reads one table and gives the column itself, for a column of the same type
 that nothing looks at first. The row then has an empty text in its place, and
 beside it the stored row and where in it the value is. Sorting, grouping, `DISTINCT`,
 `LIMIT`, row triggers, `RETURNING`, row security, partitions and serializable
-transactions take the usual way, which unpacks it and packs it again. A long value
-that isn't packed always takes it.
+transactions take the usual way, which unpacks it and packs it again.
+
+A long value that isn't packed passes in the same way, since to try it again would
+be in vain. One of 16 is tried all the same, as those from before 0.7.0 or of a
+column with the storage `EXTERNAL` may pack. Once one does, the others of the same
+thousand rows or so are tried too.
 
 `ALTER TABLE ... ALTER COLUMN ... SET STORAGE EXTERNAL` or `PLAIN` leaves the
 values that are written from then on unpacked, but for packed ones that `INSERT ...

@@ -67,6 +67,8 @@ impl Flat {
 pub struct Layer {
     rel: u32,
     phys: u32,
+    /// Whether the log gets its pages packed.
+    packs: bool,
     xmin: u32,
     indexes: Arc<Vec<Order>>,
 }
@@ -134,12 +136,13 @@ impl Layer {
         let refs: Vec<&[u8]> = rows.rows().map(|r| r.1).collect();
         let (mut counts, mut pages) = (Vec::new(), Vec::new());
         let mut left = refs.as_slice();
+        let to = crate::images::Target { file: self.phys, packs: self.packs };
         let mut n = 0u32;
         while !left.is_empty() {
             let count = heap_page::fitting(left);
             let (part, rest) = left.split_at_checked(count).filter(|p| !p.0.is_empty()).ok_or_else(corrupt)?;
             let image = heap_page::filled(part)?;
-            let frame = PageFrame::new(self.phys, n, ops::IMAGE, image.as_slice())?;
+            let frame = to.frame(n, ops::IMAGE, &image)?;
             counts.push(count);
             pages.push((image, frame));
             left = rest;
@@ -173,7 +176,7 @@ impl Txn {
             let (phys, tree) = self.tree(*index)?;
             orders.push(Order::new(*index, phys, tree.specification().clone(), columns.clone()));
         }
-        Ok(Some(Layer { rel, phys, xmin: self.row_xid()?, indexes: Arc::new(orders) }))
+        Ok(Some(Layer { rel, phys, packs: db.packs(), xmin: self.row_xid()?, indexes: Arc::new(orders) }))
     }
 
     /// Whether no index has one of the slab's keys that it may not have twice.

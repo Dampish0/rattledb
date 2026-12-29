@@ -4,13 +4,14 @@
 //! of the tree ends is found by one pass over their lengths. Then any thread
 //! can make any leaf, before anybody has a lock. The tree logs them in their
 //! order and takes them as they are.
-use crate::corrupt;
+use crate::{corrupt, images};
+use crate::images::{Making, Target};
 use crate::index::Building;
 use crate::leaves::Keys;
 use crate::run::build;
 use btree::{BtreeOp, Filling, Laid, Leaf, MadeLeaves, NewPages, LEAF};
 use std::collections::VecDeque;
-use storage::{Page, PAGE_SIZE};
+use storage::Page;
 use types::SqlError;
 use wal::PageFrame;
 
@@ -67,24 +68,24 @@ pub(crate) type Leaves = VecDeque<(u32, Made)>;
 
 type Made = Result<PageFrame, SqlError>;
 
-struct Making<'a> { keys: &'a Keys, leaf: Stretch }
+struct Job<'a> { keys: &'a Keys, leaf: Stretch }
 
-fn make(file: u32, job: &Making<'_>) -> Made {
+fn make(to: Target, job: &Job<'_>) -> Made {
     let Stretch { block, left, right, part, at, count } = job.leaf;
     let pairs = job.keys.stretch(part, at, count);
     let page = Leaf::of(block, (left, right), &pairs).page()?;
-    PageFrame::new(file, block, LEAF, page.as_slice())
+    to.frame(block, LEAF, &page)
 }
 
-fn made(helpers: usize, file: u32, keys: &Keys, leaves: &[Stretch]) -> Vec<Made> {
-    let jobs: Vec<Making<'_>> = leaves.iter().map(|&leaf| Making { keys, leaf }).collect();
-    build(helpers, file, &jobs, make)
+fn made(with: Making, file: u32, keys: &Keys, leaves: &[Stretch]) -> Vec<Made> {
+    let jobs: Vec<Job<'_>> = leaves.iter().map(|&leaf| Job { keys, leaf }).collect();
+    build(with, file, &jobs, make)
 }
 
 /// All leaves of an index in the new file `file`, made beforehand.
-pub(crate) fn ready(helpers: usize, file: u32, keys: &Keys) -> Leaves {
+pub(crate) fn ready(with: Making, file: u32, keys: &Keys) -> Leaves {
     let leaves = outlined(keys);
-    leaves.iter().map(|l| l.block).zip(made(helpers, file, keys, &leaves)).collect()
+    leaves.iter().map(|l| l.block).zip(made(with, file, keys, &leaves)).collect()
 }
 
 /// Gives a new tree its leaves: those that are ready, and others made here.
@@ -116,10 +117,11 @@ impl MadeLeaves for Rising<'_> {
             if self.ready.front().map_or(true, |(block, _)| *block != leaf.block) { break; }
             all.extend(self.ready.pop_front().map(|(_, made)| made));
         }
-        all.extend(made(self.building.helpers, rel, self.keys, some.get(all.len()..).unwrap_or_default()));
+        all.extend(made(self.building.db.making(self.building.helpers), rel, self.keys, some.get(all.len()..).unwrap_or_default()));
+        let mut room = Vec::new();
         for (n, (leaf, made)) in some.iter().zip(all).enumerate() {
             let frame = made?;
-            let page: &Page = frame.tail(PAGE_SIZE).and_then(|p| p.try_into().ok()).ok_or_else(corrupt)?;
+            let page = images::page(&frame, &mut room)?;
             let ends = self.keys.ends(leaf.part, leaf.at, leaf.count);
             // Only a tree without pairs has a leaf without them.
             if ends.is_none() && leaf.count > 0 { return Err(corrupt()); }
@@ -147,11 +149,11 @@ mod tests {
             }).collect();
             let pairs: Vec<(&[u8], Tid)> = keys.iter().map(|(k, t)| (k.as_slice(), *t)).collect();
             let whole = btree::outline(&pairs, 1);
-            for helpers in [0, 2] {
-                let made = ready(helpers, 9, &Keys::new(keys.clone()));
+            for with in [Making::default(), Making { helpers: 2, packs: false }, Making { helpers: 2, packs: true }] {
+                let made = ready(with, 9, &Keys::new(keys.clone()));
                 assert!(made.len() == whole.len(), "{} {}", count, len);
                 for (leaf, (block, made)) in whole.iter().zip(&made) {
-                    assert!(leaf.block() == *block && matches!((leaf.page(), made), (Ok(a), Ok(b)) if b.tail(PAGE_SIZE) == Some(a.as_slice())));
+                    assert!(leaf.block() == *block && matches!((leaf.page(), made), (Ok(a), Ok(b)) if images::page(b, &mut Vec::new()).ok() == Some(&*a)));
                 }
             }
         }

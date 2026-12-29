@@ -1,12 +1,13 @@
-//! Packed values that go from a stored row into a new one as they are. A copy
-//! of a table needn't unpack its long values, only to pack them again.
+//! Long values that go from a stored row into a new one as they are. A copy of
+//! a table needn't unpack them only to pack them again, nor try once more those
+//! that didn't get shorter.
 use crate::bytes::Bytes;
 use crate::codec::{self, Span};
 use crate::{Getter, SqlError, Tid, Txn};
 use std::sync::Arc;
 use types::Value;
 
-/// The packed values of a stored row that a new row gets.
+/// The long values of a stored row that a new row gets.
 pub struct Kept {
     from: Bytes,
     spans: Vec<Span>,
@@ -35,7 +36,7 @@ impl Kept {
 impl Getter<'_> {
     /// Fills in the columns of a row that `read` was told not to decode.
     /// `columns` pairs each of them with a column of the new row, in ascending
-    /// order. A packed value stays in the answer, and `row` gets an empty text
+    /// order. A long value stays in the answer, and `row` gets an empty text
     /// in its place, which only says that it isn't NULL. None if the row has
     /// to be read as a whole: it isn't in an image, or it is from before the
     /// last of these columns.
@@ -47,14 +48,15 @@ impl Getter<'_> {
 }
 
 impl Txn {
-    /// `insert_many` for rows that get packed values as they are stored.
+    /// `insert_many` for rows that get long values as they are stored.
     pub fn insert_kept(&mut self, rel: u32, rows: &[(&[Value],Option<&Kept>)]) -> Result<Vec<Tid>, SqlError> {
         let xmin = self.row_xid()?;
         let mut encoded = Vec::with_capacity(rows.len());
+        let mut retry = codec::Retry::default();
         for (row,kept) in rows {
             let plain = self.plain_columns(rel);
             encoded.push(Arc::new(match kept {
-                Some(kept) => codec::encode_kept(row,xmin,plain,kept)?,
+                Some(kept) => codec::encode_kept(row,xmin,plain,kept,&mut retry)?,
                 None => codec::encode_stamped(row,xmin,plain)?,
             }));
         }
@@ -123,5 +125,44 @@ mod tests {
         let last = case.commit(&theirs, &mut tx);
         assert!(values(&case.stored()).iter().any(|r| *r == row(70_003, 2500)));
         drop((last, tx));
+    }
+
+    /// Values that didn't pack go on as they are too, but the first ones are
+    /// tried again: if they pack now, as those from before 0.7.0 do, so are
+    /// the others.
+    #[test]
+    fn long_values_that_are_plain_go_on_too() {
+        let mut n = 1u64;
+        let mut noise = |length: usize| -> String { (0..length).map(|_| {
+            n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            char::from(33 + ((n >> 33) % 90) as u8)
+        }).collect() };
+        let case = Case::new(&crate::tests::scratch("kept_plain"));
+        let mut tx = case.start(&case.root());
+        for texts in [(0..40).map(|_| noise(2500)).collect::<Vec<_>>(), (0..40).map(|_| "again ".repeat(500)).collect()] {
+            let packs = texts.first().map_or(false, |t| t.starts_with("again"));
+            let rows: Vec<Vec<Value>> = texts.iter().zip(0..).map(|(t, i)| vec![Value::Int4(500_000 + i), Value::Text(t.clone())]).collect();
+            let rows: Vec<&[Value]> = rows.iter().map(Vec::as_slice).collect();
+            // As a build without packed values stores them.
+            tx.keep_plain(case.rel, vec![false, true]);
+            let old = ok(tx.insert_many(case.rel, &rows));
+            tx.keep_plain(case.rel, Vec::new());
+            let direct = ok(tx.insert_many(case.rel, &rows));
+            let (mut kept, mut getter) = (Vec::new(), ok(tx.getter(case.rel)));
+            for tid in &old {
+                let mut short = vec![Value::Null, Value::Null];
+                let Some(k) = ok(getter.keep(*tid, &[(0, 0), (1, 1)], &mut short)) else { panic!("not there"); };
+                assert!(k.size() > 2500 && short.get(1) == Some(&Value::Text(String::new())));
+                kept.push((short, k));
+            }
+            drop(getter);
+            let new = ok(tx.insert_kept(case.rel, &kept.iter().map(|(r, k)| (r.as_slice(), Some(k))).collect::<Vec<_>>()));
+            let mut getter = ok(tx.getter(case.rel));
+            for (a, b) in new.iter().zip(&direct) {
+                let one = ok(getter.stored(*a)).map(<[u8]>::to_vec);
+                assert!(one.is_some() && one == ok(getter.stored(*b)).map(<[u8]>::to_vec));
+                assert!(one.map_or(false, |r| (r.len() < 500) == packs));
+            }
+        }
     }
 }

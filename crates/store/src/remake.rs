@@ -459,7 +459,7 @@ impl Txn {
                 work.push((n, part));
                 left = rest;
             }
-            let mut made = build(self.helpers, phys, &work, built).into_iter();
+            let mut made = build(db.making(self.helpers), phys, &work, built).into_iter();
             for some in work.chunks(PAGES) {
                 let mut s = db.lock()?;
                 heap.append_made(some.len(), &mut |first| {

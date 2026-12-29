@@ -111,8 +111,8 @@ impl Txn {
         Ok(Some(Twigs { view: view.clone(),rel }))
     }
 
-    /// Whether rows here and there in a relation have a packed value in one of
-    /// these columns.
+    /// Whether rows here and there in a relation have a long value in one of
+    /// these columns that a new row can get as it is stored.
     pub fn packs(&self, rel: u32, columns: &[usize]) -> Result<bool,SqlError> {
         let Some(twigs) = self.twigs(rel)? else { return Ok(false); };
         let (all,mut found,mut last) = (twigs.len(),false,None);
@@ -122,7 +122,7 @@ impl Txn {
             last = Some(at);
             twigs.batches(&[at],&[],|batch| {
                 for n in 0..batch.count().min(LOOKS) {
-                    if codec::packed_in(batch.entry(n)?.1.2.as_slice(),columns)? { found = true; break; }
+                    if codec::long_in(batch.entry(n)?.1.2.as_slice(),columns)? { found = true; break; }
                 }
                 Ok(false)
             })?;

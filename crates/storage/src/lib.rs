@@ -25,6 +25,7 @@ pub use file::{DataFiles, Lane};
 
 pub use loader::{Room, Waits};
 
+pub use self::pack::{pack, unpack};
 pub use page::{Page, PAGE_SIZE};
 pub use ops::{IMAGE, PageOp, apply, is_image, redo};
 use types::SqlError;
