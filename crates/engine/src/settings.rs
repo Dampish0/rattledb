@@ -172,7 +172,7 @@ pub struct Settings {
     /// use their listed spelling, custom ones lower case.
     values: Arc<Values>,
     /// Clones across savepoints and nested calls share session-local values.
-    pub(super) counters: std::sync::Arc<std::sync::Mutex<sequence::Session>>,
+    pub(super) counters: std::sync::Arc<crate::seldom::Seldom<sequence::Session>>,
     /// Session defaults from the role and the startup packet, which RESET
     /// returns to, as PostgreSQL's reset values from PGC_S_USER and PGC_S_CLIENT.
     resets: Arc<BTreeMap<String,String>>,
@@ -185,7 +185,7 @@ pub struct Settings {
     outer: Option<Arc<Saved>>,
     /// The result of set_config calls in the running statement. Evaluation
     /// only has a shared engine, so the statement's end installs it.
-    live: Arc<Mutex<Option<Live>>>,
+    live: Arc<crate::seldom::Seldom<Option<Live>>>,
     /// The session's `random()` generator.
     pub(crate) prng: crate::random::Prng,
     pub zone: types::Zone,
@@ -224,6 +224,13 @@ impl Limits {
         let end = match (self.deadline,self.ends) { (Some(a),Some(b)) => a.min(b), (a,b) => match a.or(b) {
             Some(end) => end, None => return Ok(false) } };
         Ok(micros()? >= end)
+    }
+
+    /// How many microseconds are left, or None without a limit.
+    pub fn left(&self) -> Result<Option<u64>,SqlError> {
+        let end = match (self.deadline,self.ends) { (Some(a),Some(b)) => a.min(b), (a,b) => match a.or(b) {
+            Some(end) => end, None => return Ok(None) } };
+        Ok(Some(u64::try_from(end.saturating_sub(micros()?)).unwrap_or(0)))
     }
 }
 
@@ -266,7 +273,7 @@ impl Settings {
         let mut resets = BTreeMap::new();
         if !application.is_empty() { resets.insert("application_name".to_string(),application.to_string()); }
         let resets = Arc::new(resets);
-        Self { touched:Arc::default(), encrypted:false, cipher:String::new(), client_addr:String::new(), client_port:0, server_addr:String::new(), system_user:String::new(), query:None, counters: Arc::new(std::sync::Mutex::new(sequence::Session::default())), is_superuser:true, reads_settings:true, identities: [10;3], restricted: false, maintaining: false, trigger_depth: 0, session: "rattledb".to_string(), login: "rattledb".to_string(), user: "rattledb".to_string(), database: "rattledb".to_string(), pid: 1, port: 5432, values: Arc::new(Values { all: (*resets).clone(), isolation: None, read_only: None }), resets, server: Arc::new(BTreeMap::new()), known: Arc::default(), outer: None, live: Arc::default(), prng: Arc::default(), zone: types::Zone::UTC, timeout: 0, lock_timeout:0, deadlock_timeout:1000, deadline: None, ends: None, standby: false, queried: false, begun: None }
+        Self { touched:Arc::default(), encrypted:false, cipher:String::new(), client_addr:String::new(), client_port:0, server_addr:String::new(), system_user:String::new(), query:None, counters: Arc::default(), is_superuser:true, reads_settings:true, identities: [10;3], restricted: false, maintaining: false, trigger_depth: 0, session: "rattledb".to_string(), login: "rattledb".to_string(), user: "rattledb".to_string(), database: "rattledb".to_string(), pid: 1, port: 5432, values: Arc::new(Values { all: (*resets).clone(), isolation: None, read_only: None }), resets, server: Arc::new(BTreeMap::new()), known: Arc::default(), outer: None, live: Arc::default(), prng: Arc::default(), zone: types::Zone::UTC, timeout: 0, lock_timeout:0, deadlock_timeout:1000, deadline: None, ends: None, standby: false, queried: false, begun: None }
     }
 
     /// Report a server parameter, such as `data_directory`, with this value.
@@ -307,6 +314,12 @@ impl Settings {
     /// it's kept, a change of the parameters makes a copy of them.
     fn noted(&self) -> Option<&Begun> {
         self.begun.as_deref().filter(|b| Arc::ptr_eq(&b.values,&self.values) && Arc::ptr_eq(&b.server,&self.server))
+    }
+
+    /// Whether the next transaction is of the usual kind as far as is known,
+    /// READ COMMITTED and not to be ended after some time.
+    pub fn ordinary(&self) -> bool {
+        self.noted().is_some_and(|b| !b.standby && b.limits.first() == Some(&0)) && self.isolation() == "read committed"
     }
 
     /// Give the transaction its characteristics, and return the timeouts.
@@ -428,7 +441,7 @@ impl Settings {
         self.touched = from.touched;
     }
 
-    fn take_live(&self) -> Option<Live> { self.live.lock().unwrap_or_else(|e| e.into_inner()).take() }
+    fn take_live(&self) -> Option<Live> { if self.live.unused() { return None; } self.live.lock().unwrap_or_else(|e| e.into_inner()).take() }
 
     /// COMMIT undoes SET LOCAL.
     pub fn commit(&mut self) {
@@ -450,7 +463,7 @@ impl Settings {
     /// The settings as the running statement sees them, with its own
     /// set_config calls. A called function starts from here.
     pub(crate) fn frame(&self) -> Settings {
-        let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let live = if self.live.unused() { None } else { self.live.lock().unwrap_or_else(|e| e.into_inner()).clone() };
         let mut next = self.clone();
         next.live = Arc::default();
         if let Some((now,outer)) = live {
@@ -467,10 +480,10 @@ impl Settings {
         // A copy of the settings, as an exception block makes one, has the
         // same cell for them. That one is left alone.
         match Arc::get_mut(&mut self.live) {
-            Some(own) => *own.get_mut().unwrap_or_else(|e| e.into_inner()) = None,
+            Some(own) => own.reset(),
             None => self.live = Arc::default(),
         }
-        let now = from.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let now = if from.live.unused() { None } else { from.live.lock().unwrap_or_else(|e| e.into_inner()).clone() };
         if let Some((now,outer)) = now {
             self.restore(now);
             self.outer = outer;
@@ -491,7 +504,7 @@ impl Settings {
     }
 
     /// Whether the running statement has changed a parameter for its own rest.
-    pub(crate) fn changing(&self) -> bool { self.live.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
+    pub(crate) fn changing(&self) -> bool { !self.live.unused() && self.live.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
 
     /// Make this the state after the running statement.
     pub(crate) fn set_live(&self, next: &Settings) {

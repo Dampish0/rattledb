@@ -20,7 +20,10 @@ fn quiet_time() -> Duration { Duration::from_secs(5) }
 const DELIVERY_SECONDS: u64 = 30;
 mod cursor;
 mod fastpath;
+mod keyed;
 mod procedures;
+mod rounds;
+pub(crate) use rounds::{Rounds, Sharing};
 
 pub(super) enum Failure {
     Sql(SqlError),
@@ -44,25 +47,35 @@ pub(super) type Response = Result<(), Failure>;
 const TAGS: &[u8] = b"QXSHBPDECdcfF";
 
 /// The first message in `bytes`, if it's a valid one that is all there.
-fn whole(bytes: &[u8]) -> Option<(u8, Vec<u8>)> {
+fn whole(bytes: &[u8]) -> Option<(u8, &[u8])> {
     let header: [u8; 5] = bytes.get(..5)?.try_into().ok()?;
     let (tag, length) = wire::message_header(header).ok()?;
     if !TAGS.contains(&tag) { return None; }
-    Some((tag, bytes.get(5..length.checked_add(5)?)?.to_vec()))
+    Some((tag, bytes.get(5..length.checked_add(5)?)?))
 }
 
 /// Validate lengths before allocating. Grow only as bytes arrive.
 pub(super) fn frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
-    // Nearly always the whole message has arrived with one read.
+    taken(stream, |tag, body| (tag, body.to_vec()))?.map_or_else(|| pieced(stream), Ok)
+}
+
+/// What `f` makes of the next message, if all of it has arrived. It nearly
+/// always has, with one read.
+fn taken<R>(stream: &mut TcpStream, f: impl FnOnce(u8, &[u8]) -> R) -> Result<Option<R>, Failure> {
     let arrived = match stream.arrived() {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::Interrupted => &[],
         Err(e) => return Err(e.into()),
     };
-    if let Some((tag, body)) = whole(arrived) {
-        stream.consume(body.len().saturating_add(5));
-        return Ok((tag, body));
-    }
+    let Some((tag, body)) = whole(arrived) else { return Ok(None); };
+    let length = body.len().saturating_add(5);
+    let made = f(tag, body);
+    stream.consume(length);
+    Ok(Some(made))
+}
+
+/// The next message with its body, however it arrives.
+fn pieced(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header)?;
     let (tag, length) = match wire::message_header(header) {
@@ -116,8 +129,12 @@ fn words(text: &str) -> Result<Vec<String>,SqlError> {
     }).collect())
 }
 
+/// The length of `begin deferrable`, the shortest text that sets a level or
+/// deferral. Nearly every BEGIN is shorter.
+const SHORTEST: usize = 16;
+
 fn isolation(stmt: &Statement, text: &str) -> Result<Option<&'static str>,SqlError> {
-    if !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
+    if text.len() < SHORTEST || !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
         Statement::BeginReadWrite) { return Ok(None); }
     let terms = words(text)?;
     for (i,t) in terms.iter().enumerate() {
@@ -150,7 +167,7 @@ fn modes(stmt: &Statement, text: &str) -> Result<Option<Statement>,SqlError> {
 
 /// Whether `BEGIN` or `START TRANSACTION` says `DEFERRABLE`.
 fn deferrable(stmt: &Statement, text: &str) -> Result<bool,SqlError> {
-    if !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
+    if text.len() < SHORTEST || !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
         Statement::BeginReadWrite) { return Ok(false); }
     let terms = words(text)?;
     Ok(terms.iter().enumerate().any(|(i,t)| t == "deferrable"
@@ -186,6 +203,9 @@ struct Supplied<'p> {
 
 struct Prepared {
     text: String,
+    /// Of a `PREPARE` beside other statements: its own part of `text`, which
+    /// alone tells what running it may do.
+    own: Option<String>,
     statement: Option<Statement>,
     desc: Description,
     runs: Arc<std::sync::atomic::AtomicU64>,
@@ -211,6 +231,16 @@ impl Prepared {
         let kept: Arc<engine::Kept> = Default::default();
         *slot = Some((batch.footing()?,kept.clone()));
         Some(kept)
+    }
+
+    /// It ran `n` times more. Only the session's own thread says so, so nobody
+    /// else can come between.
+    fn ran(&self, n: u64) { self.runs.store(self.runs.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed); }
+
+    /// Keep the plan, but not what makes the next read by key short.
+    fn slim(&self) {
+        let mut slot = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(kept) = slot.as_mut().and_then(|(_,kept)| Arc::get_mut(kept)) { kept.slim(); }
     }
 
     /// The plan, if what it depends on is still as it was.
@@ -250,6 +280,35 @@ struct Portal {
     next: usize,
 }
 
+/// The open portals by name. Nearly every client only ever has the one without
+/// a name, which so needs no place in the map.
+#[derive(Default)]
+struct Portals {
+    unnamed: Option<Portal>,
+    named: BTreeMap<String, Portal>,
+}
+
+impl Portals {
+    fn contains_key(&self, name: &str) -> bool { self.get(name).is_some() }
+
+    fn get(&self, name: &str) -> Option<&Portal> {
+        if name.is_empty() { self.unnamed.as_ref() } else { self.named.get(name) }
+    }
+
+    fn insert(&mut self, name: String, portal: Portal) {
+        if name.is_empty() { self.unnamed = Some(portal); } else { self.named.insert(name, portal); }
+    }
+
+    fn remove(&mut self, name: &str) -> Option<Portal> {
+        if name.is_empty() { self.unnamed.take() } else { self.named.remove(name) }
+    }
+
+    fn clear(&mut self) {
+        self.unnamed = None;
+        if !self.named.is_empty() { self.named.clear(); }
+    }
+}
+
 struct Session<'a> {
     registry: &'a Registry,
     stopped: Arc<AtomicBool>,
@@ -258,7 +317,7 @@ struct Session<'a> {
     /// The client was told ReadyForQuery and has sent nothing since.
     ready: bool,
     statements: BTreeMap<String, Arc<Prepared>>,
-    portals: BTreeMap<String, Portal>,
+    portals: Portals,
     /// The characteristics that the block has from the one that it chained.
     chained: Option<(String,bool,bool)>,
     text: String,
@@ -269,12 +328,17 @@ struct Session<'a> {
     spoken: Option<(engine::Basis, Option<engine::encoding::Charset>)>,
     /// What simple queries have run before but for their constants.
     repeated: Repeated<Arc<Prepared>>,
+    /// The one that ran last, if it is a read by key.
+    again: Option<keyed::Again>,
+    /// What reads by key have yet to tell others.
+    tally: keyed::Tally,
     /// Watches the socket and the mailbox once the session listens.
     lookout: Option<Arc<Lookout>>,
 }
 
 fn absent(name: &str) -> SqlError {
-    SqlError::new("26000", format!("prepared statement \"{}\" does not exist", name))
+    let which = if name.is_empty() { "unnamed prepared statement".to_string() } else { format!("prepared statement \"{}\"", name) };
+    SqlError::new("26000", format!("{} does not exist", which))
 }
 
 fn no_portal(name: &str) -> SqlError {
@@ -368,8 +432,14 @@ pub(super) fn parameter(oid: u32, bytes: &[u8], format: i16, clock: types::Clock
         if format == 1 && !array { return Ok(Value::Text(wire::binary::receive(26, bytes)?)); }
     }
     if format == 1 {
-        if let Some(element) = engine::element_parameter(oid) { return builtin_array(element,bytes); }
-        if let Some(ty) = types::Type::extended(oid) { return Ok(types::receive(ty, bytes)?); }
+        if let Some(element) = engine::element_parameter(oid) {
+            let _room = engine::memory::receiving(types::Type::Int8.array(), bytes)?;
+            return builtin_array(element,bytes);
+        }
+        if let Some(ty) = types::Type::extended(oid) {
+            let _room = engine::memory::receiving(ty, bytes)?;
+            return Ok(types::receive(ty, bytes)?);
+        }
     }
     let text = match format {
         0 => wire::binary::text(bytes)?,
@@ -377,7 +447,9 @@ pub(super) fn parameter(oid: u32, bytes: &[u8], format: i16, clock: types::Clock
         _ => return Err(SqlError::new("22023", format!("unsupported format code: {}", format)).into()),
     };
     let ty = engine::parameter_type(oid)?;
+    let room = engine::memory::reading(ty, &text)?;
     let mut value = types::parse_in(ty, &text, clock)?;
+    drop(room);
     match &mut value {
         Value::Int8(n) if oid == 26 => {
             if *n < i32::MIN as i64 || *n > u32::MAX as i64 {
@@ -452,6 +524,7 @@ impl<'a> Session<'a> {
     /// What depends on the session's temporary objects is dropped durably
     /// when it ends, however it ends.
     fn leave(&mut self, stream:&mut Arc<TcpStream>) {
+        self.settle();
         if let Err(e) = self.batch.finish(false,None) { eprintln!("rattled: disconnect rollback: {}", e.message); return; }
         if !self.batch.leave() { return; }
         let mut out = Vec::new();
@@ -495,6 +568,9 @@ impl<'a> Session<'a> {
         if let Some(Statement::Fetch { name, is_move: false, .. }) = &p.statement {
             return Ok(Arc::new(self.batch.cursors().columns(name)));
         }
+        if let Some(Statement::Execute(id, _)) = &p.statement {
+            return Ok(Arc::new(self.statements.get(id).and_then(|p| p.desc.columns.clone())));
+        }
         Ok(Arc::new(p.desc.columns.clone()))
     }
 
@@ -510,28 +586,31 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn prepare(&mut self, name: String, statement: Option<Statement>, types: &[u32], from_sql: bool) -> Result<(), SqlError> {
-        if !name.is_empty() && self.statements.contains_key(&name) {
-            return Err(SqlError::new("42P05", format!("prepared statement \"{}\" already exists", name)));
-        }
+    fn prepare(&mut self, name: String, statement: Option<Statement>, types: &[u32], source: Option<&str>) -> Result<(), SqlError> {
         let desc = match &statement {
             Some(stmt) => {
                 self.check(stmt)?;
                 if let Statement::Execute(id, _) = stmt {
-                    let p = self.statements.get(id).ok_or_else(|| absent(id))?;
-                    Description { parameters: types.to_vec(), columns: p.desc.columns.clone() }
+                    // Whether there is such a statement counts when it runs.
+                    let columns = self.statements.get(id).and_then(|p| p.desc.columns.clone());
+                    Description { parameters: types.to_vec(), columns }
                 } else {
                     self.batch.describe(stmt, types)?
                 }
             }
             None => Description { parameters: types.to_vec(), columns: None },
         };
+        // An error in the statement itself comes first.
+        if !name.is_empty() && self.statements.contains_key(&name) {
+            return Err(SqlError::new("42P05", format!("prepared statement \"{}\" already exists", name)));
+        }
         let runs: Arc<std::sync::atomic::AtomicU64> = Default::default();
         self.batch.statements().insert(&name, engine::PreparedRow { statement: self.text.clone(),
             prepared: engine::micros().unwrap_or(0), parameters: desc.parameters.clone(),
             results: desc.columns.as_ref().map(|c| c.iter().map(|c| c.type_oid).collect()),
-            from_sql, runs: Arc::clone(&runs) });
-        self.statements.insert(name, Arc::new(Prepared { text: self.text.clone(), statement, desc, runs, found: Mutex::new(None), plan: Mutex::new(None) }));
+            from_sql: source.is_some(), runs: Arc::clone(&runs) });
+        let own = source.filter(|s| !s.is_empty() && s.len() < self.text.len()).map(str::to_string);
+        self.statements.insert(name, Arc::new(Prepared { text: self.text.clone(), own, statement, desc, runs, found: Mutex::new(None), plan: Mutex::new(None) }));
         Ok(())
     }
 
@@ -547,15 +626,6 @@ impl<'a> Session<'a> {
                 b.values.len(), b.statement, oids.len())).into());
         }
         let columns = self.columns(&p)?;
-        let count = (*columns).as_ref().map_or(0, |c| c.len());
-        if b.results.len() > 1 && b.results.len() != count {
-            return Err(SqlError::new("08P01", format!("bind message has {} result formats but query has {} columns", b.results.len(), count)).into());
-        }
-        for &code in &b.results {
-            if code != 0 && code != 1 {
-                return Err(SqlError::new("22023", format!("unsupported format code: {}", code)).into());
-            }
-        }
         let mut values = Vec::new();
         for (i, (&oid, bytes)) in oids.iter().zip(&b.values).enumerate() {
             values.push(match bytes {
@@ -579,6 +649,16 @@ impl<'a> Session<'a> {
                 }
             });
         }
+        // What returns no rows takes any formats. A bad value is told first.
+        let count = (*columns).as_ref().map(|c| c.len());
+        if b.results.len() > 1 && count.map_or(false, |n| n != b.results.len()) {
+            return Err(SqlError::new("08P01", format!("bind message has {} result formats but query has {} columns", b.results.len(), count.unwrap_or(0))).into());
+        }
+        for &code in b.results.iter().filter(|_| count.is_some()) {
+            if code != 0 && code != 1 {
+                return Err(SqlError::new("22023", format!("unsupported format code: {}", code)).into());
+            }
+        }
         self.portals.insert(b.portal, Portal { columns, prepared: p, formats: b.results, values, next: 0, result: None, pin: None });
         Ok(())
     }
@@ -589,7 +669,8 @@ impl<'a> Session<'a> {
         use sql::lexer::TokenKind;
         let p = Arc::clone(self.statements.get(id).ok_or_else(|| absent(id))?);
         let count = p.desc.parameters.len();
-        if args.len() != count {
+        // PostgreSQL doesn't look at the arguments of one without parameters.
+        if count > 0 && args.len() != count {
             return Err(SqlError::new("42601", format!("wrong number of parameters for prepared statement \"{}\"", id))
                 .with_detail(format!("Expected {} parameters but got {}.", count, args.len())));
         }
@@ -598,7 +679,7 @@ impl<'a> Session<'a> {
         let start = sql::lexer::tokenize(source)?.into_iter()
             .skip_while(|t| !matches!(&t.kind,TokenKind::Word { text, .. } if text == "execute"))
             .find(|t| matches!(t.kind,TokenKind::LParen)).map_or(source.len(),|t|t.start);
-        let sql = format!("{} {}",p.text,source.get(start..).unwrap_or_default());
+        let sql = format!("{} {}",p.own.as_ref().unwrap_or(&p.text),source.get(start..).unwrap_or_default());
         Ok((p, sql))
     }
 
@@ -647,6 +728,11 @@ impl<'a> Session<'a> {
                 // PostgreSQL also prepares the implicit block of a query
                 // string with several statements, after a warning.
                 let implicit = self.batch.status == b'I' && self.batch.implicit_block;
+                // As the first statement it has nothing to prepare yet.
+                if implicit && !self.batch.pending() {
+                    self.batch.note_statement(stmt, stream, source, None)?;
+                    self.batch.acquire()?;
+                }
                 if implicit {
                     let warning = SqlError::new("25P01", String::from("there is no transaction in progress"));
                     wire::put_notice(out, &diagnostic("WARNING", &warning, ""));
@@ -702,7 +788,7 @@ impl<'a> Session<'a> {
             }
             Statement::Prepare(name, types, inner) => {
                 let oids = self.batch.parameter_oids(types)?;
-                self.prepare(name.clone(), Some((**inner).clone()), &oids, true)?;
+                self.prepare(name.clone(), Some((**inner).clone()), &oids, Some(source))?;
                 "PREPARE"
             }
             Statement::Deallocate(name) => {
@@ -741,7 +827,7 @@ impl<'a> Session<'a> {
             Statement::Maintenance { vacuum: false, spec, .. } if analyzing::beside_writers(&self.batch) => {
                 return Ok(analyzing::command(&mut self.batch, stream, stmt, spec)?);
             }
-            Statement::Maintenance { vacuum: true, spec, .. } if vacuuming::plain(&self.batch, spec) => {
+            Statement::Maintenance { vacuum: true, spec, .. } if analyzing::beside_writers(&self.batch) => {
                 return Ok(vacuuming::command(&mut self.batch, stream, stmt, spec)?);
             }
             Statement::Checkpoint if analyzing::beside_writers(&self.batch) => {
@@ -821,6 +907,7 @@ impl<'a> Session<'a> {
         if matches!(spec.source, sql::CopySource::Change(_)) {
             self.batch.rerun();
             let (result, _) = self.execute(stream, out, stmt, text, mode, None, None)?;
+            self.batch.confirm()?;
             for notice in result.notices.iter().filter(|n| self.batch.settings.hears(n.severity)) {
                 wire::put_notice(out, &diagnostic(notice.severity, &notice.error, &self.text));
             }
@@ -833,12 +920,14 @@ impl<'a> Session<'a> {
             db.clear_probe();
             if result.is_err() && !retried && db.snapshot_denied() {
                 drop(db.error_notices());
-                retried = true;
-                self.batch.force_lease();
+                retried = self.batch.force_lease();
                 self.batch.note_statement(stmt, stream, text, mode)?;
                 continue;
             }
-            return match result? {
+            let copied = result?;
+            // A file of the server stays, whatever becomes of the transaction.
+            self.batch.confirm()?;
+            return match copied {
                 engine::Copied::All(result) => copy::output(socket(stream)?, out, &mut self.batch, spec, set, &result),
                 engine::Copied::Table(rows) => copy::send_table(socket(stream)?, out, &mut self.batch, spec, set, &rows),
             };
@@ -850,6 +939,8 @@ impl<'a> Session<'a> {
     /// under the installer lease if a private write is refused.
     fn copy_from(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
                  mode: Option<&str>, spec: &sql::CopyStatement, context: &mut Option<String>) -> Result<usize, Failure> {
+        // Nobody waits until this client has sent its rows.
+        if !self.batch.keeps_snapshot() { self.batch.step_aside()?; }
         let mut rows = copy::receive(socket(stream)?, out, &mut self.batch, spec, context)?;
         let mut retried = false;
         let mut reruns = 0u32;
@@ -866,8 +957,7 @@ impl<'a> Session<'a> {
                     reruns = reruns.saturating_add(1);
                     db.again();
                 } else {
-                    retried = true;
-                    self.batch.force_lease();
+                    retried = self.batch.force_lease();
                 }
                 continue;
             }
@@ -889,7 +979,8 @@ impl<'a> Session<'a> {
         // Each rerun has one more of the names that it defines.
         let mut reruns = 0u32;
         loop {
-            self.batch.note_statement(stmt, stream, text, mode)?;
+            let given = match &params { Some(p) if args.is_none() => p.values.as_slice(), _ => &[] };
+            self.batch.note_given(stmt, stream, text, mode, given)?;
             self.batch.acquire()?;
             let form = params.as_ref().and_then(|p| p.form);
             let kept = params.as_ref().and_then(|p| p.of)
@@ -914,8 +1005,7 @@ impl<'a> Session<'a> {
                     db.again();
                     self.batch.rerun();
                 } else {
-                    retried = true;
-                    self.batch.force_lease();
+                    retried = self.batch.force_lease();
                 }
                 continue;
             }
@@ -944,6 +1034,13 @@ impl<'a> Session<'a> {
             self.batch.check_cancel()?;
             row(out, result, next.saturating_add(count), values, formats, set)?;
             self.border.done(out);
+            // No later answer ends the transaction of a statement by itself but
+            // the one that these rows belong to.
+            if out.len() >= OUTPUT_LIMIT {
+                // Nobody waits until a slow client has taken the rows, or for the sync.
+                if self.batch.status == b'I' || !self.batch.keeps_snapshot() { self.batch.step_aside()?; }
+                if self.batch.status == b'I' { self.batch.confirm()?; }
+            }
             flush_large(socket(stream)?, out)?;
             self.border.done(out);
             count = count.saturating_add(1);
@@ -958,6 +1055,10 @@ impl<'a> Session<'a> {
             wire::put_command_complete(out, &format!("SELECT {}", count));
         } else if !simple && result.tag.starts_with("FETCH ") {
             wire::put_command_complete(out, &format!("FETCH {}", count));
+        } else if let Some((verb,_)) = result.tag.rsplit_once(' ').filter(|_| !simple && result.columns.is_some()
+            && ["INSERT ","UPDATE ","DELETE ","MERGE "].iter().any(|t| result.tag.starts_with(t))) {
+            // Of RETURNING, too, only the rows of this Execute count.
+            wire::put_command_complete(out, &format!("{} {}", verb, count));
         } else {
             wire::put_command_complete(out, &result.tag);
         }
@@ -1002,6 +1103,10 @@ impl<'a> Session<'a> {
         let types = p.desc.parameters.as_slice();
         let clock = self.batch.settings.clock()?;
         let Some(values) = form.values(types, clock) else { return Ok(false); };
+        if self.simply(&p, &values, out) {
+            if !self.again.as_ref().is_some_and(|a| a.is(&self.text)) { self.again = keyed::Again::new(&form, &self.text, p); }
+            return Ok(true);
+        }
         self.batch.implicit_block = false;
         let result = self.run(stream, out, stmt, form.query(), Some(Supplied { types, values, of: Some(&*p), form: Some(&form) }));
         match p.standing(&self.batch) {
@@ -1019,7 +1124,7 @@ impl<'a> Session<'a> {
         let statement = form.parsed(&self.batch.settings.database)?;
         let desc = self.batch.describe(&statement, &form.declared()).ok()?;
         if !form.suits(&desc.parameters) || !self.batch.stands_on(&footing) { return None; }
-        Some(Prepared { text: String::new(), statement: Some(statement), desc, runs: Default::default(), found: Mutex::new(None),
+        Some(Prepared { text: String::new(), own: None, statement: Some(statement), desc, runs: Default::default(), found: Mutex::new(None),
             plan: Mutex::new(Some((footing,Default::default()))) })
     }
 
@@ -1027,10 +1132,12 @@ impl<'a> Session<'a> {
         match msg {
             Frontend::Query(text) => {
                 self.statements.remove("");
-                self.portals.remove("");
+                if !text.trim_ascii().is_empty() { self.portals.remove(""); }
                 self.registry.running(self.batch.settings.pid, &text);
                 self.text = self.conforming(text, out)?;
                 if self.repeat(stream, out)? { return Ok(()); }
+                // For as long as the statements live.
+                let _room = engine::memory::stating(&self.text)?;
                 let (statements, texts, deferred) = match sql::parse_in(&self.text, Some(&self.batch.settings.database)) {
                     Ok(statements) => {
                         // Classify each statement by its own text. If the lexical
@@ -1053,6 +1160,7 @@ impl<'a> Session<'a> {
                 }
                 let mut texts = texts.into_iter();
                 let multi = statements.len() > 1 || deferred.is_some();
+                self.batch.look_ahead(statements.get(1..).unwrap_or_default());
                 let mut statements = statements.iter().peekable();
                 while let Some(stmt) = statements.next() {
                     self.batch.implicit_block = multi;
@@ -1069,11 +1177,12 @@ impl<'a> Session<'a> {
                 self.registry.running(self.batch.settings.pid, &text);
                 self.text = self.conforming(text, out)?;
                 if name.is_empty() { self.statements.remove(""); }
+                let _room = engine::memory::stating(&self.text)?;
                 let mut stmts = sql::parse_in(&self.text, Some(&self.batch.settings.database))?;
                 if stmts.len() > 1 {
                     return Err(SqlError::new("42601", String::from("cannot insert multiple commands into a prepared statement")).into());
                 }
-                self.prepare(name, stmts.pop(), &types, false)?;
+                self.prepare(name, stmts.pop(), &types, None)?;
                 wire::put_empty(out, b'1');
             }
             Frontend::Bind(b) => {
@@ -1084,6 +1193,7 @@ impl<'a> Session<'a> {
                 if statement {
                     let p = self.statements.get(&name).cloned().ok_or_else(|| absent(&name))?;
                     let columns = self.columns(&p)?;
+                    if let Some(stmt) = p.statement.as_ref().filter(|_| columns.is_some()) { self.check(stmt)?; }
                     wire::put_parameters(out, &p.desc.parameters);
                     describe(out, &columns, &[]);
                 } else if let Some(p) = self.portals.get(&name) {
@@ -1097,6 +1207,13 @@ impl<'a> Session<'a> {
                     return self.execute_cursor(stream, out, &name, limit);
                 };
                 let prepared = &p.prepared;
+                // What returned no rows ran as a whole, and can't run again.
+                if p.result.as_ref().map_or(false, |r| r.columns.is_none()) {
+                    if let Some(stmt) = &prepared.statement { self.check(stmt)?; }
+                    let e = SqlError::new("55000", format!("portal \"{}\" cannot be run", name));
+                    self.portals.insert(name, p);
+                    return Err(e.into());
+                }
                 self.registry.running(self.batch.settings.pid, &prepared.text);
                 // Its memory serves again, unless a huge statement left it behind.
                 if self.text.capacity() > 65536 { self.text = String::new(); }
@@ -1108,12 +1225,22 @@ impl<'a> Session<'a> {
                         let params = Supplied { types: prepared.desc.parameters.as_slice(), values: std::mem::take(&mut p.values), of: Some(&**prepared), form: None };
                         prepared.runs.fetch_add(1,Ordering::Relaxed);
                         self.batch.capture_portal = limit > 0;
-                        let result = self.run(stream, out, stmt, &prepared.text, Some(params));
+                        // These would commit what ran since the last Sync.
+                        let pipelined = self.batch.status == b'I' && self.batch.pending();
+                        self.batch.implicit_block = pipelined && matches!(stmt, Statement::Maintenance { vacuum: true, .. }
+                            | Statement::Routine(_) | Statement::CreateIndex(_) | Statement::DropIndex(..) | Statement::Reindex(_) | Statement::Cluster(_));
+                        let mut result = self.run(stream, out, stmt, &prepared.text, Some(params));
+                        if let (true, Err(Failure::Sql(e))) = (pipelined, &mut result) {
+                            if let Some(what) = e.message.strip_suffix(" cannot run inside a transaction block") {
+                                e.message = format!("{} cannot be executed within a pipeline", what);
+                            }
+                        }
+                        self.batch.implicit_block = false;
                         self.batch.capture_portal = false;
                         p.pin = self.batch.portal_pin.take();
                         let result = result?;
                         // DDL may also have run between Bind and Execute.
-                        if !matches!(stmt, Statement::Fetch { .. }) { prepared.check_columns(&result.columns)?; }
+                        if !matches!(stmt, Statement::Fetch { .. } | Statement::Execute(..)) { prepared.check_columns(&result.columns)?; }
                         p.result = Some(result);
                     }
                     if let Some(result) = &p.result {
@@ -1136,6 +1263,7 @@ impl<'a> Session<'a> {
                 self.skip = false;
                 if self.batch.status == b'I' { self.finish(stream,true, out)?; }
             }
+            Frontend::Flush if self.batch.status == b'I' => self.batch.confirm()?,
             Frontend::Flush | Frontend::CopyDone | Frontend::CopyFail(_) | Frontend::CopyData(_) => {}
             Frontend::Terminate => return Err(Failure::End),
             Frontend::Unknown(tag) => {
@@ -1151,20 +1279,29 @@ impl<'a> Session<'a> {
         let mut reported = self.batch.settings.reported();
         self.border.done(&out);
         loop {
-            if std::mem::take(&mut self.ready) { self.idle(stream, &mut out)?; }
-            let (tag, body) = frame(socket(stream)?)?;
-            if self.skip && tag != b'S' && tag != b'X' { continue; }
+            if std::mem::take(&mut self.ready) {
+                self.ride(stream)?;
+                self.idle(stream, &mut out)?;
+            }
+            // A setting that has changed is for the usual way to report.
+            if !self.batch.settings.moved(&reported) && self.keyed(stream, &mut out)? { continue; }
+            self.settle();
+            let set = self.charset();
+            let skip = self.skip;
+            // None if the message is skipped until the next Sync.
+            let decode = |tag: u8, body: &[u8]| (tag, if skip && tag != b'S' && tag != b'X' { None } else { Some(match set {
+                None => wire::decode(tag, body).map_err(Failure::from),
+                Some(set) => encoding::request(set, tag, body.to_vec()).map_err(Failure::from)
+                    .and_then(|body| wire::decode(tag, &body).map_err(Failure::from)),
+            }) });
+            let (tag, decoded) = match taken(socket(stream)?, decode)? {
+                Some(message) => message,
+                None => { let (tag, body) = pieced(socket(stream)?)?; decode(tag, &body) }
+            };
+            let Some(decoded) = decoded else { continue; };
             self.batch.cancel.store(false, Ordering::Relaxed);
             if self.stopped.load(Ordering::Acquire) { return Err(Failure::End); }
             self.context = None;
-            let body = match self.charset() {
-                Some(set) => encoding::request(set, tag, body),
-                None => Ok(body),
-            };
-            let decoded = match body {
-                Ok(body) => wire::decode(tag, &body).map_err(Failure::from),
-                Err(e) => Err(Failure::from(e)),
-            };
             let result = match decoded {
                 Ok(msg) => self.dispatch(stream, &mut out, msg),
                 Err(e) => Err(e),
@@ -1188,7 +1325,7 @@ impl<'a> Session<'a> {
                     if error.code == "57014" && self.batch.settings.expired().unwrap_or(false) {
                         error.message = "canceling statement due to statement timeout".to_string();
                     }
-                    let mut error = if self.batch.recoverable() { error } else {
+                    let mut error = if self.batch.recoverable() { self.batch.retreat(); error } else {
                         self.finish(stream,false, &mut out).err().unwrap_or(error)
                     };
                     // COPY says where it was after what the error itself says.
@@ -1248,6 +1385,14 @@ impl Session<'_> {
     fn idle(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Response {
         let patience = self.batch.settings.patience(self.batch.status != b'I')?;
         let mut waited = Duration::ZERO;
+        if let Some(hold) = self.batch.holds_up() {
+            let hold = patience.map_or(hold,|(limit,..)| hold.min(limit));
+            if hold.is_zero() { if socket(stream)?.buffered() { return Ok(()); } }
+            else if socket(stream)?.wait(hold)? { return Ok(()); }
+            waited = hold;
+            // The next statement tells what went wrong here.
+            let _ = self.batch.step_aside();
+        }
         let mut slim = false;
         loop {
             let pid = self.batch.settings.pid;
@@ -1306,8 +1451,12 @@ impl Session<'_> {
     fn slim(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Response {
         *out = socket(stream)?.batch();
         self.border.done(out);
+        self.settle();
         self.text = String::new();
         self.repeated.clear();
+        self.again = None;
+        self.tally.habit.slim();
+        for p in self.statements.values() { p.slim(); }
         socket(stream)?.slim();
         std::alloc::release_kept();
         Ok(())
@@ -1347,15 +1496,16 @@ fn command(tag: String) -> QueryResult {
 pub(super) fn messages(stream: &mut Arc<TcpStream>, shared: &Shared, space: Arc<spaces::Space>, cancel: Arc<AtomicBool>, admin: bool, settings: engine::Settings, database: &str, pid: u32, registry: &Registry, stopped: Arc<AtomicBool>) -> io::Result<()> {
     let mut session = Session { registry, stopped,
         batch: batch::Batch::new(shared, space, cancel, admin), skip: false, ready: true,
-        portals: BTreeMap::new(), statements: BTreeMap::new(), chained: None, text: String::new(), context: None,
-        border: encoding::Border::default(), spoken: None, repeated: Repeated::new(), lookout: None,
+        portals: Portals::default(), statements: BTreeMap::new(), chained: None, text: String::new(), context: None,
+        border: encoding::Border::default(), spoken: None, repeated: Repeated::new(), again: None, tally: keyed::Tally::default(), lookout: None,
     };
     session.batch.settings = settings;
     session.batch.settings.database = database.to_string();
     session.batch.settings.pid = pid;
-    let own = stream.local_addr()?;
-    session.batch.settings.port = own.port() as i32;
-    session.batch.settings.server_addr = own.ip().to_string();
+    session.tally.join(registry, pid);
+    let (own, port) = stream.own_shown()?;
+    session.batch.settings.port = i32::from(port);
+    session.batch.settings.server_addr = own;
     socket(stream).map_err(|_| io::Error::from(io::ErrorKind::Other))?.read_ahead();
     // Batch::drop aborts on Terminate, EOF and short writes, even in COPY.
     let ended = session.exchange(stream);

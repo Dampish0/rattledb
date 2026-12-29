@@ -3,8 +3,9 @@
 On a snapshot-enabled primary, plain DML executes against a
 [private image](mvcc.md) (see "What runs privately" below). A
 transaction can hold locks while idle
-between messages. COMMIT retains them until the local decision is
-durable and published. Synchronous replication waits come afterward.
+between messages. COMMIT releases them when the decision is in the log, and
+answers when it is on disk ([below](#when-locks-go)). Synchronous replication
+waits come afterward.
 ROLLBACK and disconnect release them without installing private edits.
 
 ## SQL
@@ -166,10 +167,10 @@ Differences from PostgreSQL:
   its snapshot gets `40001`. It can go on reading the table as it was, and
   writing others.
 
-These changes still need the serialized path: in REPEATABLE READ and
+These changes need [the database to themselves](#alone-in-the-database): in REPEATABLE READ and
 SERIALIZABLE; of partitioned tables and partitions, other than which partitions
-there are; of parents and children of INHERITS, and views; ALTER TABLE ... OWNER, SET LOGGED and
-SET TABLESPACE; TRUNCATE ... RESTART IDENTITY; REINDEX; a rewrite of a table too
+there are; of parents and children of INHERITS, views, and tables that a view reads; ALTER TABLE ... OWNER, SET LOGGED and
+SET TABLESPACE; TRUNCATE ... RESTART IDENTITY; REINDEX of a partitioned table, a schema or a database; a rewrite of a table too
 big for the private write set (see below), or an index whose keys are; DROP ... CASCADE and other changes that reach further objects;
 a REFRESH without CONCURRENTLY of a materialized view that is too big for it;
 and any change in a database with event triggers. Triggers, policies and rules
@@ -194,15 +195,58 @@ and unique checks on those statements. The same holds when they write a
 partitioned table or go through an updatable view, which locks the row of
 the table below, when they fire triggers, and for the referential actions
 (CASCADE, SET NULL, SET DEFAULT) they cause. So do [DO, CALL and functions
-that write](#code-that-writes), also if a query calls them for its rows. Every other write runs on the
-serialized path, holding exclusive writer admission through transaction end.
-It also holds the installer, which all databases of the cluster share: a
-serialized statement or a commit in another database waits for that
-transaction. That includes an UPDATE, DELETE or MERGE, a query with a locking
-clause and a WITH list that changes rows, if they call a function that writes;
-row security policies that call one; and DDL other than what [New
-objects](#new-objects) and [Changing a table](#changing-a-table) list. The
-classifier errs toward serializing.
+that write](#code-that-writes), also if a query calls them for its rows. So do
+`REINDEX TABLE`, `REINDEX INDEX` and `VACUUM FULL` of a table that isn't
+partitioned. REINDEX first waits for whoever changes the table or made an
+index of it, while others can read it, and then takes the whole table;
+PostgreSQL takes only the indexes and goes past a new index of an open transaction.
+
+### Alone in the database
+
+Every other write waits for the open writers of its database, and keeps out
+others until its transaction ends. That is DDL other than what [New
+objects](#new-objects) and [Changing a table](#changing-a-table) list, such as
+CREATE EXTENSION, DROP VIEW, DROP SCHEMA, ALTER TYPE or CLUSTER; an UPDATE,
+DELETE or MERGE, a query with a locking clause and a WITH list that changes
+rows, if they call a function that writes; and row security policies that call
+one. The classifier errs toward this. The changes stay private until COMMIT like
+those of any other transaction, so other databases go on however long it is open.
+Elsewhere *the serialized path* means this way or, where it isn't enough, the
+installer.
+
+### The installer
+
+The store has one place for a writer, the installer, which all databases of the
+cluster share. A commit takes it for as long as it puts its changes in place.
+The rows, pages and index leaves of new files are made before that.
+
+A transaction that changes at least 1,000 rows and an eighth of a table gives
+the table a new file at COMMIT, and also each index whose entries change. That
+holds for UPDATE, DELETE, MERGE, ON CONFLICT and the changes of foreign keys
+and triggers alike. A row that it hasn't changed keeps its address, as other
+transactions may have it locked or go by it. One that it has changed keeps it if
+the page has room. If some don't, or if there are new rows, all indexes that the
+changes name get new files. What others commit to the table while the files are
+made is put into them once the transaction has the installer. If it doesn't
+fit, the transaction gives the installer back and makes the files again, twice
+at most; the third time it keeps the installer meanwhile. Changes go in one by
+one, under the installer, if the table has rows longer than a page takes (8 kB),
+if the transaction also creates, truncates or rewrites the table or one of these
+indexes, if the files need more memory than the write set leaves, or if
+the transaction was prepared for two-phase commit.
+
+These transactions hold the installer
+from their first change to the end of the transaction, so that every commit
+of the cluster waits for them:
+
+- changes of what all databases share: CREATE, ALTER, DROP and GRANT of roles,
+  databases and tablespaces, their comments, and ALTER SYSTEM;
+- DDL in a SERIALIZABLE transaction;
+- a transaction whose changes don't fit in the write-set allowance (see
+  below), such as an UPDATE of all rows of a
+  table too large for it;
+- DDL in a DO or CALL outside a transaction block that contains COMMIT or ROLLBACK;
+- any write while the server has no [snapshot image](mvcc.md) in memory.
 
 ### Code that writes
 
@@ -245,6 +289,24 @@ which has no name once it is open. COPY of a table that the statement
 alone would send to the serialized path (an effectful default, say) holds
 writer admission while the client sends, as before.
 
+From 4 MiB on, threads read the values and make the rows while the client
+still sends (`rattled/src/copy_early.rs`, `engine/src/early.rs`). They write
+nothing and take no lock, and the server keeps the text, so a statement that
+runs again has every row. What they made is used only if the table's columns
+and the options are still the same when the rows go in; otherwise, and for
+values that depend on the clock such as `now`, the rows are made from the
+text then. At most 128 MB of one COPY's text and 256 MB of all are prepared
+ahead.
+
+On the serialized path the threads also lay the rows of a table into whole
+pages with their log records, and into leaves of the image
+(`store/src/slab.rs`, `store/src/noted.rs`), and sort the keys of its indexes
+(`store/src/slab_pairs.rs`). The session only numbers the
+pages and appends them, 128 at a time, with the pairs of each index. That needs 1,000 rows or more that
+each fit on a page; others go in as before. A thread syncs the log behind
+the load, so the session itself seldom waits for the disk. Other writers
+wait while such a load is applied, but not while its client sends.
+
 PostgreSQL writes each row as it arrives. rattleDB therefore reports a bad
 row only after the client has sent all of the data, and a row that
 conflicts with one that another transaction committed during the transfer
@@ -266,17 +328,24 @@ privately before keeps both, so two such transactions that each need the
 serialized path cannot both go on: one gets `40P01`, without waiting for
 `deadlock_timeout`.
 
-An upsert follows PostgreSQL's speculative insertion. It reserves the
-arbiter keys (waiting for an in-progress inserter), probes the latest
-committed state plus its own edits, and if it finds a conflicting row
-drops the reservation and takes UPDATE on that row, waiting for any
-holder. If the row changed or vanished meanwhile it probes again, so
+An upsert follows PostgreSQL's speculative insertion. It takes the arbiters
+one by one: it reserves the row's key there (waiting for an in-progress
+inserter) and probes the latest committed state plus its own edits. If it
+finds a conflicting row it drops the reservations and takes UPDATE on that
+row, waiting for any holder. The keys of other unique indexes are only
+reserved for a row that is inserted, so `ON CONFLICT (id)` doesn't wait for
+who holds another key of a row whose `id` exists. If the row changed or vanished meanwhile it probes again, so
 READ COMMITTED updates the newest version or inserts. REPEATABLE READ
 raises `40001` ("could not serialize access due to concurrent update")
 when the conflicting row is not the version its snapshot sees, for DO
 NOTHING too. A row proposed twice raises `21000`.
 
-A READ COMMITTED write set may use a quarter of `RATTLEDB_SNAPSHOT_BYTES`.
+A READ COMMITTED write set may use a quarter of `RATTLEDB_SNAPSHOT_BYTES`, or
+three quarters of it if it gives a table a new file. An UPDATE of all rows takes
+about 900 bytes of that for a row of 50 bytes in a table with two indexes, one of
+them on the changed column. An index takes 64 bytes for each row and twice its
+keys; the first rows show how long those are, so one that has no room is
+known before all rows are read.
 All private sets share one pool of that budget, separate from the
 published image's meter, so a large writer cannot disable the reader
 image. The size counts COW leaves plus an estimate for the edit
@@ -315,6 +384,33 @@ row the switching transaction holds, the deadlock detector raises
   upgrades, and restores the earlier modes. A switch to serialized
   execution retains coarse admission through transaction end.
 
+## When locks go
+
+A commit that only wrote rows gives up its locks before its record is on disk.
+Whoever takes one of them next sees the commit, and gets no final answer before
+that is on disk too ([the rules](mvcc.md#locks-go-before-the-sync)).
+
+| Lock | Goes |
+|---|---|
+| Rows, in all four strengths | early |
+| Unique keys, and the keys of exclusion constraints | early |
+| Tables, up to ROW EXCLUSIVE | early |
+| The internal places among readers and writers | early |
+| Advisory locks of the transaction | early |
+| Tables from SHARE UPDATE EXCLUSIVE up, names of new objects | when the commit is published, and then so do all other locks of the transaction |
+| Advisory locks of the session | not with the transaction |
+
+The weak modes on tables don't tell their holder whom it follows: a statement
+that takes ROW EXCLUSIVE after LOCK TABLE ... IN SHARE MODE has gone reads the
+published state. So a transaction with a strong lock on a table keeps all it has
+until everybody can see its rows. The other way round, whoever gets a strong
+lock, or an advisory one, may count on the rows of those who had it before. Its
+next statement in READ COMMITTED sees them, settled or not.
+
+In a database [without an image](mvcc.md#commits-without-an-image) only the
+place among the writers goes early, and with it the store. Its rows have no locks
+there, and all other locks stay until the commit is on disk.
+
 ## Prepared transactions
 
 A [prepared transaction](mvcc.md#two-phase-commit) has no session. PREPARE
@@ -335,12 +431,21 @@ connections don't share a mutex (`crates/store/src/locks/light.rs`). Whoever
 wants SHARE or more on a table first turns this off for it and moves the locks
 that others have to the common lock table, where it then waits as usual.
 
+Locks on rows and unique keys that only one transaction has or wants aren't in
+the common table either, but in one of 64 smaller ones
+(`crates/store/src/locks/single.rs`). The second transaction that wants such a
+lock moves it to the common table, and it stays there until nobody has it.
+
 There, one mutex protects the queues and wait graph. Each waiting session
 has one outstanding request. Incompatible predecessors block a new
 request except when a conversion already blocks that predecessor.
 Each queued request has a condition variable. Releasing a lock
 wakes eligible waiters on that resource. Timed waits release the mutex. Cancellation and
-socket checks run outside it. NOWAIT and lock_timeout raise `55P03`.
+socket checks run outside it. A waiter sleeps until it gets the lock, its
+session is cancelled or terminated, or one of its time limits is over. Every
+100 ms it looks whether its client is still there, and once it has waited for
+deadlock_timeout it looks for a deadlock every 10 ms, since others can close
+a cycle later. NOWAIT and lock_timeout raise `55P03`.
 Cancellation and statement_timeout raise `57014`. transaction_timeout ends the
 session with `25P04`. Zero disables
 lock_timeout. Negative timeouts and a zero deadlock_timeout raise

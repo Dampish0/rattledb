@@ -29,7 +29,10 @@ const POLL_MS: u64 = 10;
 
 /// A transaction that is ready to be installed.
 pub(super) struct Order {
-    pub(super) db: Engine,
+    // It is large, and moves from hand to hand under the lease.
+    pub(super) db: Box<Engine>,
+    /// The session, whose locks go when the commit is in the log.
+    pub(super) pid: u32,
     /// The definitions that it is bound to (see `Published`).
     pub(super) version: u64,
     pub(super) cluster: u64,
@@ -39,7 +42,7 @@ pub(super) struct Order {
 
 /// What became of it.
 pub(super) struct Reply {
-    pub(super) db: Engine,
+    pub(super) db: Box<Engine>,
     pub(super) version: u64,
     pub(super) cluster: u64,
     /// The end of the log before it was installed.
@@ -170,6 +173,7 @@ struct Group<'a> {
 impl Group<'_> {
     /// Install one and log its commit.
     fn add(&mut self, order: Order) -> Reply {
+        let pid = order.pid;
         let (mut reply, ssi) = order.reply();
         if self.draft.is_none() { return reply; }
         let id = ssi.as_ref().map(|(id, _)| *id);
@@ -185,7 +189,7 @@ impl Group<'_> {
             return reply;
         }
         self.csn = csn;
-        self.commits.push(Commit { csn, xid, ssi: id });
+        self.commits.push(Commit { csn, xid, pid, ssi: id });
         reply.resolved = id.is_some();
         // Set for good when the group is on disk.
         reply.result = Some(Ok(0));
@@ -296,10 +300,13 @@ impl Shared {
         let shown = image.is_some();
         let mut root = space.lock();
         root.attempted(&image, csn, false, space.budget.limit());
-        root.tail.push_back(Installed { lsn: end, csn, commits, image });
+        let owners: Vec<u32> = commits.iter().map(|commit| commit.pid).collect();
+        space.queue(&mut root, Installed { lsn: end, csn, commits, image });
         drop(root);
         // Without an image, nobody may install before this is published.
         let lease = if shown { drop(lease); None } else { Some(lease) };
+        // The sessions of the group wait here and can't use their locks.
+        if shown { for pid in owners { space.locks.end_early(pid); } }
         let settled = self.settle(space, end);
         drop(lease);
         settled.map(|_| end)

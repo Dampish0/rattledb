@@ -21,23 +21,48 @@ pub struct Leaf<'a> {
     block: u32,
     left: u32,
     right: u32,
-    pairs: &'a [(&'a [u8], Tid)],
+    body: Body<'a>,
+}
+
+/// What a new leaf gets.
+enum Body<'a> {
+    Pairs(&'a [(&'a [u8], Tid)]),
+    /// So many pairs, as it stores them.
+    Stored(usize, &'a [u8]),
+}
+
+impl<'a> Leaf<'a> {
+    /// One with these pairs, between the leaves `left` and `right`.
+    pub fn of(block: u32, (left, right): (u32, u32), pairs: &'a [(&'a [u8], Tid)]) -> Leaf<'a> {
+        Leaf { block, left, right, body: Body::Pairs(pairs) }
+    }
+
+    pub(crate) fn stored(block: u32, (left, right): (u32, u32), count: usize, entries: &'a [u8]) -> Leaf<'a> {
+        Leaf { block, left, right, body: Body::Stored(count, entries) }
+    }
 }
 
 impl Leaf<'_> {
     pub fn block(&self) -> u32 { self.block }
 
     /// The page. Needs nothing but the pairs, so any thread can make it.
-    pub fn page(&self) -> Result<Box<Page>, SqlError> { node::leaf(self.left, self.right, self.pairs) }
+    pub fn page(&self) -> Result<Box<Page>, SqlError> {
+        match self.body {
+            Body::Pairs(pairs) => node::leaf(self.left, self.right, pairs),
+            Body::Stored(count, entries) => node::stored(self.left, self.right, count, entries),
+        }
+    }
 
     /// Whether this is the page.
     pub fn is(&self, page: &Page) -> bool {
-        Raw::leaf(page).map_or(false, |raw| raw.holds(self.left, self.right, self.pairs))
+        let Body::Pairs(pairs) = self.body else { return false; };
+        Raw::leaf(page).map_or(false, |raw| raw.holds(self.left, self.right, pairs))
     }
 
     fn edge(&self) -> Result<Edge, SqlError> {
+        let Body::Pairs(pairs) = self.body else { return Err(internal()); };
         let end = |pair: Option<&(&[u8], Tid)>| pair.map(|(k, tid)| key::physical(k.to_vec(), *tid)).unwrap_or_default();
-        Ok(Edge { block: self.block, low: end(self.pairs.first()), high: end(self.pairs.last()) })
+        Ok(Edge { block: self.block, low: end(pairs.first()), high: end(pairs.last()) })
     }
 }
 
@@ -49,6 +74,42 @@ pub trait NewPages {
     /// Makes the leaves, logs each as an `InitLeaf` in their order, and
     /// returns the pages with the ends of their records.
     fn leaves(&mut self, rel: u32, leaves: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError>;
+}
+
+/// A leaf of a new tree that was made elsewhere and is in the log.
+pub struct Laid<'a> {
+    pub block: u32,
+    /// The next leaf, or 0.
+    pub right: u32,
+    /// Its first and its last pair. None if it is empty, and so the only one.
+    pub ends: Option<((&'a [u8], Tid), (&'a [u8], Tid))>,
+    /// Without the end of its record, which follows.
+    pub page: &'a Page,
+    pub end: u64,
+}
+
+/// Gives a new tree leaves whose pairs only the giver has.
+pub trait MadeLeaves: NewPages {
+    /// Logs some more leaves of the file and gives each to `put`. They have
+    /// the blocks from 1 on, in their order. False if there were none left.
+    fn next(&mut self, rel: u32, put: &mut dyn FnMut(&Laid<'_>) -> Result<(), SqlError>) -> Result<bool, SqlError>;
+}
+
+/// Says where a leaf ends, as `build` divides pairs that it gets in order.
+#[derive(Default)]
+pub struct Filling { used: usize }
+
+impl Filling {
+    /// How many of the next `count` pairs, whose keys all have `len` bytes,
+    /// still go into the leaf. Those it takes. It takes one if it is empty.
+    pub fn take(&mut self, len: usize, count: usize) -> usize {
+        // The address and the length take eight bytes.
+        let size = len.saturating_add(8);
+        let room = (CAPACITY * 90 / 100).saturating_sub(self.used) / size;
+        let some = count.min(if self.used == 0 { room.max(1) } else { room });
+        self.used = self.used.saturating_add(some.saturating_mul(size));
+        some
+    }
 }
 
 /// Where a leaf ends among the pairs that wait to be written.
@@ -103,13 +164,13 @@ pub fn outline<'a>(pairs: &'a [(&'a [u8], Tid)], first: u32) -> Vec<Leaf<'a>> {
         let size = k.len().saturating_add(8);
         if used > 0 && used.saturating_add(size) > target {
             let right = block.saturating_add(1);
-            leaves.push(Leaf { block, left, right, pairs: pairs.get(from..n).unwrap_or_default() });
+            leaves.push(Leaf::of(block, (left, right), pairs.get(from..n).unwrap_or_default()));
             (left, block) = (block, right);
             (from, used) = (n, 0);
         }
         used = used.saturating_add(size);
     }
-    leaves.push(Leaf { block, left, right: 0, pairs: pairs.get(from..).unwrap_or_default() });
+    leaves.push(Leaf::of(block, (left, 0), pairs.get(from..).unwrap_or_default()));
     leaves
 }
 
@@ -187,6 +248,34 @@ impl Btree {
         Ok(true)
     }
 
+    /// Give a tree that never had a page the leaves that `pages` makes. They
+    /// are the ones that `rebuild` would make of the same pairs.
+    pub fn raise(&self, pages: &mut dyn MadeLeaves) -> Result<(), SqlError> {
+        let lock = self.structure.write().map_err(|_| internal())?;
+        let meta = self.meta()?;
+        if meta.root != 0 || meta.free != 0 || meta.pending.is_some() { return Err(invalid("bulk build requires an empty index")); }
+        self.reserve_meta()?;
+        let mut level: Vec<Edge> = Vec::new();
+        let mut block = self.allocate()?;
+        let mut put = |leaf: &Laid<'_>| {
+            if leaf.block != block || block == 0 { return Err(internal()); }
+            if leaf.end <= *lock { return Err(SqlError::new("XX000", "WAL position did not advance".to_string())); }
+            let side = |(k, tid): (&[u8], Tid)| key::physical(k.to_vec(), tid);
+            let (low, high) = leaf.ends.map(|(a, b)| (side(a), side(b))).unwrap_or_default();
+            if level.last().map_or(false, |last| last.high >= low) {
+                return Err(invalid("bulk input must be strictly sorted by key and TID"));
+            }
+            self.pool.put_logged(self.rel, leaf.block, leaf.page, leaf.end)?;
+            level.push(Edge { block: leaf.block, low, high });
+            // None comes behind one without a neighbour.
+            block = if leaf.right == 0 { 0 } else { self.allocate()? };
+            if block == leaf.right { Ok(()) } else { Err(internal()) }
+        };
+        while pages.next(self.rel, &mut put)? {}
+        if block != 0 { return Err(internal()); }
+        self.crown(level, meta, *lock, &mut |r: u32, n: u32, op: &BtreeOp| pages.append(r, n, op))
+    }
+
     fn load<'a, I>(&self, entries: I, fillfactor: Option<u8>, pages: &mut dyn NewPages) -> Result<(), SqlError>
     where I: Iterator<Item = (&'a [u8], Tid, bool)> {
         let factor = fillfactor.unwrap_or(90);
@@ -206,7 +295,7 @@ impl Btree {
     fn build<'a, I>(&self, horizon: u64, entries: I, fillfactor: Option<u8>, pages: &mut dyn NewPages) -> Result<(), SqlError>
     where I: Iterator<Item = (&'a [u8], Tid, bool)> {
         let factor = fillfactor.unwrap_or(90);
-        let mut meta = self.meta()?;
+        let meta = self.meta()?;
         self.reserve_meta()?;
         let target = CAPACITY * factor as usize / 100;
         let mut level = Vec::new();
@@ -245,17 +334,21 @@ impl Btree {
         }
         cuts.push(Cut { block, left, right: 0, end: pairs.len() });
         self.store_leaves(&pairs, &cuts, horizon, pages, &mut level)?;
+        self.crown(level, meta, horizon, &mut |r: u32, n: u32, op: &BtreeOp| pages.append(r, n, op))
+    }
+
+    /// Write the levels above these leaves, and last where the root is.
+    fn crown(&self, mut level: Vec<Edge>, mut meta: Meta, horizon: u64, append: &mut crate::Append<'_>) -> Result<(), SqlError> {
         meta.height = 1;
-        let mut append = |r: u32, n: u32, op: &BtreeOp| pages.append(r, n, op);
         while level.len() > 1 {
             if meta.height >= MAX_HEIGHT {
                 return Err(SqlError::new("54000", "btree height limit exceeded".to_string()));
             }
-            level = self.parents(level, meta.height, horizon, &mut append)?;
+            level = self.parents(level, meta.height, horizon, append)?;
             meta.height += 1;
         }
         meta.root = level.first().ok_or_else(internal)?.block;
-        self.write(0, BtreeOp::InitMeta(meta.image()?), horizon, &mut append)?;
+        self.write(0, BtreeOp::InitMeta(meta.image()?), horizon, append)?;
         Ok(())
     }
 
@@ -265,7 +358,7 @@ impl Btree {
         let mut leaves = Vec::with_capacity(cuts.len());
         let mut from = 0;
         for cut in cuts {
-            leaves.push(Leaf { block: cut.block, left: cut.left, right: cut.right, pairs: pairs.get(from..cut.end).ok_or_else(internal)? });
+            leaves.push(Leaf::of(cut.block, (cut.left, cut.right), pairs.get(from..cut.end).ok_or_else(internal)?));
             from = cut.end;
         }
         let made = pages.leaves(self.rel, &leaves)?;

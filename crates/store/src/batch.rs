@@ -4,64 +4,134 @@
 //! rows are kept with it for the next query, as long as memory isn't short.
 //! A row is only decoded when somebody asks for it.
 use crate::codec::{self, Input};
-use crate::leaves::{Leaf, Made, Row};
-use crate::{corrupt, SqlError, Tid, Txn};
-use columns::{Column, Maker};
+use crate::leaves::{Haste, Hints, Leaf, Made, RowEntry, Run, Whole};
+use crate::{corrupt, SnapshotGuard, SqlError, Tid, Txn};
+use columns::{Maker, Part};
 use std::sync::Arc;
 use types::{Type, Value};
 
-/// Some rows of one relation.
+/// Some rows of one relation, those of one leaf or of several.
 pub struct Batch<'a> {
-    leaf: &'a Arc<Leaf<Row>>,
-    rows: Option<Arc<Vec<Row>>>,
+    run: Run<'a>,
+    /// One of the leaves by its number, its first row, and its rows.
+    open: Option<(usize,usize,Arc<Vec<RowEntry>>)>,
 }
 
 impl Batch<'_> {
-    /// The columns with these numbers, which are in ascending order. None for
-    /// one that no array holds.
-    pub fn columns(&mut self, wanted: &[usize]) -> Result<Vec<Option<Arc<Column>>>,SqlError> {
-        if let Some(columns) = self.leaf.columns(wanted) { return Ok(columns); }
-        let columns = gather(self.rows()?,wanted)?;
-        self.leaf.keep(wanted,&columns);
-        Ok(columns)
-    }
-
-    fn rows(&mut self) -> Result<&[Row],SqlError> {
-        if self.rows.is_none() { self.rows = Some(Leaf::load(self.leaf,true)?); }
-        self.rows.as_ref().map(|r| r.as_slice()).ok_or_else(corrupt)
+    /// The columns that [`Txn::batches`] was asked for. None for one that no
+    /// array holds.
+    pub fn columns(&self, wanted: &[usize]) -> Result<Vec<Option<Part>>,SqlError> {
+        self.run.columns(wanted,|leaf,wanted| {
+            let made = gather(&Leaf::load(leaf,true)?,wanted)?;
+            leaf.keep(wanted,&made);
+            Ok(made)
+        })
     }
 
     /// How many rows there are.
-    pub fn count(&mut self) -> Result<usize,SqlError> { Ok(self.rows()?.len()) }
+    pub fn count(&self) -> usize { self.run.rows() }
+
+    /// Whether `apart` would give more than one.
+    pub fn divides(&self) -> bool { self.run.len() > 1 }
+
+    /// The same rows in smaller batches, while `visit` returns true.
+    pub fn apart<F>(&self, mut visit: F) -> Result<bool,SqlError> where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
+        let mut n = 0usize;
+        while let Some(run) = self.run.one(n) {
+            if !visit(&mut Batch { run,open: None })? { return Ok(false); }
+            n = n.saturating_add(1);
+        }
+        Ok(true)
+    }
 
     /// Decodes the columns `keep` of row `n`, or all if that's empty, into `row`.
     pub fn row(&mut self, n: usize, keep: &[bool], row: &mut Vec<Value>) -> Result<Tid,SqlError> {
-        let (tid,(_,_,bytes)) = self.rows()?.get(n).ok_or_else(corrupt)?;
-        codec::decode_into(bytes,keep,row)?;
+        if !self.open.as_ref().map_or(false,|(_,from,rows)| n >= *from && n.saturating_sub(*from) < rows.len()) {
+            // Most ask for one row after the other.
+            let (mut at,mut from) = self.open.as_ref().filter(|o| n >= o.1).map_or((0,0),|o| (o.0,o.1));
+            let leaf = loop {
+                let leaf = self.run.leaf(at).ok_or_else(corrupt)?;
+                let next = from.saturating_add(leaf.count());
+                if n < next { break leaf; }
+                at = at.saturating_add(1);
+                from = next;
+            };
+            self.open = Some((at,from,Leaf::load(leaf,true)?));
+        }
+        let (_,from,rows) = self.open.as_ref().ok_or_else(corrupt)?;
+        let (tid,(_,_,bytes)) = rows.get(n.saturating_sub(*from)).ok_or_else(corrupt)?;
+        codec::decode_into(bytes.as_slice(),keep,row)?;
         Ok(*tid)
     }
 }
 
+/// Has all rows visited.
+fn never(_: &Whole) -> Result<bool,SqlError> { Ok(false) }
+
+/// The rows of a relation as a statement sees them, some thousands of
+/// neighbours at a time. Several threads can share them and take turns.
+#[derive(Clone)]
+pub struct Twigs { view: SnapshotGuard, rel: u32 }
+
+impl Twigs {
+    pub fn len(&self) -> usize { self.view.pages(self.rel).map_or(0,|p| p.twig_count()) }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    /// The columns `wanted`, in ascending order, of the rows with number `n`,
+    /// if all of them are packed.
+    pub fn whole(&self, n: usize, wanted: &[usize], hints: &mut Hints) -> Option<Whole> { self.view.pages(self.rel)?.whole(n,wanted,hints) }
+
+    /// How many rows have number `n`.
+    pub fn rows(&self, n: usize) -> usize { self.view.pages(self.rel).map_or(0,|p| p.rows_of(n)) }
+
+    /// Visits the rows with these numbers as [`Txn::batches`] does.
+    pub fn batches<F>(&self, list: &[usize], wanted: &[usize], mut visit: F) -> Result<(),SqlError>
+    where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
+        self.view.pages(self.rel).ok_or_else(corrupt)?.some_runs(list,wanted,&mut |run| visit(&mut Batch { run,open: None }))
+    }
+}
+
 impl Txn {
+    /// All rows of a relation. None if they aren't there in that form. This
+    /// counts as reading all of them.
+    pub fn twigs(&self, rel: u32) -> Result<Option<Twigs>,SqlError> {
+        if self.temp.contains(rel) || self.part.is_some() { return Ok(None); }
+        let Some(view) = self.sight(rel)? else { return Ok(None); };
+        self.read_relation(rel)?;
+        Ok(Some(Twigs { view: view.clone(),rel }))
+    }
+
     /// Visits all rows of a relation in batches, while `visit` returns true.
-    /// False, and no visit, if they aren't there in that form.
-    pub fn batches<F>(&self, rel: u32, mut visit: F) -> Result<bool,SqlError>
+    /// It can ask each for the columns `wanted`, which are in ascending
+    /// order. False, and no visit, if they aren't there in that form.
+    pub fn batches<F>(&self, rel: u32, wanted: &[usize], visit: F) -> Result<bool,SqlError>
+    where F: FnMut(&mut Batch) -> Result<bool,SqlError> { self.stretched(rel,wanted,Haste::Some,&mut never,visit) }
+
+    /// The same, but some thousands of neighbouring rows whose columns are
+    /// packed are shown to `whole` first. If that says true, they are done.
+    /// `brief` is for a visitor who has no use for more rows than a few, and
+    /// for whom nobody should pack any.
+    pub fn stretches<F>(&self, rel: u32, wanted: &[usize], brief: bool, whole: &mut dyn FnMut(&Whole) -> Result<bool,SqlError>, visit: F) -> Result<bool,SqlError>
+    where F: FnMut(&mut Batch) -> Result<bool,SqlError> { self.stretched(rel,wanted,if brief { Haste::Brief } else { Haste::All },whole,visit) }
+
+    fn stretched<F>(&self, rel: u32, wanted: &[usize], haste: Haste, whole: &mut dyn FnMut(&Whole) -> Result<bool,SqlError>, mut visit: F) -> Result<bool,SqlError>
     where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
         if self.temp.contains(rel) { return Ok(false); }
-        let Some(view) = &self.snapshot else { return Ok(false); };
+        let Some(view) = self.sight(rel)? else { return Ok(false); };
         self.read_relation(rel)?;
         let (part,of) = self.part.unwrap_or((0,1));
-        view.leaves(rel,part,of,|leaf| visit(&mut Batch { leaf,rows: None }))?;
+        view.runs(rel,part,of,wanted,haste,whole,|run| visit(&mut Batch { run,open: None }))?;
         Ok(true)
     }
 }
 
 /// The columns `wanted` of the rows.
-fn gather(rows: &[Row], wanted: &[usize]) -> Result<Vec<Made>,SqlError> {
+pub(crate) fn gather(rows: &[RowEntry], wanted: &[usize]) -> Result<Vec<Made>,SqlError> {
     let mut makers: Vec<Maker> = Vec::with_capacity(wanted.len());
     for _ in wanted { makers.push(Maker::new()); }
     if !wanted.is_empty() {
-        for (_,(_,_,bytes)) in rows { split(bytes,wanted,&mut makers)?; }
+        for (_,(_,_,bytes)) in rows { split(bytes.as_slice(),wanted,&mut makers)?; }
     }
     Ok(makers.into_iter().map(|m| m.done().map(Arc::new)).collect())
 }
@@ -129,13 +199,13 @@ fn one(input: &mut Input, tag: u8, maker: &mut Maker) -> Result<bool,SqlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RowId;
+    use crate::bytes::Bytes;
 
-    fn rows(values: &[Vec<Value>]) -> Vec<Row> {
+    fn rows(values: &[Vec<Value>]) -> Vec<RowEntry> {
         let mut out = Vec::new();
         for v in values {
             let Ok(bytes) = crate::encode_row(v) else { panic!("not encoded"); };
-            out.push(((1,out.len() as u16),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Arc::new(bytes))));
+            out.push(((1,out.len() as u16),(0,0,Bytes::whole(Arc::new(bytes)))));
         }
         out
     }
@@ -170,6 +240,6 @@ mod tests {
         let Ok(made) = gather(&rows(&all),&[0,1,2]) else { panic!("corrupt"); };
         let there: Vec<bool> = made.iter().map(|c| c.is_some()).collect();
         assert!(there == [true,false,false]);
-        assert!(gather(&[((1,1),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Arc::new(vec![7])))],&[0]).is_err());
+        assert!(gather(&[((1,1),(0,0,Bytes::whole(Arc::new(vec![7]))))],&[0]).is_err());
     }
 }

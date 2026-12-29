@@ -41,7 +41,14 @@ fn get_tid(input: &mut Input<'_>) -> Result<Tid, SqlError> { Ok((input.word()?, 
 
 /// The record has no form of its own for an update that keeps keys. It takes
 /// the entries out and puts them back in, wherever the row is by then.
-fn spell_out(command: CommandId, change: &Change, log: &mut Vec<(CommandId, Change)>) {
+fn spell_out(command: CommandId, change: &Change, log: &mut Vec<(CommandId, Change)>) -> Result<(), SqlError> {
+    if let Change::Renew(rel, new) = change {
+        for change in new.singly(*rel)? { spell_one(command, &change, log); }
+    } else { spell_one(command, change, log); }
+    Ok(())
+}
+
+fn spell_one(command: CommandId, change: &Change, log: &mut Vec<(CommandId, Change)>) {
     let Change::Rewrite(rel, tid, row, keys) = change else { log.push((command, change.clone())); return; };
     let mut pairs = Vec::with_capacity(keys.len());
     for (index, key) in keys { pairs.push((*index, Arc::new(key.clone()))); }
@@ -65,7 +72,7 @@ fn put_change(out: &mut Vec<u8>, change: &Change) -> Result<(), SqlError> {
             put_tid(out, *tid);
             put_bytes(out, &encode_row(key)?)?;
         }
-        Change::Rewrite(..) | Change::Create(..) | Change::Fill(..) | Change::Drop(_) | Change::Clear(_) | Change::Refill(..)
+        Change::Rewrite(..) | Change::Renew(..) | Change::Block(..) | Change::Create(..) | Change::Fill(..) | Change::Drop(_) | Change::Clear(_) | Change::Refill(..)
             | Change::Define(..) => return Err(SqlError::new("0A000",
             "cannot PREPARE a transaction that has changed definitions".to_string())),
     }
@@ -146,7 +153,7 @@ pub(super) fn encode(r: &Record) -> Result<Vec<u8>, SqlError> {
     put_long(&mut out, r.xid);
     out.push(u8::from(r.serialized));
     let mut log = Vec::with_capacity(r.log.len());
-    for (command, change) in &r.log { spell_out(*command, change, &mut log); }
+    for (command, change) in &r.log { spell_out(*command, change, &mut log)?; }
     put_count(&mut out, log.len())?;
     for (command, change) in &log {
         put_long(&mut out, *command);

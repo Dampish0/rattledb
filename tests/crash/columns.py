@@ -1,11 +1,12 @@
-"""Columns that ADD COLUMN gives a table without writing its rows, against a model and kills.
+"""Columns that ALTER TABLE adds, changes and drops, with and without writing the rows, against a model and kills.
 
-    python3 -B tests/crash/columns.py [ROUNDS] [SECONDS]
+    python3 -B tests/crash/columns.py [ROUNDS] [SECONDS] [KILLS]
 
 RATTLED names the server. Each session owns a table. Its transactions add, drop, change and index
 columns and write rows, and some roll back in whole or to a savepoint. The table must always read
 like the model, by a scan and by its indexes. After each kill it must be as the last answered COMMIT
-left it, or as one that got no answer would have.
+left it, or as one that got no answer would have. Some tables are so large that ALTER TABLE gives
+them a new file, and one so large that several threads write it.
 """
 from concurrent.futures import ThreadPoolExecutor
 import copy
@@ -19,11 +20,14 @@ import time
 import reopen
 
 SESSIONS = 6
+# How many rows the tables have at first.
+ROWS = [0, 0, 0, 1500, 3000, 21000]
 # A type, its default as SQL, and the value that a row then shows. The last ones are computed per
 # row, too long for the definition, or of a type that needs it: these write the rows.
 KINDS = [("int", None, None), ("int", "7", "7"), ("text", "'abc'", "abc"), ("text", None, None), ("numeric(6,2)", "1.239", "1.24"),
          ("int[]", "'{1,2}'", "{1,2}"), ("bigint", "2 + 3", "5"), ("jsonb", "'{\"a\": 1}'", '{"a": 1}'), ("varchar(9)", "'v' || 1", "v1"),
-         ("int", "7 + (random() * 0)::int", "7"), ("text", "repeat('y', 3000)", "y" * 3000), ("mood", "'ok'", "ok")]
+         ("int", "7 + (random() * 0)::int", "7"), ("mood", "'ok'", "ok"),
+         ("int generated always as (id * 0 + 7) stored", None, "7"), ("float8", "random() * 0 + 7", "7"), ("text", "repeat('y', 3000)", "y" * 3000)]
 
 
 class Gone(Exception):
@@ -48,6 +52,10 @@ class Table:
         self.name, self.rng = f"t{me}", rng
         self.columns, self.rows, self.indexed = {}, {}, set()
         self.next = self.made = 1
+        for self.next in range(2, ROWS[me % len(ROWS)] + 2):
+            self.rows[self.next - 1] = {}
+        # The last kind would take too long to compare in each row of a large table.
+        self.kinds = KINDS[:-1] if self.rows else KINDS
 
     def step(self):
         """Change the model; the SQL that does the same."""
@@ -56,7 +64,7 @@ class Table:
         if what == "add" and len(self.columns) < 12:
             made = []
             for _ in range(rng.choice([1, 1, 2, 3])):
-                kind, default, shown = rng.choice(KINDS)
+                kind, default, shown = rng.choice(self.kinds)
                 name = f"c{self.made}"
                 self.made += 1
                 self.columns[name] = (kind, default, shown)
@@ -82,7 +90,10 @@ class Table:
             for row in self.rows.values():
                 del row[name]
             return f"alter table {t} drop {name}"
-        if what == "type" and kind == "int":
+        if what == "type" and kind == "int" and rng.random() < .5:
+            self.columns[name] = ("bigint", default, shown)
+            return f"alter table {t} alter {name} type bigint"
+        if what == "type" and kind in ("int", "bigint"):
             self.columns[name] = ("text", default and f"({default})::text", shown)
             return (f"alter table {t} alter {name} drop default, alter {name} type text"
                     + (f", alter {name} set default ({default})::text" if default else ""))
@@ -102,7 +113,7 @@ class Table:
             for i in some:
                 del self.rows[i]
             return f"delete from {t} where id between {low} and {low + 8}"
-        if kind in ("text", "int"):
+        if kind in ("text", "int", "bigint"):
             for i in some:
                 self.rows[i][name] = "42"
             return f"update {t} set {name} = '42' where id between {low} and {low + 8}"
@@ -115,6 +126,10 @@ class Table:
     def differs(self, conn):
         """What the server shows otherwise, by a scan and by an index."""
         names = list(self.columns)
+        # A new name alone shows in no value.
+        shown = [r[0] for r in ask(conn, f"select attname from pg_attribute where attrelid = '{self.name}'::regclass and attnum > 0 and not attisdropped order by attnum")]
+        if shown != ["id"] + names:
+            return f"{self.name}: columns {shown} for {names}"
         want = [[str(i)] + [self.rows[i][c] for c in names] for i in sorted(self.rows)]
         got = [list(r) for r in ask(conn, f"select * from {self.name} order by id")]
         if got != want:
@@ -123,7 +138,7 @@ class Table:
         for name in sorted(self.indexed)[:2]:
             for value in {self.columns[name][2], "42"} - {None}:
                 kept = [i for i in sorted(self.rows) if self.rows[i][name] == value]
-                if self.columns[name][0] == "mood" and value != "ok" or self.columns[name][0].startswith(("numeric", "bigint")) and not value[0].isdigit():
+                if self.columns[name][0] == "mood" and value != "ok" or self.columns[name][0].startswith(("numeric", "bigint", "float8")) and not value[0].isdigit():
                     continue
                 rows = ask(conn, f"set enable_seqscan = off; select id from {self.name} where {name} = '{value}' order by id")
                 if [int(r[0]) for r in rows] != kept:
@@ -168,10 +183,72 @@ def work(server, table, seconds):
     return done, table, maybe
 
 
-def main(rounds=6, seconds=4):
+CHANGES = ["add r float8 default random()", "add u uuid default gen_random_uuid()", "add g int generated always as (n + 1) stored",
+           "alter n type bigint, add g int generated always as (id + 1) stored", "drop pad", "add t text default repeat('t', 2500 + (random() * 0)::int)"]
+
+
+def cut(folder, kills):
+    """Kills in the middle of an ALTER TABLE that writes a large table anew: it has all of it, or nothing."""
+    server = reopen.Server(folder + "/large")
+    shown = "select md5(string_agg(concat(id, n, x), ',' order by id)), count(*) from large"
+    kept = done = 0
+
+    def alter(sql, seconds):
+        with server.connect() as conn:
+            began = time.time()
+            try:
+                ask(conn, sql)
+            except (Gone, ConnectionError, OSError):
+                return None
+            seconds.append(time.time() - began)
+        return True
+
+    try:
+        with server.connect() as conn:
+            ask(conn, "create table large (id int primary key, n int, x int, pad text)")
+            ask(conn, "insert into large select g, g % 1000, g * 37 % 100003, repeat('p', 50) from generate_series(1, 100000) g")
+            ask(conn, "create index large_x on large (x)")
+            want = ask(conn, shown)
+            took = []
+        for n in range(kills):
+            change = CHANGES[n % len(CHANGES)]
+            sql = "alter table large " + change
+            # Undone, it says how long the change takes.
+            assert alter(f"begin; {sql}; rollback", took)
+            with ThreadPoolExecutor(1) as pool:
+                job = pool.submit(alter, sql, [])
+                time.sleep(took[-1] * random.uniform(0, 4))
+                server.stop()
+                answered = job.result()
+            server.start()
+            with server.connect() as conn:
+                columns = [r[0] for r in ask(conn, "select attname from pg_attribute where attrelid = 'large'::regclass and attnum > 0 and not attisdropped")]
+                new = "pad" not in columns if change == "drop pad" else len(columns) > 4
+                assert new or not answered, f"{sql}: answered, but gone"
+                assert ask(conn, shown) == want, sql
+                found = ask(conn, "set enable_seqscan = off; select count(*), sum(id) from large where x between 0 and 200000")
+                assert found == ask(conn, "set enable_seqscan = on; select count(*), sum(id) from large where x + 0 >= 0"), sql
+                assert ask(conn, "select count(*) from large where id > 0 and n = id % 1000") == [["100000"]], sql
+                if "g" in columns:
+                    assert ask(conn, f"select count(*) from large where g = {'id' if 'bigint' in change else 'n'} + 1") == [["100000"]], sql
+                if "u" in columns:
+                    assert ask(conn, "select count(distinct u) from large") == [["100000"]], sql
+                kept, done = kept + (not new), done + new
+                for c in ("r", "u", "g", "t"):
+                    ask(conn, f"alter table large drop if exists {c}")
+                ask(conn, "alter table large alter n type int" + (", add pad text" if "pad" not in columns else ""))
+                ask(conn, "update large set pad = 'p' where id % 3 = 0")
+                ask(conn, "vacuum large")
+        print(f"{kills} kills during ALTER TABLE of 100000 rows: {done} were done, {kept} were not")
+    finally:
+        server.stop()
+
+
+def main(rounds=6, seconds=4, kills=12):
     seed = int(os.environ.get("RATTLEDB_SEED", random.randrange(1 << 30)))
     print("seed", seed, flush=True)
     folder = tempfile.mkdtemp(prefix="columns.", dir=os.environ.get("TEST_TMPDIR"))
+    cut(folder, kills)
     server = reopen.Server(folder + "/data")
     tables = [Table(n, random.Random(seed + n)) for n in range(SESSIONS)]
     try:
@@ -179,6 +256,7 @@ def main(rounds=6, seconds=4):
             ask(conn, "create type mood as enum ('sad', 'ok')")
             for t in tables:
                 ask(conn, f"create table {t.name} (id int primary key)")
+                ask(conn, f"insert into {t.name} select g from generate_series(1, {len(t.rows)}) g")
         for i in range(rounds):
             with ThreadPoolExecutor(SESSIONS) as pool:
                 jobs = [pool.submit(work, server, t, seconds) for t in tables]

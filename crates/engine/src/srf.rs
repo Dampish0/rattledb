@@ -106,7 +106,8 @@ pub(super) fn bind(db: &Engine, scope: &Scope, expr: &sql::Expr, alias: &str, de
         // Any other function is a table of one row and one column.
         Err(missing) if missing.code == "42883" => {
             let call = b.bind(expr).map_err(|e| if e.code == "42883" && !types.is_empty() { missing.clone() } else { e })?;
-            let slot = join::Slot { wire: None, name: alias.to_string(), table: alias.to_string(), ty: call.ty,
+            let wire = call.wire().or_else(|| crate::builtin::wire(&call).map(|w| w.0)).filter(|&oid| builtin_domains::is_wire(oid));
+            let slot = join::Slot { wire, name: alias.to_string(), table: alias.to_string(), ty: call.ty,
                 typmod: -1, origin: None, domain: 0 };
             Ok((Function { args: vec![call],name: "#scalar".to_string(),pos: expr.position,user: None,
                 record: Vec::new(),table: None },vec![slot]))
@@ -215,19 +216,39 @@ pub(super) fn resolve(b: &mut Binder,name: &str, values: Vec<Bound>,alias: &str,
     };
     let relations = matches!(name,"pg_partition_tree" | "pg_partition_ancestors");
     let values = if relations { crate::builtin::relation_args(b.engine,values)? } else { values };
+    // An element of an array of `regclass` is one.
+    let items: Vec<Option<u32>> = if name != "unnest" { Vec::new() } else { values.iter().map(|v| {
+        let wire = v.wire().or_else(|| crate::builtin::wire(v).map(|w| w.0))?;
+        if wire == 30 { return Some(26); }
+        builtin_domains::of_wire(wire).filter(|w| w.1).map(|w| w.0)
+    }).collect() };
     let mut args = Vec::new();
     for (a,t) in values.into_iter().zip(params) { args.push(b.coerce_implicit(a,t)?); }
     let called = name;
     let slot = |name: &str,ty| join::Slot { wire: if relations && ty == Int8 { Some(2205) } else { crate::utility::column_wire(called,name) },
         name: name.to_string(), table: alias.to_string(), ty, typmod: -1, origin: None, domain: 0,
     };
-    let columns: Vec<_> = fields.into_iter().map(|(s,t)| slot(s,t)).collect();
+    let mut columns: Vec<_> = fields.into_iter().map(|(s,t)| slot(s,t)).collect();
+    for (c,item) in columns.iter_mut().zip(items) { if item.is_some() { c.wire = item; } }
     Ok((Function { pos,name: name.to_string(),args,user:None,record:Vec::new(),table:None },columns))
 }
+
+/// The name of a call in the select list of a function that returns a set of
+/// rows of several OUT parameters. Each row is one value there.
+const PACKED: &str = "#packed";
 
 impl Function {
     pub fn user(call: Bound,pos: usize) -> Function {
         Function { pos, name:String::new(), args:Vec::new(), user:Some(call), record:Vec::new(), table:None }
+    }
+
+    /// The same for a select list: `fields` are the columns if there are
+    /// several OUT parameters.
+    pub fn listed(call: Bound,pos: usize,fields: Option<Vec<rows::Field>>) -> Function {
+        match fields {
+            Some(record) => Function { record,name: PACKED.to_string(),..Function::user(call,pos) },
+            None => Function::user(call,pos),
+        }
     }
 
     pub fn arguments(&self) -> &[Bound] {
@@ -250,6 +271,7 @@ impl Function {
             Some(Value::Jsonb(j)) => Some(json::Json::parse(&j.to_string())?),
             _ => None,
         };
+        if let Some(j) = &doc { db.weigh_json(j.as_str())?; }
         let set = self.name.ends_with("set");
         let Some(doc) = doc else {
             let row = |i: usize| base.and_then(|b| b.get(i)).map_or(Value::Null,|p| p.1.clone());
@@ -271,6 +293,12 @@ impl Function {
     pub fn rows(&self, engine: &Execution, outer: &[Value], finished: &[Value]) -> Result<Vec<Row>,SqlError> {
         if let Some(call) = &self.user {
             let db = engine.engine;
+            if self.name == PACKED {
+                let rows = db.function_rows_of(engine,call,outer,finished,Vec::new())?;
+                let names: types::FieldNames = Some(self.record.iter().map(|f| f.name.clone()).collect::<Vec<_>>().into());
+                return Ok(rows.into_iter().map(|row| vec![Value::record(2249,
+                    self.record.iter().map(|f| f.ty).zip(row).collect(),names.clone())]).collect());
+            }
             let expected = db.expected_columns(call,&self.record);
             let mut rows = db.function_rows_of(engine,call,outer,finished,expected)?;
             if self.record.is_empty() { return Ok(rows); }
@@ -300,8 +328,10 @@ impl Function {
             return self.record_rows(engine,outer,finished);
         }
         let mut args = Vec::new();
+        let mut held = crate::memory::Arguments::new(&engine.engine.memory);
         for b in &self.args {
             let v = eval(engine,b,outer,finished)?;
+            held.hold(&v)?;
             // It returns no set, so that NULL gives its one row.
             if v.is_null() && self.name == "pg_input_error_info" { return Ok(vec![vec![Null; crate::input_check::FIELDS.len()]]); }
             if v.is_null() && crate::utility::is_row(&self.name) {
@@ -315,6 +345,8 @@ impl Function {
         let db = engine.engine;
         let name = self.name.as_str();
         let text = |s: Option<String>| s.map(Text).unwrap_or(Null);
+        db.weigh_call(name,&args)?;
+        db.room(crate::memory::listed_bytes(name,&args))?;
         let rows: Vec<Row> = match (name,args.as_slice()) {
             // These give records themselves where one is wanted.
             (_,_) if crate::tablefunc::is_call(name) => return crate::tablefunc::rows(db,self,&args),
@@ -373,7 +405,10 @@ impl Function {
                     Ok(re) => re,
                     Err(e) => { regex::check(name,flags,None,None,None,None)?; return Err(e); }
                 };
+                db.room(crate::memory::scan_bytes(s))?;
                 let mut m = re.on(s,|| db.check_cancel().is_err())?;
+                let (room,full) = db.memory.left();
+                m.limit(room,full);
                 if name == "regexp_matches" {
                     let mut out = Vec::new();
                     for v in m.regexp_matches()? { out.push(vec![types::arrays::strings(v)?]); }

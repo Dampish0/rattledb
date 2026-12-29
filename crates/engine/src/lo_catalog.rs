@@ -119,7 +119,7 @@ impl Engine {
         let oid = c.large_object_id()?;
         c.need("owner")?;
         c.need("to")?;
-        let role = c.id()?;
+        let role = crate::roles::role_name(c)?;
         let (_,m) = self.large_lookup(oid)?;
         if !self.large_member(m.owner) {
             return Err(crate::roles::denied(format!("must be owner of large object {}",oid)));

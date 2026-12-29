@@ -292,7 +292,7 @@ impl Engine {
         self.array_items(doc, &shape, &item, depth.saturating_add(1), &mut data)?;
         let dims = shape.iter().map(|&n| Ok((i32::try_from(n).map_err(|_| too_deep())?, 1)))
             .collect::<Result<Vec<_>, SqlError>>()?;
-        Ok(Value::Array(element, Box::new(array::Array::new(dims, data)?)))
+        Ok(Value::Array(element, std::sync::Arc::new(array::Array::new(dims, data)?)))
     }
 
     fn array_items(&self, doc: &json::Json, shape: &[usize], item: &Field, depth: u32, data: &mut Vec<Option<Value>>)

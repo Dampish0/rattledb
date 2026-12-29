@@ -24,7 +24,13 @@ and returned but not written (0A000). The base tuple locator is preserved. Each 
 checks the current filter and any underlying explicit checks. CASCADED
 also checks the underlying filters. A matching row-level INSTEAD OF
 trigger takes precedence over automatic rewriting. Returning NULL skips
-that row. DROP checks transitive dependencies on recorded FROM entries.
+that row. That holds for a view further down too: a write through a view on a
+view with such a trigger hands its rows to the trigger. ON CONFLICT with a
+target finds no unique index there (42P10).
+
+A column that an INSERT leaves out or sets to DEFAULT gets the default of the
+outermost view that has one for it, else the table's. An identity or generated
+column of the table keeps its rules when it is written through a view. DROP checks transitive dependencies on recorded FROM entries.
 
 `*` and `t.*` are stored as the columns they stand for, so a column added
 later doesn't join in. When an input column is renamed, the view keeps its
@@ -190,11 +196,17 @@ operations that mix these with other types find their type as PostgreSQL's
 `select_common_type` does: `coalesce(o, 1)` is `oid`, `array[o, 1]` is
 `oid[]`, and mixed with a number that does not convert it is 42846 or 42804.
 A scalar subquery and `ARRAY(SELECT ...)` report the type of their column.
+`min`, `max`, `array_agg`, `any_value`, `mode`, `percentile_disc`, `lag`,
+`lead`, `first_value`, `last_value` and `nth_value` keep the type of their
+argument, and JSON shows all of these as strings.
+
+`regclass` and `to_regclass` also find a composite type by its name.
 `oid` orders unsigned.
 
 Because the value is a `bigint` or `text`, some things differ from PostgreSQL:
 
-- arithmetic and `sum` on an `oid` work (PostgreSQL: 42883);
+- arithmetic on an `oid` works (PostgreSQL: 42883; `sum`, `avg` and the other
+  aggregates of numbers refuse it as there);
 - a field of a composite type, `(row).field`, is reported as `bigint` or
   `text`;
 - a domain over one of these types has the input rules and the wire type of
@@ -231,11 +243,10 @@ Ordered-set and hypothetical-set aggregates are refused.
 Prefix and binary operators of any PostgreSQL operator name, with
 `OPERATOR(schema.op)` and `ANY`/`ALL`. Resolution takes a built-in operator
 of the same operand types first. COMMUTATOR, NEGATOR, HASHES and MERGES
-show in `pg_operator`; no plan uses them, nor RESTRICT and JOIN. In a CHECK,
-default or index predicate the stored expression keeps what the operator
-ran, so dropping the operator leaves it working, where PostgreSQL refuses
-or cascades to the object. A view looks the written operator up again, so
-dropping or moving one breaks the view. Operator classes and families are
+show in `pg_operator`; no plan uses them, nor RESTRICT and JOIN. `DROP
+OPERATOR` is refused (2BP01) while a constraint, default, index, policy,
+trigger condition, view or the SQL-standard body or an argument's default of
+a function uses it, also with `ANY` and `ALL`; `CASCADE` drops them. Operator classes and families are
 refused.
 
 ## User casts

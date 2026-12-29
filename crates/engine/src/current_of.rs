@@ -16,8 +16,30 @@ pub(super) struct Updatable {
     /// The physical file of each table that a row came from. VACUUM FULL
     /// replaces it, and the addresses below then mean other rows.
     pub files: Vec<(u32,Option<u32>)>,
-    /// For each row of the cursor, `tableoid` and `ctid` of each table.
-    pub rows: Vec<Vec<(Option<String>,Option<String>)>>,
+    /// For each row of the cursor, where it is in each table. A row that this
+    /// transaction wrote has an address that is good until it commits.
+    pub rows: Vec<Vec<Option<(u32,store::Tid)>>>,
+    /// What tells these rows from others that get their places later.
+    pub view: Option<store::SnapshotGuard>,
+}
+
+/// Where rows went when the transaction left its private write set, which
+/// gives them their places in the store.
+#[derive(Clone)]
+pub(super) struct Placed {
+    pub moved: Arc<store::Moved>,
+    /// How many savepoints are older than that.
+    pub depth: usize,
+    /// One of these was rolled back to, and some rows are where they were.
+    pub lost: bool,
+}
+
+/// Where a row is by the `tableoid` and `ctid` that a query read.
+pub(super) fn spot(system:&[Value]) -> Option<(u32,store::Tid)> {
+    match system {
+        [Value::Int8(oid),Value::Tid(block,line)] => Some((u32::try_from(*oid).ok()?,system_columns::row_at(*block,*line))),
+        _ => None,
+    }
 }
 
 /// What a cursor knows about the row that it is on.
@@ -26,6 +48,28 @@ pub(super) struct Place {
     pub held: bool,
     pub row: Option<usize>,
     pub updatable: Option<Arc<Updatable>>,
+    pub placed: Option<Placed>,
+    /// The transaction gave the store to others since the cursor read it.
+    pub adrift: bool,
+}
+
+fn changed() -> SqlError { SqlError::new("40001","could not serialize access due to concurrent update".to_string()) }
+
+impl Place {
+    /// The address that the row at `spot` has now. None if it is gone.
+    fn now(&self,tx:&store::Txn,view:Option<&store::SnapshotGuard>,(oid,tid):(u32,store::Tid)) -> Result<Option<store::Tid>,SqlError> {
+        if self.adrift { return Err(changed()); }
+        // Others may have moved it first, and then this transaction did.
+        let tid = match view {
+            Some(view) => match tx.whereabouts(view,oid,tid)? { Some(tid) => tid, None => return Ok(None) },
+            None => tid,
+        };
+        let Some(p) = &self.placed else { return Ok(Some(tid)); };
+        match p.moved.find(oid,tid) {
+            Some(_) if p.lost => Err(changed()),
+            found => Ok(Some(found.unwrap_or(tid))),
+        }
+    }
 }
 
 /// The cursor that a condition names, if it is `CURRENT OF`.
@@ -76,8 +120,9 @@ impl Engine {
         let mut augmented = s.clone();
         augmented.items.extend(items(&list.join(", "))?);
         for f in &mut augmented.from {
-            f.first.system_columns = 2;
-            for j in &mut f.joins { j.table.system_columns = 2; }
+            for r in std::iter::once(&mut f.first).chain(f.joins.iter_mut().map(|j| &mut j.table)) {
+                r.system_columns = system_columns::remembered(r.system_columns);
+            }
         }
         Ok(Some((augmented,tables,locked)))
     }
@@ -121,7 +166,7 @@ impl Engine {
         let leaves: Vec<&Table> = self.members(table,target.only).into_iter().map(|m| m.table).collect();
         let shown = |t:Option<&&Table>| t.map_or_else(|| table.name.clone(),|t| t.name.clone());
         let not_simple = |t:String| state(format!("cursor \"{}\" is not a simply updatable scan of table \"{}\"",name,t));
-        let found = place.updatable.ok_or_else(|| not_simple(shown(leaves.first())))?;
+        let found = place.updatable.clone().ok_or_else(|| not_simple(shown(leaves.first())))?;
         let uncovered = leaves.iter().find(|leaf| !found.tables.iter().any(|&oid| below(leaf,oid)));
         if let Some(leaf) = uncovered {
             if found.locked {
@@ -131,7 +176,7 @@ impl Engine {
         }
         let db = self.tx()?;
         if found.files.iter().any(|&(rel,file)| matches!((file,db.relation_file(rel)),(Some(a),Some(b)) if a != b)) {
-            return Err(SqlError::new("40001","could not serialize access due to concurrent update".to_string()));
+            return Err(changed());
         }
         let mut matched = found.tables.iter().enumerate()
             .filter(|(_,&oid)| leaves.iter().any(|leaf| below(leaf,oid))).map(|(i,_)| i);
@@ -143,9 +188,14 @@ impl Engine {
         let row = place.row.ok_or_else(|| state(format!("cursor \"{}\" is not positioned on a row",name)))?;
         let alias = quoted(target.alias.as_ref().unwrap_or(&target.name.name));
         // An outer join's row may have none of this table.
-        let condition = match found.rows.get(row).and_then(|r| r.get(index)) {
-            Some((Some(oid),Some(tid))) => format!("{0}.tableoid = '{1}'::oid AND {0}.ctid = '{2}'::tid",alias,oid,tid),
-            _ => "false".to_string(),
+        let spot = found.rows.get(row).and_then(|r| r.get(index)).copied().flatten();
+        let now = match spot {
+            Some(spot) => place.now(&db,found.view.as_ref(),spot)?.map(|tid| (spot.0,tid)),
+            None => None,
+        };
+        let condition = match now {
+            Some((oid,tid)) => format!("{0}.tableoid = '{1}'::oid AND {0}.ctid = '{2}'::tid",alias,oid,system_columns::shown(tid)),
+            None => "false".to_string(),
         };
         match items(&condition)?.into_iter().next() {
             Some(SelectItem::Expr { expr, .. }) => Ok(Some(expr)),
@@ -160,8 +210,8 @@ impl Engine {
             Some(filter) => {
                 let mut s = s.clone();
                 s.filter = Some(filter);
-                s.table.system_columns = 2;
-                self.update(&s)
+                s.table.system_columns = system_columns::remembered(s.table.system_columns);
+                self.update_at(&s,true)
             }
             None => self.update(s),
         }
@@ -172,8 +222,8 @@ impl Engine {
             Some(filter) => {
                 let mut s = s.clone();
                 s.filter = Some(filter);
-                s.table.system_columns = 2;
-                self.delete(&s)
+                s.table.system_columns = system_columns::remembered(s.table.system_columns);
+                self.delete_at(&s,true)
             }
             None => self.delete(s),
         }

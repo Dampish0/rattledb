@@ -14,22 +14,26 @@ pub(crate) const CAPACITY: usize = heap_page::MAX_TUPLE_SIZE - 15;
 pub(crate) struct Cursor<'a>(pub &'a [u8]);
 
 impl<'a> Cursor<'a> {
+    #[inline]
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], SqlError> {
         let data = self.0.get(..n).ok_or_else(corrupt)?;
         self.0 = self.0.get(n..).ok_or_else(corrupt)?;
         Ok(data)
     }
 
+    #[inline]
     pub fn byte(&mut self) -> Result<u8, SqlError> {
         self.take(1)?.first().copied().ok_or_else(corrupt)
     }
 
+    #[inline]
     pub fn short(&mut self) -> Result<u16, SqlError> {
         let mut buf = [0; 2];
         buf.copy_from_slice(self.take(2)?);
         Ok(u16::from_le_bytes(buf))
     }
 
+    #[inline]
     pub fn number(&mut self) -> Result<u32, SqlError> {
         let mut buf = [0; 4];
         buf.copy_from_slice(self.take(4)?);
@@ -40,7 +44,8 @@ impl<'a> Cursor<'a> {
         Ok(self.key()?.to_vec())
     }
 
-    fn key(&mut self) -> Result<&'a [u8], SqlError> {
+    #[inline]
+    pub fn key(&mut self) -> Result<&'a [u8], SqlError> {
         let n = self.short()? as usize;
         if n == 0 || n > MAX_KEY {
             return Err(corrupt());
@@ -49,6 +54,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// One entry of a node at this level: its key and its right child.
+    #[inline]
     pub fn entry(&mut self, level: u8) -> Result<(&'a [u8], u32), SqlError> {
         let key = self.key()?;
         let child = if level == 0 { 0 } else { self.number()? };
@@ -268,6 +274,12 @@ pub(crate) fn leaf(left: u32, right: u32, pairs: &[(&[u8], Tid)]) -> Result<Box<
     pack(NODE, &data)
 }
 
+/// The same from entries as a leaf stores them.
+pub(crate) fn stored(left: u32, right: u32, count: usize, entries: &[u8]) -> Result<Box<Page>, SqlError> {
+    let head = Head { level: 0, left, right, first: 0, count: 0 }.bytes(count);
+    heap_page::single(NODE, &[head.as_slice(), entries])
+}
+
 /// What a node says before its entries.
 pub(crate) struct Head {
     pub level: u8,
@@ -330,6 +342,21 @@ impl Node {
         }
         c.end()?;
         Ok(Node { level: head.level, left: head.left, right: head.right, first: head.first, items })
+    }
+
+    /// The level of a node that `read` would accept.
+    pub fn check(p: &Page) -> Result<u8, SqlError> {
+        let (head, mut c) = Head::read(p)?;
+        let mut last: &[u8] = &[];
+        for _ in 0..head.count {
+            let (key, _) = c.entry(head.level)?;
+            if last >= key {
+                return Err(corrupt());
+            }
+            last = key;
+        }
+        c.end()?;
+        Ok(head.level)
     }
 
     pub fn used(&self) -> usize {

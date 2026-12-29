@@ -6,7 +6,7 @@ use super::*;
 use join::{Scope,Slot};
 
 /// Names, types and the wire type where it differs, in attribute order -1, -2, ...
-const COLUMNS: [(&str, Type, Option<u32>); 6] = [
+pub(crate) const COLUMNS: [(&str, Type, Option<u32>); 6] = [
     ("ctid",Type::Tid,None),("xmin",Type::Xid,None),("cmin",Type::Xid,Some(29)),
     ("xmax",Type::Xid,None),("cmax",Type::Xid,Some(29)),("tableoid",Type::Int8,Some(26))];
 
@@ -56,8 +56,25 @@ pub(crate) fn find(scope: &Scope, table: Option<&str>, name: &str, at: usize) ->
     Ok(None)
 }
 
+/// What a reference asks for whose `ctid` only a cursor and `CURRENT OF` read:
+/// all, and also the address that a row has until the transaction commits.
+pub(crate) const REMEMBERED: u8 = 3;
+
+/// The slots for `CURRENT OF` in a statement that asks for `uses` itself. If
+/// it shows a `ctid`, that has to be the row's own.
+pub(crate) fn remembered(uses: u8) -> u8 { if uses == 2 { uses } else { REMEMBERED } }
+
 /// PostgreSQL counts line pointers from one.
 fn address(tid: store::Tid) -> Value { Value::Tid(tid.0,tid.1.saturating_add(1)) }
+
+/// The row whose `ctid` is `(block,line)`. No page has as many lines as the
+/// last number, which is that of each row that hasn't got its place yet.
+pub(crate) fn row_at(block: u32, line: u16) -> store::Tid {
+    (block,if line == u16::MAX { line } else { line.saturating_sub(1) })
+}
+
+/// The `ctid` of a row as text.
+pub(crate) fn shown(tid: store::Tid) -> String { format!("({},{})",tid.0,tid.1.saturating_add(1)) }
 
 fn push(row: &mut Row, table: &Table, address: Value, xmin: u32, xmax: u32) {
     row.extend([address,Value::Xid(xmin),Value::Xid(0),Value::Xid(xmax),Value::Xid(0),Value::Int8(i64::from(table.oid))]);
@@ -76,7 +93,7 @@ pub(crate) fn computed(table: &Table, rows: &mut [Row]) {
 /// Fill the slots of the stored row at `tid`, after its own columns.
 pub(crate) fn extend(tx: &store::Txn, table: &Table, uses: u8, tid: store::Tid, row: &mut Row) -> Result<(),SqlError> {
     if !carried(table,uses) { return Ok(()); }
-    if uses > 1 { tx.locator(table.oid,tid)?; }
+    if uses == 2 { tx.locator(table.oid,tid)?; }
     push(row,table,address(tid),tx.stamp(table.oid,tid)?,0);
     Ok(())
 }
@@ -86,7 +103,7 @@ pub(crate) fn extend(tx: &store::Txn, table: &Table, uses: u8, tid: store::Tid, 
 /// that ON CONFLICT DO UPDATE made, whose `xmax` tells it from an insert.
 pub(crate) fn written(tx: &store::Txn, table: &Table, uses: u8, tid: store::Tid, deleted: Option<u32>,
     replaced: bool, row: &mut Row) -> Result<(),SqlError> {
-    if uses > 1 { tx.locator(table.oid,tid)?; }
+    if uses == 2 { tx.locator(table.oid,tid)?; }
     let xid = tx.row_xid()?;
     let xmax = if deleted.is_some() || replaced { xid } else { 0 };
     push(row,table,address(tid),deleted.unwrap_or(xid),xmax);

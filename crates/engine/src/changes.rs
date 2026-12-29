@@ -89,12 +89,20 @@ pub(super) struct Images {
     pub merge:bool,
     /// The number of the WITH whose statements run now.
     shared:Option<u64>,
+    /// The table being written has a trigger that may write to any other one
+    /// before a row is written.
+    hooked:bool,
+    /// Something that runs between the writes reads tables as they were.
+    looks:bool,
+    /// The tables as they were, for a transaction with a view of its own.
+    /// The images serve the others, and temporary tables.
+    view:Option<store::SnapshotGuard>,
 }
 
 impl Images {
     /// Make this a new one. Most routines leave nothing here.
     pub fn renew(&mut self) {
-        let Images { between, single, written, made, command, merge, shared } = self;
+        let Images { between, single, written, made, command, merge, shared, hooked, looks, view } = self;
         if !written.is_empty() { written.clear(); }
         if !made.is_empty() { made.clear(); }
         *between = false;
@@ -102,6 +110,9 @@ impl Images {
         *command = 0;
         *merge = false;
         *shared = None;
+        *hooked = false;
+        *looks = false;
+        *view = None;
     }
 }
 
@@ -109,7 +120,10 @@ impl Engine {
     /// Run a statement that writes with images of its own.
     pub(super) fn writing<T>(&mut self,single:bool,run:impl FnOnce(&mut Engine) -> Result<T,SqlError>) -> Result<T,SqlError> {
         let command=self.journal.begin(self.images.get_mut().shared,false);
-        let saved=std::mem::replace(self.images.get_mut(),Images { single,command,..Images::default() });
+        let around=self.images.get_mut();
+        // The statements of one WITH all read what it began with.
+        let view=if around.shared.is_some() { around.view.clone() } else { None };
+        let saved=std::mem::replace(around,Images { single,command,view,..Images::default() });
         let result=run(self);
         self.journal.end();
         *self.images.get_mut()=saved;
@@ -135,9 +149,11 @@ impl Engine {
     /// Bind expressions that are evaluated while `table` is being written.
     pub(super) fn between_writes<T>(&self,table:&Table,bind:impl FnOnce() -> Result<T,SqlError>) -> Result<T,SqlError> {
         let written=self.reaches(table.oid)?;
+        let hooked=self.hooks(&written);
         let before={
             let mut images=self.images.try_borrow_mut().map_err(|_|no_transaction())?;
             images.written.extend(written);
+            images.hooked|=hooked;
             std::mem::replace(&mut images.between,true)
         };
         let result=bind();
@@ -145,10 +161,100 @@ impl Engine {
         result
     }
 
+    /// Whether a trigger runs before the rows of one of these are written.
+    fn hooks(&self,tables:&[u32]) -> bool {
+        self.objects.triggers.values().any(|(t,_)| (t.before || t.instead) && tables.contains(&t.table_oid))
+    }
+
+    /// `hooks` for all that a statement naming this table may write.
+    pub(super) fn hooked(&self,table:&Table) -> Result<bool,SqlError> {
+        if !self.objects.triggers.values().any(|(t,_)| t.before || t.instead) { return Ok(false); }
+        Ok(self.hooks(&self.reaches(table.oid)?))
+    }
+
+    /// Whether a trigger runs before the statement finds its rows.
+    pub(super) fn preceded(&self,table:&Table) -> bool {
+        self.objects.triggers.values().any(|(t,_)| t.before && !t.row && t.table_oid==table.oid)
+    }
+
+    /// Whether the running statement inserts one row that no trigger precedes.
+    /// Its checks need no other view than the newest one.
+    pub(super) fn lone(&self,table:&Table) -> Result<bool,SqlError> {
+        Ok(self.images.try_borrow().map_err(|_|no_transaction())?.single && !self.hooked(table)?)
+    }
+
+    /// The running statement needs the tables as they are before its first
+    /// write. Called before `take_images`.
+    pub(super) fn will_look(&self) -> Result<(),SqlError> {
+        self.images.try_borrow_mut().map_err(|_|no_transaction())?.looks=true;
+        Ok(())
+    }
+
+    /// Whether what is read in the transaction's view is all of this table:
+    /// the rows of a temporary one are elsewhere.
+    fn viewed(&self,oid:u32) -> Result<bool,SqlError> {
+        let slot=self.batch.try_borrow().map_err(|_|no_transaction())?;
+        // A statement that is only described reads nothing.
+        let Some(tx)=slot.as_ref() else { return Ok(true); };
+        if !tx.private_writer() { return Ok(false); }
+        Ok(!self.family(self.trigger_table(oid)?).into_iter().any(|t| tx.temp.contains(t)))
+    }
+
+    /// Whether the statement reads this table between its writes to it.
+    pub(super) fn overlaps(&self,oid:u32) -> Result<bool,SqlError> {
+        let images=self.images.try_borrow().map_err(|_|no_transaction())?;
+        Ok(images.between && images.written.contains(&oid))
+    }
+
+    /// Run something between two writes that reads what the statement began with.
+    pub(super) fn as_before<T>(&self,run:impl FnOnce() -> Result<T,SqlError>) -> Result<T,SqlError> {
+        let kept=self.images.try_borrow().map_err(|_|no_transaction())?.view.is_some();
+        if kept { self.beside_rows(true,run) } else { run() }
+    }
+
+    /// Run the part of a statement that finds and locks its rows, after the
+    /// triggers that precede it.
+    pub(super) fn finding<T>(&self,run:impl FnOnce() -> Result<T,SqlError>) -> Result<T,SqlError> {
+        let back=self.go_back()?;
+        let result=run();
+        self.go_on(back)?;
+        result
+    }
+
+    /// The start of `finding`, for what needs all of the engine.
+    pub(super) fn go_back(&self) -> Result<bool,SqlError> {
+        let back=self.images.try_borrow().map_err(|_|no_transaction())?.view.is_some() && !self.reading.open.get() && !self.confined();
+        if back { self.look_back()?; self.reading.open.set(true); }
+        Ok(back)
+    }
+
+    /// Its end, also after an error.
+    pub(super) fn go_on(&self,back:bool) -> Result<(),SqlError> {
+        if !back { return Ok(()); }
+        self.reading.open.set(false);
+        if let Some(tx)=self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut() { tx.join_view(); }
+        Ok(())
+    }
+
+    /// Read from the view that the running statement keeps, if it does.
+    pub(super) fn look_back(&self) -> Result<(),SqlError> {
+        let images=self.images.try_borrow().map_err(|_|no_transaction())?;
+        let Some(view)=&images.view else { return Ok(()); };
+        if let Some(tx)=self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut() { tx.look_back(view)?; }
+        Ok(())
+    }
+
+    fn keep_view(&self) -> Result<(),SqlError> {
+        let mut images=self.images.try_borrow_mut().map_err(|_|no_transaction())?;
+        if !images.looks || images.view.is_some() || self.confined() { return Ok(()); }
+        if let Some(tx)=self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut() { images.view=tx.keep_view()?; }
+        Ok(())
+    }
+
     /// The image of a table with, or for true without, those that inherit from it.
     pub(super) fn image(&self,of:(u32,bool),system:u8) -> Result<Option<Image>,SqlError> {
         let mut images=self.images.try_borrow_mut().map_err(|_|no_transaction())?;
-        if !images.between || !images.written.contains(&of.0) { return Ok(None); }
+        if !images.between || !images.hooked && !images.written.contains(&of.0) || of.0<16384 || self.viewed(of.0)? { return Ok(None); }
         let made=images.made.entry(of).or_default();
         made.1=made.1.max(system);
         Ok(Some(made.0.clone()))
@@ -156,6 +262,7 @@ impl Engine {
 
     /// Fill the images. The statement's first write follows.
     pub(super) fn take_images(&self) -> Result<(),SqlError> {
+        self.keep_view()?;
         let images:Vec<_>=self.images.try_borrow().map_err(|_|no_transaction())?.made.iter().map(|(&of,i)|(of,i.clone())).collect();
         for ((oid,only),(image,system)) in images {
             if image.rows()?.is_some() { continue; }
@@ -181,10 +288,10 @@ impl Engine {
             }
             let mut list = Vec::new();
             for (i,col) in cols.into_iter().enumerate() {
-                let ty = if self.objects.types.contains_key(&col.type_oid) { Type::Named(col.type_oid) }
-                    else { parameter_type(col.type_oid)? };
+                let ty = match self.user_parameter(col.type_oid) { Some((ty,_)) => ty, None => parameter_type(col.type_oid)? };
                 list.push(join::Slot { name:c.columns.get(i).map_or(col.name,|id|id.name.clone()),
-                    table:c.name.name.clone(),ty,wire:None,typmod:col.type_modifier,origin:None,domain:0 });
+                    table:c.name.name.clone(),ty,
+                    wire:Some(col.type_oid).filter(|&oid| matches!(oid,22 | 30) || builtin_domains::is_wire(oid)),typmod:col.type_modifier,origin:None,domain:0 });
             }
             slots = Some(list);
         }
@@ -196,6 +303,16 @@ impl Engine {
         Ok(())
     }
 
+    /// The plan of a query of the WITH that writes nothing. One that can read
+    /// itself is planned as a query's own WITH, which knows how.
+    fn read_plan(&self,c:&sql::Cte) -> Result<query::Plan,SqlError> {
+        if !c.recursive { return self.plan(&c.query,None,None); }
+        let name = c.name.name.replace('"',"\"\"");
+        let Some(Statement::Select(mut query)) = sql::parse(&format!("SELECT * FROM \"{}\"",name))?.pop() else { return Err(no_transaction()); };
+        query.ctes = vec![c.clone()];
+        self.plan(&query,None,None)
+    }
+
     /// Check the entire statement before invoking any triggers or defaults.
     pub(super) fn describe_changes(&self,ctes:&[sql::Cte],body:&Statement) -> Result<Option<Vec<Column>>,SqlError> {
         Ok(self.outline(ctes,body)?.0)
@@ -203,13 +320,16 @@ impl Engine {
 
     /// The columns of the result, and what each query and then the body needs.
     fn outline(&self,ctes:&[sql::Cte],body:&Statement) -> Result<(Option<Vec<Column>>,Vec<Part>),SqlError> {
+        if matches!(body,Statement::Merge(_)) && ctes.iter().any(|c| c.recursive) {
+            return Err(SqlError::new("42601","WITH RECURSIVE is not supported for MERGE statement".to_string()));
+        }
         let saved = std::mem::take(&mut *self.changes.try_borrow_mut().map_err(|_|no_transaction())?);
         let result = (|| {
             let mut parts = Vec::new();
             for c in ctes {
                 let cols = match &c.change {
                     Some(stmt) => self.analyze(stmt)?,
-                    None => Some(self.result_columns(&self.plan(&c.query,None,None)?)),
+                    None => Some(self.result_columns(&self.read_plan(c)?)),
                 };
                 parts.push(self.part(ctes,c.change.as_deref())?);
                 self.publish_change(c,cols,Vec::new())?;
@@ -297,8 +417,8 @@ impl Engine {
         let saved = std::mem::replace(self.changes.get_mut(),waiting);
         let command = self.journal.begin(None,true);
         self.journal.watch(parts.iter().flat_map(|p| p.writes.iter().copied()).collect());
-        let images = std::mem::replace(self.images.get_mut(),Images { shared:Some(command),..Images::default() });
-        let result = self.run_parts(ctes,body,&parts);
+        let images = std::mem::replace(self.images.get_mut(),Images { shared:Some(command),looks:true,..Images::default() });
+        let result = self.keep_view().and_then(|_| self.run_parts(ctes,body,&parts));
         *self.images.get_mut() = images;
         self.journal.end();
         let frame = std::mem::replace(self.changes.get_mut(),saved);
@@ -323,8 +443,8 @@ impl Engine {
             let (columns,rows) = match &c.change {
                 Some(stmt) => { let r = self.run(stmt)?; (r.columns,r.typed_rows) }
                 None => {
-                    let plan = self.plan(&c.query,None,None)?;
-                    (Some(self.result_columns(&plan)),plan.execute(&Execution::new(self),&[])?)
+                    let plan = self.read_plan(c)?;
+                    (Some(self.result_columns(&plan)),self.as_before(|| plan.execute(&Execution::new(self),&[]))?)
                 }
             };
             self.publish_change(c,columns,rows)?;

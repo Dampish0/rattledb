@@ -167,7 +167,17 @@ fn fit(mut stat: ColumnStat) -> Result<Vec<u8>, SqlError> {
                 }
             }
         }
-        if !shrunk { return Err(SqlError::new("54000", "statistics row too large".to_string())); }
+        if !shrunk {
+            // A few values are too large by themselves, such as the elements of an
+            // array. The rest of the statistics are worth more than none.
+            let widest = stat.slots.iter().enumerate().filter(|(_,s)| s.values.is_some())
+                .max_by_key(|(_,s)| s.values.iter().flatten().fold(0usize,|n,v| n.saturating_add(analyze::stored_width(s.element,v))))
+                .map(|(i,_)| i);
+            match widest {
+                Some(i) if i < stat.slots.len() => { stat.slots.remove(i); }
+                _ => return Err(SqlError::new("54000", "statistics row too large".to_string())),
+            }
+        }
     }
 }
 
@@ -175,14 +185,29 @@ fn fit(mut stat: ColumnStat) -> Result<Vec<u8>, SqlError> {
 pub struct Target {
     relid: u32,
     key: String,
+    name: QualifiedName,
     columns: Option<Vec<String>>,
 }
 
 impl Target {
+    /// VACUUM FULL needs what this statement needs to run beside others: the
+    /// table to itself, for new files with what the old ones have.
+    pub fn rewriting(&self) -> Statement {
+        Statement::Reindex(sql::Reindex { kind: sql::ReindexKind::Table, name: Some(self.name.clone()), concurrently: false })
+    }
+
     pub fn oid(&self) -> u32 { self.relid }
 
     /// Its rows are only in the session, so no other snapshot has them.
     pub fn temporary(&self) -> bool { counters::is_local(self.relid) }
+}
+
+/// What a VACUUM is to do.
+pub struct VacuumTargets {
+    pub full: bool,
+    pub all: Vec<Target>,
+    /// With the warnings about tables that are left out.
+    pub result: QueryResult,
 }
 
 /// What one pass over a table's rows found, still to be stored.
@@ -270,7 +295,7 @@ impl Engine {
             all.sort();
             for (oid, key) in all {
                 if !self.allowed(self.uid(), oid, "table", "maintain", "", false) { continue; }
-                targets.push(Target { relid: oid, key, columns: None });
+                targets.push(Target { relid: oid, name: self.target_name(&key), key, columns: None });
             }
         } else {
             for (name, columns) in &spec.targets {
@@ -295,7 +320,7 @@ impl Engine {
                     }
                     names.push(c.name.clone());
                 }
-                targets.push(Target { relid: t.oid, key: t.key(), columns: if columns.is_empty() { None } else { Some(names) } });
+                targets.push(Target { relid: t.oid, key: t.key(), name: self.target_name(&t.key()), columns: if columns.is_empty() { None } else { Some(names) } });
             }
         }
         Ok((targets, result))
@@ -575,11 +600,44 @@ impl Engine {
     }
 
     /// `analyze_targets` for a VACUUM, or None if it is a VACUUM FULL.
-    pub fn vacuum_targets(&mut self, spec: &Maintain) -> Result<Option<(Vec<Target>, QueryResult)>, SqlError> {
+    pub fn vacuum_targets(&mut self, spec: &Maintain) -> Result<VacuumTargets, SqlError> {
         let p = plan(true, spec)?;
         p.columns_allowed(spec)?;
-        if p.full { return Ok(None); }
-        self.targets(true, spec).map(Some)
+        let (all, result) = self.targets(true, spec)?;
+        Ok(VacuumTargets { full: p.full, all, result })
+    }
+
+    /// The part of VACUUM FULL that writes one table and its indexes into new
+    /// files: into the private set, or in the writer's place.
+    pub fn vacuum_full(&mut self, spec: &Maintain, target: &Target) -> Result<(), SqlError> {
+        let p = plan(true, spec)?;
+        let Some(table) = self.tables.get(&target.key).filter(|t| t.oid == target.relid) else { return Ok(()) };
+        if self.tx()?.defining() {
+            self.change_table(table, store::locks::EXCLUSIVE, true)?;
+            let indexes: Vec<u32> = table.indexes.iter().map(|x| x.oid).collect();
+            let (settings, cancel) = (&self.settings, &self.cancel);
+            let check = || {
+                if settings.expired()? {
+                    return Err(SqlError::new("57014", "canceling statement due to statement timeout".to_string()));
+                }
+                params::check_cancel(cancel.as_deref())
+            };
+            let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
+            let mark = tx.mark();
+            if let Err(e) = tx.rewrite_privately(target.relid, &indexes, check) {
+                // The next attempt starts from what the table is.
+                tx.rollback_to(mark)?;
+                return Err(e);
+            }
+        } else { self.reclaim(&p, &target.key)?; }
+        self.dirty = true;
+        self.invalidate();
+        Ok(())
+    }
+
+    fn target_name(&self, key: &str) -> QualifiedName {
+        let Some(t) = self.tables.get(key) else { return QualifiedName::default() };
+        QualifiedName { schema: Some(self.space_name(t.schema).to_string()), name: t.name.clone(), position: 0 }
     }
 
     /// Read one table for a VACUUM that isn't FULL, beside writers: find the
@@ -624,7 +682,7 @@ impl Engine {
             if count.modified as f64 > limit { due.push((t.oid, t.key())); }
         }
         due.sort();
-        due.into_iter().map(|(relid, key)| Target { relid, key, columns: None }).collect()
+        due.into_iter().map(|(relid, key)| Target { relid, name: self.target_name(&key), key, columns: None }).collect()
     }
 }
 

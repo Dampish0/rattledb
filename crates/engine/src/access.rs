@@ -29,6 +29,13 @@ pub(super) struct Path<'a> {
     pub wanted: Vec<bool>,
     /// The places of the rows, if the index has been read already.
     known: Option<Vec<Tid>>,
+    /// Where they are if they are few, in the order they are stored.
+    few: Option<Vec<Tid>>,
+    /// The only places where a row can match, as `ctid` is compared with them.
+    pub at: Option<Vec<Tid>>,
+    /// Those places come from the statement itself, which knows that there may
+    /// be nothing.
+    sure: bool,
 }
 
 /// Tells which rows are of no use before the rest of their columns is decoded.
@@ -40,7 +47,7 @@ pub(super) struct Sieve<'a> {
     pub passes: &'a dyn Fn(&mut Row) -> Result<bool, SqlError>,
     /// What `passes` tests, as far as arrays of the columns can tell.
     /// See [`by_column::Tests::kept`].
-    pub kept: Option<&'a dyn Fn(&mut store::Batch) -> Result<(Vec<bool>, bool), SqlError>>,
+    pub kept: Option<(&'a [usize], &'a dyn Fn(&mut store::Batch) -> Result<(Vec<bool>, bool), SqlError>)>,
 }
 
 /// What `reads` says about the columns of `table`, if it does for all.
@@ -175,7 +182,8 @@ fn lasting(b: &Bound) -> bool {
     own && b.children().into_iter().all(lasting)
 }
 
-fn settle(engine: &Engine,arg: &mut Bound) {
+/// Compute what has the same value for every row of the statement.
+pub(super) fn settle(engine: &Engine,arg: &mut Bound) {
     if matches!(arg.kind,Kind::Const(_) | Kind::Column(_) | Kind::WireColumn(..) | Kind::Param(_)) || !constant(arg) { return; }
     if let Ok(v) = eval(&Execution::new(engine),arg,&[],&[]) {
         if !lasting(arg) { engine.momentary.set(true); }
@@ -260,7 +268,13 @@ fn direction(index: &Index, sort: &[SortKey], skip: usize) -> Option<bool> {
 }
 
 /// How many rows `Path::stored_order` gathers at most.
-const SHORT_READ: usize = 256;
+pub(super) const SHORT_READ: usize = 256;
+
+/// How many keys or rows are looked for together.
+pub(super) const TOGETHER: usize = 128;
+
+/// How many rows a LIMIT asks for, as `Path::fewer` guesses.
+const SOONER: usize = 16;
 
 impl<'a> Path<'a> {
     /// How to read `table`, with its partitions unless `only`. The rows of
@@ -275,8 +289,18 @@ impl<'a> Path<'a> {
         if terms(filter).iter().any(|b| matches!(b.kind, Kind::Const(Value::Bool(false) | Value::Null))) {
             return Ok(Path { nothing: true, ..Path::default() });
         }
+        if table.part.key.is_none() && (only || !table.part.heirs) && sort.is_empty() {
+            if let [term] = terms(filter).as_slice() {
+                if let Some(path) = Path::single(engine,table,term) { return Ok(path); }
+            }
+        }
         let tests = given::tests(engine,Some(table),filter,width,outer)?;
         let known = tests.all();
+        let at = addressed(engine,table,width,&known);
+        let divided = !only && (table.part.heirs || table.part.key.is_some());
+        if let Some((term,at)) = at.as_ref().filter(|_| !divided) {
+            return Ok(Path { at: Some(at.clone()), used: vec![*term], ..Path::default() });
+        }
         if !only && table.part.heirs {
             let members = engine.engine.members(table,false);
             if members.len() > 1 {
@@ -284,7 +308,10 @@ impl<'a> Path<'a> {
                 for m in members {
                     let written: Vec<Bound> = tests.written.iter().map(|b| inherit::mapped(&m.lens,b)).collect();
                     let known: Vec<Bound> = known.iter().map(|b| inherit::mapped(&m.lens,b)).collect();
-                    let path = Path::choose(engine,m.table,&written.iter().collect::<Vec<_>>(),&known.iter().collect::<Vec<_>>(),&[]);
+                    let path = match &at {
+                        Some((term,at)) => Path { at: Some(at.clone()), used: vec![*term], ..Path::default() },
+                        None => Path::choose(engine,m.table,&written.iter().collect::<Vec<_>>(),&known.iter().collect::<Vec<_>>(),&[]),
+                    };
                     parts.push((m.table,Path { lens:m.lens,..path }));
                 }
                 return Ok(Path { parts, ..Path::default() });
@@ -292,8 +319,20 @@ impl<'a> Path<'a> {
         }
         if only || table.part.key.is_none() { return Ok(Path::choose(engine,table,&tests.written,&known,sort)); }
         let mut parts = Vec::new();
-        for t in engine.engine.matching(engine,table,&tests.certain())? { parts.push((t,Path::choose(engine,t,&tests.written,&known,&[]))); }
+        for t in engine.engine.matching(engine,table,&tests.certain())? {
+            let path = match &at {
+                Some((term,at)) => Path { at: Some(at.clone()), used: vec![*term], ..Path::default() },
+                None => Path::choose(engine,t,&tests.written,&known,&[]),
+            };
+            parts.push((t,path));
+        }
         Ok(Path { parts, ..Path::default() })
+    }
+
+    /// The statement got the places in its filter from what it read before.
+    pub fn assured(&mut self) {
+        self.sure = true;
+        for (_,p) in &mut self.parts { p.sure = true; }
     }
 
     /// The tables that it reads in place of the one that the statement names.
@@ -305,6 +344,36 @@ impl<'a> Path<'a> {
         self.index.is_some() && self.probe.is_none() && !self.gathers() && self.used.iter().any(|n| asked.contains(n))
     }
 
+    /// What `choose` finds where `term`, the whole filter, makes the first
+    /// column of an index equal to a value, as in `WHERE id = $1`. None if it
+    /// takes more to tell.
+    fn single(engine: &Execution, table: &'a Table, term: &Bound) -> Option<Path<'a>> {
+        if !matches!(term.kind, Kind::Cmp(CmpOp::Eq,..)) { return None; }
+        for index in &table.indexes {
+            if index.extra.invalid || index.extra.access.is_some() { continue; }
+            if index.extra.predicate.is_some() { return None; }
+            let first = index.spec.columns.first()?;
+            let Some((_, value)) = comparison(engine,term,index,0,first.ty) else {
+                // Another kind of value may still give the index a range.
+                if nearby(engine,term,index,0,first.ty).is_some() { return None; }
+                continue;
+            };
+            let key = [value];
+            return Some(Path { index: Some(index), used: vec![0],
+                spans: vec![(Endpoint::new(&key,None),Endpoint::new(&key,None))], ..Path::default() });
+        }
+        None
+    }
+
+    /// Whether at most one row can have the key of `span` in `index`, for one
+    /// who reads what is committed. A transaction's own changes may repeat a
+    /// key until they are checked.
+    fn alone(tx: &Txn, index: &Index, (lo,hi): &(Endpoint,Endpoint)) -> bool {
+        index.unique() && !index.extra.invalid && !tx.private_writer() && tx.read_view()
+            && lo.inclusive && hi.inclusive && lo.key.len() == index.spec.columns.len() && lo.key == hi.key
+            && !lo.key.iter().any(Value::is_null)
+    }
+
     /// `written` are the terms as the statement has them, `tests` the same
     /// with the values that are known.
     fn choose(engine: &Execution, table: &'a Table, written: &[&Bound], tests: &[&Bound], sort: &[SortKey]) -> Path<'a> {
@@ -314,6 +383,9 @@ impl<'a> Path<'a> {
         let mut best = Path::default();
         // Whether the best btree path has an equality or IN prefix.
         let mut best_eq = false;
+        // The path that uses the most terms of those that give no order.
+        let mut narrow = Path::default();
+        let mut narrow_eq = false;
         for index in &table.indexes {
             if index.extra.invalid || index.extra.access.is_some() || !index.implied(written) { continue; }
             let mut path = Path { index: Some(index), ..Path::default() };
@@ -415,10 +487,18 @@ impl<'a> Path<'a> {
                 path.backward = back;
                 if back { path.spans.reverse(); }
             }
+            if !sort.is_empty() && !path.ordered {
+                if path.used.len() > narrow.used.len() { narrow = path; narrow_eq = eq; }
+                continue;
+            }
             if (path.ordered, path.used.len()) > (best.ordered, best.used.len()) {
                 best = path;
                 best_eq = eq;
             }
+        }
+        if !narrow.used.is_empty() && (!best.ordered || narrow.fewer(engine,table,&best)) {
+            best = narrow;
+            best_eq = narrow_eq;
         }
         // Like PostgreSQL, an access method index serving a term beats a
         // btree path that only bounds a range and provides no order.
@@ -431,6 +511,33 @@ impl<'a> Path<'a> {
         best
     }
 
+    /// Whether to read these rows and sort them rather than to follow
+    /// `ordered`, whose order lets a LIMIT stop early. If `m` of `n` rows
+    /// match, the first match is about `n / m` rows away, or at the far end if
+    /// chance has it. So few matches are better read all.
+    fn fewer(&self, engine: &Execution, table: &Table, ordered: &Path) -> bool {
+        let Ok(tx) = engine.engine.tx() else { return false; };
+        // What a serializable transaction only counts would count as read.
+        if tx.ssi_session().is_some() { return false; }
+        let most = tx.about(table.oid).map_or(0,|n| n.saturating_mul(SOONER).isqrt()).max(SHORT_READ);
+        let Some(rows) = self.entries(&tx,most) else { return false; };
+        ordered.entries(&tx,rows).is_none()
+    }
+
+    /// How many entries of the index it reads, if they are `most` at most.
+    fn entries(&self, tx: &Txn, most: usize) -> Option<usize> {
+        let index = self.index?;
+        let mut count = 0usize;
+        for (lo, hi) in &self.spans {
+            tx.range(index.oid, lo.edge(), hi.edge(), Direction::Forward, |_, _| {
+                count = count.saturating_add(1);
+                Ok(count <= most)
+            }).ok()?;
+            if count > most { return None; }
+        }
+        Some(count)
+    }
+
     /// `visit` also gets the table that the row is stored in. `calls` says
     /// that it may write through the transaction.
     pub fn scan<F>(&self, engine: &Engine, table: &Table, calls: bool, mut visit: F) -> Result<(), SqlError>
@@ -441,8 +548,12 @@ impl<'a> Path<'a> {
     /// Whether it reads all of one stored table, or rows of it whose places
     /// it knows, and gives them as they are: several threads can read a part each.
     pub fn whole(&self) -> bool {
-        (self.index.is_none() || self.known.is_some()) && self.parts.is_empty() && !self.nothing && self.lens.is_none()
+        (self.index.is_none() || self.known.is_some()) && self.at.is_none() && self.parts.is_empty() && !self.nothing && self.lens.is_none()
     }
+
+    /// Whether `whole` can be true, now or after `settle`: not if it looks up
+    /// one key.
+    pub fn spacious(&self) -> bool { self.index.is_none() || self.gathers() }
 
     /// The index that it uses, and how many rows it reads if it knows that.
     pub fn reads(&self) -> (Option<u32>,Option<usize>) { (self.index.map(|i| i.oid),self.known.as_ref().map(Vec::len)) }
@@ -461,22 +572,45 @@ impl<'a> Path<'a> {
         let rows = tx.about(table.oid).unwrap_or(0);
         // The rows that a serializable transaction reads this way count one by one.
         if rows < query::parallel::LARGE || tx.ssi_session().is_some() { return Ok(()); }
-        let mut tids = Vec::new();
-        for (lo, hi) in &self.spans {
-            tx.range(index.oid, lo.edge(), hi.edge(), Direction::Forward, |_, tid| {
-                tids.push(tid);
-                Ok(tids.len() <= rows / 4)
-            })?;
-            engine.engine.check_cancel()?;
-        }
+        let mut tids = self.places(engine.engine, &tx, index, rows / 4)?;
         if tids.len() > rows / 4 {
             self.index = None;
             self.spans.clear();
         } else if tids.len() > SHORT_READ {
             engine.hold(tids.len().saturating_mul(std::mem::size_of::<Tid>()))?;
             self.known = Some(tids);
+        } else {
+            tids.sort();
+            self.few = Some(tids);
         }
         Ok(())
+    }
+
+    /// Where the rows of the spans of `index` are, in that order. It stops
+    /// when there are more than `most`.
+    fn places(&self, engine: &Engine, tx: &Txn, index: &Index, most: usize) -> Result<Vec<Tid>, SqlError> {
+        let mut tids = Vec::new();
+        let mut single = self.spans.len() > 1;
+        for span in &self.spans { single = single && Self::alone(tx, index, span); }
+        for spans in self.spans.chunks(TOGETHER) {
+            engine.check_cancel()?;
+            if tids.len() > most { break; }
+            if single {
+                let keys: Vec<&[Value]> = spans.iter().map(|(lo,_)| lo.key.as_slice()).collect();
+                if let Some(found) = tx.by_keys(index.oid, &keys)? {
+                    tids.extend(found.into_iter().flatten());
+                    continue;
+                }
+            }
+            for (lo, hi) in spans {
+                tx.range(index.oid, lo.edge(), hi.edge(), Direction::Forward, |_, tid| {
+                    tids.push(tid);
+                    Ok(tids.len() <= most)
+                })?;
+                if tids.len() > most { break; }
+            }
+        }
+        Ok(tids)
     }
 
     /// `scan` where `visit` has no use for the rows that don't pass `sieve`.
@@ -485,7 +619,7 @@ impl<'a> Path<'a> {
     pub fn sifted<F>(&self, engine: &Engine, table: &Table, calls: bool, sieve: Option<&Sieve>, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(&Table, Tid, &mut Row) -> Result<bool, SqlError> {
         if self.nothing { return Ok(()); }
-        let sieve = sieve.filter(|s| !calls && self.parts.is_empty() && self.index.is_none() && !named(table,&s.reads).is_empty()
+        let sieve = sieve.filter(|s| !calls && self.parts.is_empty() && self.index.is_none() && self.at.is_none() && !named(table,&s.reads).is_empty()
             && (s.kept.is_some() || s.reads != self.wanted));
         let own = [(table,self)];
         let parts: Vec<(&Table,&Path)> = if self.parts.is_empty() { own.to_vec() } else { self.parts.iter().map(|(t,p)| (*t,p)).collect() };
@@ -518,6 +652,8 @@ impl<'a> Path<'a> {
     /// Counts one scan and the rows it returned for `pg_stat_*_tables`.
     fn read<F>(&self, engine: &Engine, table: &Table, sieve: Option<&Sieve>, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, &mut Row) -> Result<bool, SqlError> {
+        // PostgreSQL doesn't count these.
+        if let Some(at) = &self.at { return self.read_at(engine, table, at, visit); }
         let index = self.index.map(|i| i.oid);
         engine.counters.scan(table.oid, index, crate::settings::micros().unwrap_or(0));
         let mut seen: i64 = 0;
@@ -537,20 +673,36 @@ impl<'a> Path<'a> {
         result
     }
 
+    /// The rows that are at one of these places.
+    fn read_at<F>(&self, engine: &Engine, table: &Table, at: &[Tid], mut visit: F) -> Result<(), SqlError>
+    where F: FnMut(Tid, &mut Row) -> Result<bool, SqlError> {
+        let wanted = named(table, &self.wanted);
+        let configurations = configured(table);
+        let tx = engine.tx()?;
+        let mut getter = tx.getter(table.oid)?;
+        let mut row = Vec::new();
+        for &tid in at.get(tx.share(at.len())).unwrap_or_default() {
+            engine.check_cancel()?;
+            if !getter.read(tid, wanted, &mut row)? {
+                if !self.sure { tx.vacant(table.oid)?; }
+                continue;
+            }
+            table.complete(&mut row);
+            engine.name_configurations(&configurations, &mut row);
+            if !visit(tid, &mut row)? { break; }
+        }
+        Ok(())
+    }
+
     /// The rows of a short read whose order nobody asked for, in the order
     /// they are stored. PostgreSQL gives them like that too, from a table or
     /// bitmap scan, and programs come to rely on it. A longer read stays in
     /// index order, so that a LIMIT can still stop it early.
-    fn stored_order(&self, tx: &Txn, index: u32) -> Result<Option<Vec<Tid>>, SqlError> {
+    fn stored_order(&self, engine: &Engine, tx: &Txn, index: &Index) -> Result<Option<Vec<Tid>>, SqlError> {
+        if self.few.is_some() { return Ok(self.few.clone()); }
         if self.ordered || !self.gathers() { return Ok(None); }
-        let mut tids = Vec::new();
-        for (lo, hi) in &self.spans {
-            tx.range(index, lo.edge(), hi.edge(), Direction::Forward, |_, tid| {
-                tids.push(tid);
-                Ok(tids.len() <= SHORT_READ)
-            })?;
-            if tids.len() > SHORT_READ { return Ok(None); }
-        }
+        let mut tids = self.places(engine, tx, index, SHORT_READ)?;
+        if tids.len() > SHORT_READ { return Ok(None); }
         tids.sort();
         Ok(Some(tids))
     }
@@ -564,8 +716,7 @@ impl<'a> Path<'a> {
     /// `dropped` counts the rows that only the sieve saw.
     fn read_rows<F>(&self, engine: &Engine, table: &Table, sieve: Option<&Sieve>, dropped: &mut i64, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, &mut Row) -> Result<bool, SqlError> {
-        let configurations: Vec<usize> = table.columns.iter().enumerate()
-            .filter(|(_, c)| c.ty.element().unwrap_or(c.ty) == types::Type::Regconfig).map(|(n, _)| n).collect();
+        let configurations = configured(table);
         let complete = |row: &mut Row| {
             table.complete(row);
             engine.name_configurations(&configurations, row);
@@ -588,10 +739,10 @@ impl<'a> Path<'a> {
                         Ok(passes)
                     };
                     let reads = named(table, &sieve.reads);
-                    if let Some(kept) = sieve.kept {
+                    if let Some((columns, kept)) = sieve.kept {
                         let (mut others, mut tested, mut passed) = (0i64, 0usize, 0usize);
                         let mut row = Vec::new();
-                        let found = tx.batches(table.oid, |batch| {
+                        let found = tx.batches(table.oid, columns, |batch| {
                             engine.check_cancel()?;
                             let (keep, sure) = kept(batch)?;
                             for (n, keep) in keep.into_iter().enumerate() {
@@ -621,40 +772,102 @@ impl<'a> Path<'a> {
         if self.probe.is_some() { tx.read_relation(table.oid)?; }
         let mut getter = tx.getter(table.oid)?;
         let mut row = Vec::new();
-        let mut visit = |tid: Tid| {
+        let mut visit = |getter: &mut store::Getter<'_>, tid: Tid| {
             if !getter.read(tid, wanted, &mut row)? { return Err(dangling()); }
             visit(tid, &mut row)
         };
         if let Some(tids) = &self.known {
-            for &tid in tids.get(tx.share(tids.len())).unwrap_or_default() {
-                engine.check_cancel()?;
-                if !visit(tid)? { break; }
-            }
+            read_all(engine, &mut getter, tids.get(tx.share(tids.len())).unwrap_or_default(), &mut visit)?;
             return Ok(());
         }
         if let Some(probe) = &self.probe {
-            for tid in probe.tids(engine,&tx,index.oid)? { if !visit(tid)? { break; } }
+            for tid in probe.tids(engine,&tx,index.oid)? { if !visit(&mut getter, tid)? { break; } }
             return Ok(());
         }
         let direction = if self.backward { Direction::Backward } else { Direction::Forward };
-        if let Some(tids) = self.stored_order(&tx, index.oid)? {
-            for tid in tids {
-                engine.check_cancel()?;
-                if !visit(tid)? { break; }
-            }
-            return Ok(());
-        }
-        for (lo, hi) in &self.spans {
+        if let Some(tids) = self.stored_order(engine, &tx, index)? { return read_all(engine, &mut getter, &tids, &mut visit); }
+        for span in &self.spans {
             engine.check_cancel()?;
+            let (lo, hi) = span;
+            let alone = Self::alone(&tx, index, span);
             let mut more = true;
             tx.range(index.oid, lo.edge(), hi.edge(), direction, |_, tid| {
-                more = visit(tid)?;
-                Ok(more)
+                more = visit(&mut getter, tid)?;
+                Ok(more && !alone)
             })?;
             if !more { break; }
         }
         Ok(())
     }
+}
+
+/// Give `visit` the rows at `tids`, one after the other, until it has enough.
+fn read_all(engine: &Engine, getter: &mut store::Getter<'_>, tids: &[Tid], visit: &mut dyn FnMut(&mut store::Getter<'_>, Tid) -> Result<bool, SqlError>) -> Result<(), SqlError> {
+    for tids in tids.chunks(TOGETHER) {
+        engine.check_cancel()?;
+        ahead(getter,tids)?;
+        for &tid in tids {
+            engine.check_cancel()?;
+            if !visit(getter, tid)? { return Ok(()); }
+        }
+    }
+    Ok(())
+}
+
+/// Look for the rows that `getter` reads next together, if that pays.
+pub(super) fn ahead(getter: &mut store::Getter<'_>, tids: &[Tid]) -> Result<(), SqlError> {
+    // Rows of the same page follow each other in memory as it is.
+    let apart = tids.windows(2).filter(|w| matches!(w,[a,b] if a.0 != b.0)).count();
+    if apart > tids.len() / 2 { getter.expect(tids)?; }
+    Ok(())
+}
+
+/// The columns whose values name a text search configuration.
+fn configured(table: &Table) -> Vec<usize> {
+    table.columns.iter().enumerate()
+        .filter(|(_, c)| c.ty.element().unwrap_or(c.ty) == types::Type::Regconfig).map(|(n, _)| n).collect()
+}
+
+/// Whether `b` is the `ctid` of a row of `table`, in a query whose own columns
+/// are those before `width`.
+pub(super) fn address(table: &Table, width: usize, b: &Bound) -> bool {
+    b.ty == Type::Tid && b.kind.column_slot().is_some_and(|n| n == table.columns.len() && n < width)
+}
+
+/// The term that says where the rows are, and the places in their order.
+fn addressed(engine: &Execution, table: &Table, width: usize, tests: &[&Bound]) -> Option<(usize, Vec<Tid>)> {
+    for (n, b) in tests.iter().enumerate() {
+        let list;
+        let any: &[Bound] = match &b.kind {
+            Kind::Cmp(CmpOp::Eq, x, y) if address(table,width,x) || address(table,width,y) => std::slice::from_ref(*b),
+            Kind::InList { tests, negated: false, .. } => {
+                let operand = match crate::in_list::array(tests) {
+                    Some((x,_)) => Some(x),
+                    None => tests.first().and_then(|t| if let Kind::Cmp(_,x,_) = &t.kind { Some(&**x) } else { None }),
+                };
+                if !operand.is_some_and(|x| address(table,width,x)) { continue; }
+                match crate::in_list::tests(engine,tests) { Some(found) => { list = found; &list } None => continue }
+            }
+            _ => continue,
+        };
+        let mut places = BTreeSet::new();
+        let mut all = true;
+        for t in any {
+            let value = match &t.kind {
+                Kind::Cmp(CmpOp::Eq, x, y) if address(table,width,x) => literal(engine,y,Type::Tid),
+                Kind::Cmp(CmpOp::Eq, x, y) if address(table,width,y) => literal(engine,x,Type::Tid),
+                _ => None,
+            };
+            match value {
+                Some(Value::Tid(block,line)) => { places.insert(system_columns::row_at(block,line)); }
+                // It equals nothing.
+                Some(Value::Null) => {}
+                _ => { all = false; break; }
+            }
+        }
+        if all { return Some((n, places.into_iter().collect())); }
+    }
+    None
 }
 
 pub fn fetch(tx: &Txn, table: &Table, tid: Tid) -> Result<Row, SqlError> {

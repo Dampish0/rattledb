@@ -24,6 +24,12 @@ the places of the rows; the threads then read a part of the rows each. If the
 range has more than a quarter of the table's rows, the whole table is read
 instead, and the rows come in the table's order (`access.rs` `Path::settle`).
 
+A query that needs only packed numbers is a [sweep](columns.md#sweeps). It takes
+so little time that waking a thread matters: its helpers are threads that rest
+for two seconds between queries, and the session's own thread starts at once. Each takes the
+next few thousand rows as soon as it is done with the last ones, so one that
+comes late or is slow holds up nobody.
+
 ## Results
 
 They are the same as with one thread, down to the order of rows without an
@@ -49,12 +55,22 @@ off. A table's `parallel_workers` storage parameter replaces the numbers above,
 but not the limits. There are never more threads than cores. If no thread is
 free, the session reads the table alone.
 
+Before a query of one table is divided that may need [no rows at all](columns.md#packed-arrays), such as `SELECT count(*), sum(x) FROM t`,
+the session's thread tries that alone. It gives up after 40,000 rows that it had to
+read, and then the threads begin from the start.
+
 COPY and the commit of many rows use the same settings
-([protocol.md](protocol.md), [mvcc.md](mvcc.md)). CREATE INDEX, ADD PRIMARY KEY
-and UNIQUE read the table and sort the keys in parts by the table above, but
+([protocol.md](protocol.md), [mvcc.md](mvcc.md)). The queries with
+which [ALTER TABLE](dml.md#constraints) tests the rows that are there run like
+any other. CREATE INDEX, ADD PRIMARY KEY
+and UNIQUE read the table in parts by the table above and sort the keys of each
+part. Then the threads merge the parts, each between two keys of its own.
 `max_parallel_maintenance_workers` (2) takes the place of
 `max_parallel_workers_per_gather`. An index over an expression that calls a
-function other than a built-in one is built by one thread.
+function other than a built-in one is read and sorted by one thread, and so is one
+whose keys have no room in the memory for write sets ([locks.md](locks.md)).
+The index is the same page by page, however many threads there are. Its leaves are
+made in parts at the commit, before it holds up others.
 
 A query is read in parts if
 

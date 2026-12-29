@@ -25,6 +25,9 @@ pub(super) struct Tests<'f> {
 }
 
 impl<'f> Tests<'f> {
+    /// Whether the value of term `n` is there.
+    pub fn sure(&self, n: usize) -> bool { !self.later.contains(&n) }
+
     pub fn all(&self) -> Vec<&Bound> { self.known.iter().map(|b| &**b).collect() }
 
     /// Those that say which rows there can be.
@@ -32,6 +35,11 @@ impl<'f> Tests<'f> {
         self.known.iter().enumerate().filter(|(n,_)| !self.later.contains(n)).map(|(_,b)| &**b).collect()
     }
 }
+
+/// How many rows a table has for which the values of a query are worth
+/// looking up, and which part of them that may be at most.
+const LEAST: usize = 1000;
+const SHARE: usize = 8;
 
 /// Where a filter is evaluated.
 struct Place<'e,'a> {
@@ -52,6 +60,7 @@ pub(super) fn tests<'f>(engine: &Execution, table: Option<&Table>, filter: Optio
     let mut later = BTreeSet::new();
     for (n,b) in written.iter().enumerate() {
         let b: &'f Bound = b;
+        if let Some(list) = at.selected(b)? { known.push(Cow::Owned(list)); continue; }
         if !at.wanted(b) { known.push(Cow::Borrowed(b)); continue; }
         let mut b = b.clone();
         if at.fill(&mut b)? { later.insert(n); }
@@ -105,9 +114,10 @@ fn sides(b: &Bound) -> Vec<(&Bound,&Bound)> {
 }
 
 impl Place<'_,'_> {
-    /// Whether an index or a partition key is made of `b`.
+    /// Whether an index or a partition key is made of `b`, or it is an address.
     fn keyed(&self, b: &Bound) -> bool {
         let Some(table) = self.table else { return true; };
+        if access::address(table,self.width,b) { return true; }
         if table.part.heirs || table.part.key.is_some() { return true; }
         let bare = match &b.kind { Kind::Cast { operand, .. } => &**operand, _ => b };
         table.indexes.iter().any(|x| (0..x.keys.len()).any(|n| x.matches(n,b) || x.matches(n,bare)))
@@ -126,6 +136,32 @@ impl Place<'_,'_> {
 
     fn wanted(&self, term: &Bound) -> bool {
         sides(term).into_iter().any(|(b,other)| self.open(b) && self.keyed(other))
+    }
+
+    /// `key IN (SELECT …)` as a list of values, if the query finds few beside
+    /// the table's rows. The filter looks them up in the same answer.
+    fn selected(&self, term: &Bound) -> Result<Option<Bound>,SqlError> {
+        let Kind::Quantified { left, op: bind::CmpOp::Eq, ty, all: false, plan } = &term.kind else { return Ok(None); };
+        let Some(table) = self.table.filter(|t| t.part.key.is_none() && !t.part.heirs) else { return Ok(None); };
+        let rows = self.engine.engine.tx()?.about(table.oid).unwrap_or(0);
+        if self.engine.planning || rows < LEAST || !plan.alone() || !self.keyed(left) || !crate::hashing::alike(left.ty,*ty)
+            || matches!(ty,Type::Named(_)) || plan.without_table().is_some() { return Ok(None); }
+        let found = match plan.subquery(self.engine,&[],&[]) {
+            Ok(found) => found,
+            Err(e) if correlated::final_error(&e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        if found.len() > rows / SHARE { return Ok(None); }
+        let from = plan.targets.first().map_or(*ty,|t| t.bound.ty);
+        let mut tests = Vec::with_capacity(found.len());
+        for row in found.iter() {
+            let value = types::cast_in(row.first().unwrap_or(&Value::Null),from,*ty,self.engine.engine.clock()?)?;
+            if value.is_null() { continue; }
+            let value = Bound::new(Kind::Const(value),*ty,term.pos);
+            tests.push(Bound::new(Kind::Cmp(bind::CmpOp::Eq,left.clone(),Box::new(value)),Type::Bool,term.pos));
+        }
+        if tests.is_empty() { return Ok(None); }
+        Ok(Some(crate::in_list::unkept(tests,term.pos)))
     }
 
     fn state(&self, b: &Bound) -> State {

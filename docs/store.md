@@ -106,7 +106,8 @@ invalid (XX001) when it reads a head or a part. Directories without long rows
 are unchanged.
 
 No free space map outlives the process. After a restart the heap learns its
-pages' room again as it goes ([storage](storage.md#free-space)).
+pages' room again ([storage](storage.md#free-space)), that of a large one in the
+background with `store.survey_wanted`.
 
 ## Many rows at once
 
@@ -124,11 +125,40 @@ anything else has changed, the rows go in as before.
 Rows that a transaction removes together leave the store page by page and leaf
 by leaf (`removals.rs`), with one record for each page.
 
+An UPDATE that changes many rows but none of their keys ([dml](dml.md#many-rows)) is one
+edit: the new rows by address, encoded once (`Txn::renew_rows`, `renewals.rs`). The
+transaction's own view and the snapshot image take it leaf by leaf. A table of
+which a large share changes gets a new file at COMMIT (`relay.rs`), and those
+of its indexes that need one are made side by side. If the finished pages would take
+more than half of the transaction's memory limit, or if few rows change, the rows
+go into the store page by page: as few rows as possible leave a page that can't hold
+them all and are put elsewhere first, then the page is written once, then the
+indexes hear where those rows are now. To take the edit back, the log has the
+old bytes of each row, as for single ones, and of a page first those of the rows
+that left it: undo goes backwards, and finds room for them only when the others
+are as short as before. PREPARE TRANSACTION spells the edit
+out row by row, so its format is the same as before.
+
 TRUNCATE, and an ALTER TABLE that writes every row, give a table of about 1,000
 rows or more and its indexes new, empty files (`renew.rs`), as the first two
 steps of `VACUUM FULL` do. If prepared transactions are enabled, TRUNCATE
 removes the rows one by one, since a prepared transaction can only keep
 changes of rows.
+
+An ALTER TABLE that gives each row another value in one column, a new column or
+one less (`engine/src/remake.rs`) makes the new rows of such a table from the bytes
+of the old ones: only the columns that the expression reads are decoded, and one
+value is put in, replaced or left out (`Patch` in `store/src/remake.rs`). Several
+threads take a part of the table's image each if the expression may run in any order.
+All rows are one edit, `Edit::Block`. Nobody else has the table and its file is new
+and empty, so every row gets its final address at once, page after page from the
+first. An index that doesn't depend on the column keeps its entries: the new
+addresses rise as the old ones do, so they are copied in their order with the
+new address in each. An entry without a row stops the command with `XX002`. The
+other indexes are built from the new rows. A row of several pages has no place
+ahead, so a table that has one gets its rows one by one. The pages are made,
+logged and handed over 1,024 at a time. The log has the same records as for
+TRUNCATE and `VACUUM FULL`, so recovery and a standby know nothing of all this.
 
 ## VACUUM
 
@@ -145,8 +175,19 @@ whatever becomes of the transaction.
 Whoever reads pages while others write holds the state lock for each page: with
 very few buffers a writer may need all but that one.
 
-`VACUUM FULL` calls `tx.rewrite_relation(rel, indexes)` (`vacuum.rs`). In one
-transaction, under the engine's exclusion of other writers, it:
+`VACUUM FULL` of a table keeps out only that table's readers and writers. Its
+private transaction clears the table and puts the same rows in again, with the
+bytes of their `xmin` (`rewrite_privately` in `renewing.rs`). Before a commit
+takes the writer's place, the new files of every table that it clears are made
+in memory, heap pages and index leaves, for file numbers that are taken ahead;
+if the commit fails, those numbers stay unused. In the writer's place the pages
+are only logged and handed over, and whatever isn't as it was foreseen is made
+again. TRUNCATE, `REINDEX`, `CREATE INDEX` and an ALTER TABLE that writes every row
+commit in the same way.
+
+A table that doesn't fit in a private write set is rewritten in place.
+`tx.rewrite_relation(rel, indexes)` (`vacuum.rs`) does that in one
+transaction, under the engine's exclusion of other writers. It:
 
 1. gives the table's OID a new, empty physical file (the drop and the create
    of a relation membership, each an ordinary system heap edit);
@@ -165,8 +206,7 @@ and the old files go, at the latest at the next start. A standby or a restored
 base backup replays the same records as for any create and drop. The snapshot
 image names rows by address, so the commit drops the relation and its indexes
 from it and reads the new files. An older image that a reader still holds is
-kept, as it names no file. The commit counts as a definition change, so
-`VACUUM FULL` waits for the open transactions. Beyond that a transaction with
+kept, as it names no file. A transaction with
 an older snapshot cannot write at an old address, and a cursor remembers which
 files its rows came from: both give `40001`.
 
@@ -198,7 +238,10 @@ a log that holds them.
 The transaction links each row change to the preceding logical record or
 CLR. A page move has two changes. Heap callbacks append logical undo once
 per changed page before its xid-zero PageRedo operations, even for full
-images. A failed append can leave any prefix. Undo restores the original
+images. It and the first of these go to the log in one step
+(`Wal::append_two`) unless that is an image. An image made
+[before the lease](storage.md#pages-before-the-gate) shows the page before the
+change and comes first of all. A failed append can leave any prefix. Undo restores the original
 slot and releases an appended line pointer so a previous shrink can be
 undone. Both a missing forward change and a repeated inverse are safe.
 
@@ -221,7 +264,7 @@ those old WAL references.
 ## Checkpoints and restart
 
 `Options::default()` selects 256 frames, 64 MiB WAL segments, synchronous
-commit and a 256 MiB checkpoint trigger. Set `frames` to at least two for
+commit and a 1 GiB checkpoint trigger. Set `frames` to at least two for
 moving updates. Keep `segment_size` fixed across opens. Set
 `checkpoint_bytes` to zero for explicit checkpoints only. The byte trigger
 runs at begin. With `synchronous_commit = false` a crash may lose recent
@@ -238,6 +281,10 @@ full-image horizon and release the writer lock for WAL publication.
 Retry on concurrent append. Checkpoint flag bit 0 means the redo boundary
 also covers every undo and CLR reference. After durable control publication
 delete whole segments ending at or before that boundary and sync wal/.
+
+The undo of index pairs runs after recovery through the regular writer. If the
+pool has fewer than 1024 frames, it gets a pool of that size for itself. In a
+small one, nearly every page that has to leave waits for a sync of the log.
 
 Open always recovers, including after clean shutdown. It reports analysis,
 redo, undo, CLR replay, WAL end and total open microseconds on stderr.

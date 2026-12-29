@@ -13,6 +13,37 @@ from the back, so late aggregate discovery in ORDER BY preserves indexes.
 4. Expand SELECT-list set-returning functions in lockstep and project.
 5. Apply the final ordering, DISTINCT or DISTINCT ON, OFFSET, and LIMIT.
 
+The conditions joined by AND in WHERE, HAVING or ON are not tested as written
+but from the cheapest to the dearest, as in PostgreSQL (`quals.rs`). That
+decides which error a query gives, if any: `WHERE 100 / i > 1 AND j = 5`
+divides only for the rows with `j = 5`. The planner sorts them once, before
+it chooses scans and indexes, and EXPLAIN shows the order.
+
+- A condition costs what its operators and functions do: 1 for most, the `COST`
+  of a function that a user made (100 unless given), 0 for constants, columns,
+  AND, OR, `IS NULL`, `CASE` and `COALESCE`, and half of 1 for each constant of
+  an IN list of up to 8, or 2 for a longer one. Casts count if PostgreSQL calls a
+  function for them.
+- Equal ones stay as written, but an equality goes behind the others.
+- What reads no column comes first, then the conditions on each table alone,
+  then the equality that joins two tables, then the rest, then `EXISTS` and `IN`
+  with a subquery. A condition on one table that calls a user's function waits
+  for the equality of the join.
+- A condition of HAVING without aggregates is tested before the groups are made,
+  unless there are several grouping sets.
+- [Policies](roles.md#row-policies) come first, but for cheap conditions
+  that can't tell anything about a hidden row.
+- CHECK, WITH CHECK, FILTER, `CASE`, the WHEN of a trigger and the WHERE of COPY
+  are tested as written.
+
+Known differences: PostgreSQL also tests equalities that it derives, such as
+`a = c` from `a = b AND b = c`. In a join, an error in a condition on one table
+may not come up for a row without a partner. The order of the tables in a join
+and the choice of an index can differ, and with them the first error. A comparison
+with a literal NULL inside an OR still counts here; PostgreSQL drops it first. And a
+constant part that fails, such as `1 / 0`, is an error in PostgreSQL even if no row
+needs it.
+
 [Locking SELECT](locks.md) locks sorted candidates before OFFSET and LIMIT.
 LIMIT, OFFSET and window frame offsets can read the columns of outer queries,
 as in `LATERAL (… LIMIT t.n)`, but not those of their own (42P10).
@@ -36,6 +67,13 @@ Expression keys match the bound expression tree without source positions.
 For a partial index the planner requires every predicate conjunct in the
 query. A weaker filter falls back to another index or a sequential scan.
 
+A column of a sub-query in FROM, a view or a `WITH` query that nothing around
+it reads is not computed, so it costs nothing and raises no error, as in
+PostgreSQL (`query/unread.rs`). It is computed nevertheless where leaving it
+out would show: a volatile function or a set-returning one, a key of
+`DISTINCT` or of a set operation other than `UNION ALL`, and a `WITH` query
+that is materialized.
+
 A sequential scan decodes only the columns that the query reads anywhere:
 output, filter, joins, grouping, sorting, aggregates and windows
 (`Plan::columns_read`). The others are stepped over and stay NULL in memory.
@@ -58,6 +96,12 @@ dropped at once. The expressions of the output are still evaluated for every
 row, as in PostgreSQL, so an error in one shows. WITH TIES, DISTINCT, window
 functions and set-returning functions need all the rows.
 [EXPLAIN](explain.md) uses the same path selection as execution.
+
+`ctid = value`, `ctid IN (...)` and `ctid = ANY (array)` read only the rows at
+those addresses, in every partition and child table (`Tid Scan` in EXPLAIN,
+`access.rs` `addressed`). The value may be a parameter, a variable, a column of
+the query around or a sub-query that runs once. An `OR` of several `ctid`s and
+`ctid < value` read the whole table; PostgreSQL has an address scan for those.
 FETCH FIRST or NEXT WITH TIES requires ORDER BY and extends the requested
 page through the last peer group using all sort keys and NULL ordering.
 
@@ -141,7 +185,8 @@ only if a later part reads it. Foreign keys, deferred uniqueness and AFTER
 triggers follow at the end of the whole statement (`settle.rs`), and one
 statement trigger call covers all writes of the same kind in a table.
 [Which of two writes of one row wins](dml.md#rows-written-twice) is as in
-PostgreSQL. Recursive writes are unsupported.
+PostgreSQL. A query of the WITH may be recursive, also before a write (not
+before MERGE, as in PostgreSQL). A write that calls itself is unsupported.
 
 A lateral subquery or table function receives the preceding row as its
 outer scope. LEFT JOIN pads an empty or filtered result with NULLs.
@@ -161,6 +206,39 @@ scalar, ARRAY and LATERAL subqueries over tables, views and CTEs. A subquery
 whose WHERE calls a volatile or user-defined function, that locks rows, or
 whose rows need more than 128 MB is still read for every outer row.
 
+What a scalar, EXISTS, IN, ANY or ARRAY subquery answers is kept for the
+statement by the values of all outer columns and outer aggregates that it reads,
+at any depth, so it runs once for each different question and not for each row
+(`query/answers.rs`). Values that are equal but can be told apart, such as `1.0`
+and `1.00` or `'a'` and `'A'` in `citext`, are different questions, and NULL is
+one of its own. An error isn't kept, and nothing is asked before a row needs it.
+A subquery runs for every row as before if it
+
+- calls a user-defined or volatile function, or one that tells the state of the
+  server, or reads a system view, a sequence, `TABLESAMPLE` or `WITH RECURSIVE`,
+- locks rows, or reads what its own statement changes, such as a transition table,
+- reads a row-level policy that does one of these, or
+- comes after `set_config` in the same statement.
+
+LATERAL subqueries aren't kept either. The answers of one subquery take
+at most 128 MB, after which it starts over, and a statement stops keeping them
+when fewer than one in 64 of some 32,000 questions came up again. After 4,096
+questions without a repeat it keeps only one answer in 16 until there is one.
+
+If the subquery only computes totals, and only equalities tie it to the outer
+row, as in `n > (SELECT avg(n) FROM b WHERE b.k = a.k)`, all answers are found
+by reading its tables once and grouping by the equated columns
+(`query/groups.rs`). This is for `count`, `sum` and `avg` of whole numbers and
+`numeric`, `min` and `max` of whole numbers, dates and timestamps, `bool_and`,
+`bool_or`, and the variance functions. With an index on the column, the
+first 1,000 questions use that, and longer if none of them came up twice. If a
+group gives an error, or the groups need more than 128 MB, the subquery runs for
+each question instead, so the error only shows if a row asks for that group.
+
+A join whose ON has such a subquery is still matched by hash on its other
+equalities. If the subquery could do something, ON is tested for every
+pair of rows.
+
 `x IN (…)`, `x = ANY (array)` and their negations over constants or parameters
 are the same thing here (`in_list.rs`). An index on `x` serves both, and they
 prune partitions. With nine items or more, and a type whose values compare byte
@@ -169,6 +247,12 @@ so a scan costs one lookup per row and not one comparison per item. The same
 holds for an array from a sub-query that reads nothing around it, as in
 `x = ANY (ARRAY(SELECT …))`: it runs once, when a row first needs it, and
 always as a scan of `x`'s table, since planning never runs a query.
+
+A prepared `SELECT` of columns `WHERE x IN ($1, $2)` or `x = ANY ($1)`, where
+`x` is a whole number with a unique index of its own, needs no plan at all from its
+second execution on (`List` in `query/point.rs`). Up to 1,024 keys are looked up
+128 at a time in the newest image. The rows come in the same order as from the
+usual way, up to 256 as they are stored.
 
 Tables in a FROM list are joined in the written order, with one exception: with
 three or more and no LATERAL among them, `join.rs` `linked` takes the next table
@@ -182,13 +266,14 @@ and a query that groups or sorts all the rows: groups and equal sort keys may
 then follow each other differently. The order is chosen when the query runs,
 from the size of the tables, their unique indexes and a guess of what each
 condition leaves. No statistics of ANALYZE are used. It replaces the written one
-only if it promises to save a quarter of the work, and EXPLAIN shows the written
-order.
+only if it promises to save a quarter of the work, and [EXPLAIN](explain.md#joins)
+shows the order chosen.
 
 An equality on an indexed column looks each left row up in the index. With at
 least 1,000 left rows, and no more than four times as many in the table, the
 table is read once and its keys are hashed instead (`Step::hashes`). Both
-give the rows in the same order. EXPLAIN shows the index either way.
+give the rows in the same order. EXPLAIN shows what follows from the size of the
+tables; a run counts the left rows that it has.
 
 For an inner join whose right table has 20,000 rows or more, at least four
 times as many as come from the left, the left rows are held instead and the
@@ -267,10 +352,11 @@ entry's whole row (`SELECT t`, `count(t.*)`, `to_json(s)`); `t.*` as a
 function argument means the same, and inside `ROW(...)` it expands. A table
 or view gives its row type, so `pg_typeof(t)` is `t`; a subquery, CTE,
 VALUES or join alias gives `record`; a function with one scalar column
-gives that scalar. The unmatched side of an outer join gives NULL, not a
+gives that scalar. `pg_typeof` of a value with a domain names the domain, also
+through a sub-query, a view, `COALESCE`, `CASE`, `GREATEST` and a field. The unmatched side of an outer join gives NULL, not a
 row of NULLs. System and dropped columns are left out. `(t).col` and
-`(t).*` read it back. The functional form `t.col_function` is not
-supported.
+`(t).*` read it back, and so does `col(t)` if no function has that name and
+takes the row. The functional form `t.col_function` is not supported.
 
 Stored views keep their source text and bind relations by OID. A relation
 renamed or moved since is read with its original name as an alias, and
@@ -309,6 +395,10 @@ cursor closes, so the rows are those of DECLARE's snapshot. Consequences:
 - `FOR UPDATE` and `FOR SHARE` lock every row at DECLARE, not as it is
   fetched.
 
+DECLARE after a write in the same transaction holds up no other writer. Only a
+cursor whose query itself shows the `ctid` of a row that the transaction changed
+[does](compat.md#cursors).
+
 Without SCROLL or NO SCROLL, PostgreSQL allows backward fetches when its plan
 can run backwards. rattleDB decides from the query's shape: an ORDER BY can,
 and so can a plain read of one table, view, subquery or VALUES list. Joins,
@@ -324,11 +414,19 @@ The cursor of a simple query also keeps each row's table and tid, and
 them. Without `FOR UPDATE` the query reads one table, has no grouping,
 DISTINCT, aggregates, window or set functions, and orders, if at all, by a
 prefix of an index. With it, the named tables of a join are remembered. The
-errors are PostgreSQL's. A row that changed since the cursor was opened is left
-alone (`UPDATE 0`), also when another transaction changed it, where PostgreSQL
-under READ COMMITTED may follow it to its new version. A cursor over a view
-is not updatable, and PostgreSQL may refuse or accept an `ORDER BY` query
-differently, as its plan decides.
+errors are PostgreSQL's. A cursor over a view is not updatable, and PostgreSQL
+may refuse or accept an `ORDER BY` query differently, as its plan decides.
+
+The cursor also keeps the snapshot its rows come from, until the transaction
+ends. If another transaction has changed the row since, the statement finds it
+by its identity, wherever its new version is, as in PostgreSQL: under READ
+COMMITTED it changes the newest version, or nothing (`UPDATE 0`) if the row was
+deleted, whatever has its place now. Under REPEATABLE READ both give 40001.
+
+A row that the transaction itself wrote gets its place in the table when the
+transaction commits or goes to the [serialized path](locks.md#what-runs-privately).
+The cursor learns the new places then. After a ROLLBACK TO a savepoint from
+before that, `CURRENT OF` on such a row gives 40001.
 
 ## Memory
 
@@ -346,12 +444,24 @@ total is reached, statements that hold less than 16 MB still run.
 The count is an estimate from the sizes of the values, for the rows that a
 statement keeps: rows of joins that have to wait, results, sorts, groups and what
 their aggregates collect, keys of joins, DISTINCT and set operations, windows,
-subquery and CTE results, rows that a write keeps for triggers, RETURNING or
+subquery and CTE results and the answers kept of correlated subqueries, rows that a write keeps for triggers, RETURNING or
 its own second pass, the rows of PL/pgSQL's query loops and `RETURN NEXT`, and
 open cursors. A statement that runs a subquery or a function for every row
 counts what that holds only while it runs.
 
+A text of 64 kB or more that turns into many small parts, such as `jsonb`, an
+array or a multirange, is weighed before it is read, in a parameter and in COPY FROM
+too: its parts can take forty times the memory of the text. So is the binary
+form of a parameter, and a query text of 1 MB or more, by its commas: a row of
+`VALUES` takes some 3 kB while it is planned.
+
+Large values (64 kB or more) that an expression holds together, as arguments of
+one call or in one row, count until the call or the row is done, and so do what
+`array_fill`, `repeat`, `lpad`, `format`, `replace` and others make of them. The
+notices of a statement count until it ends, for they are sent then.
+
 Not counted: the rows that a transaction has written and not yet committed,
+settings that a session made with `set_config`, `jsonb` arguments of a call,
 PL/pgSQL variables, the state of a user-defined aggregate, the rows of a table
 while a join reads it from storage, and a result while it is sent to a slow
 client. `work_mem` does not apply. The rows of a `generate_series` that stands

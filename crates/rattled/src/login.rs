@@ -161,13 +161,26 @@ impl Channel<'_> {
         }
     }
 
+    /// The client has to be run by a user of this machine with the same name.
+    fn peer(&mut self, user: &str) -> Result<(), Failure> {
+        let uid = self.stream.owner()?;
+        let known = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let name = auth::account(&known, uid);
+        if name == Some(user) { return Ok(()); }
+        match name {
+            Some(name) => eprintln!("rattled: provided user name ({}) and authenticated user name ({}) do not match", user, name),
+            None => eprintln!("rattled: could not look up local user ID {}: user does not exist", uid),
+        }
+        Err(Failure::Fatal("28000", format!("Peer authentication failed for user \"{}\"", user)))
+    }
+
     /// The method that the client passed, empty for trust; none if its password is wrong.
     fn check(&mut self, policy: &Policy, user: &str, database: &str, replication: bool, role: &engine::Admission) -> Result<Option<&'static str>, Failure> {
         let hba = match &policy.hba {
             None => return Ok(Some("")),
             Some(hba) => hba,
         };
-        let peer = self.stream.peer_addr()?.ip();
+        let peer = if self.stream.is_local() { None } else { Some(self.stream.peer_addr()?.ip()) };
         let selected=hba.transport(peer,user,database,replication,&role.groups,self.stream.encrypted);
         // Both spellings reach OID 10. A broad fallback rule for postgres
         // must never weaken a specific rule for rattledb.
@@ -179,7 +192,11 @@ impl Channel<'_> {
             denied @ (None | Some(Method::Reject)) => {
                 let reason = if denied.is_none() { "no pg_hba.conf entry" } else { "pg_hba.conf rejects connection" };
                 return Err(Failure::Fatal("28000", format!(
-                    "{} for host \"{}\", user \"{}\", database \"{}\", {}", reason, peer, user, database, if self.stream.encrypted { "SSL encryption" } else { "no encryption" })));
+                    "{} for host \"{}\", user \"{}\", database \"{}\", {}", reason, peer.map_or_else(|| "[local]".to_string(), |peer| peer.to_string()), user, database, if self.stream.encrypted { "SSL encryption" } else { "no encryption" })));
+            }
+            Some(Method::Peer) => {
+                self.peer(user)?;
+                return Ok(Some("peer"));
             }
             Some(method) => method,
         };

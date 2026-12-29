@@ -1,0 +1,801 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+CREATE TABLE bu (id int PRIMARY KEY, a int, name text, pad text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 4)
+CREATE INDEX bu_a ON bu (a);
+--
+tag: CREATE INDEX
+
+=== #3 (line 5)
+INSERT INTO bu SELECT i, i * 7 % 1000, 'Name ' || i, repeat('x', 40) FROM generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #4 (line 6)
+ALTER TABLE bu ADD COLUMN c int;
+--
+tag: ALTER TABLE
+
+=== #5 (line 7)
+UPDATE bu SET c = a * 2;
+--
+tag: UPDATE 3000
+
+=== #6 (line 8)
+SELECT count(*), sum(c), min(c), max(c), count(*) FILTER (WHERE c = a * 2) FROM bu;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23) | count (int8 20)
+row: 3000 | 2997000 | 0 | 1998 | 3000
+tag: SELECT 1
+
+=== #7 (line 9)
+SELECT count(DISTINCT xmin::text) FROM bu;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #8 (line 10)
+UPDATE bu SET c = NULL WHERE id % 3 = 0;
+--
+tag: UPDATE 1000
+
+=== #9 (line 11)
+SELECT count(*), count(c) FROM bu;
+--
+columns: count (int8 20) | count (int8 20)
+row: 3000 | 2000
+tag: SELECT 1
+
+=== #10 (line 12)
+UPDATE bu SET c = 0 WHERE c IS NULL;
+--
+tag: UPDATE 1000
+
+=== #11 (line 13)
+SELECT count(*), sum(c) FROM bu WHERE c = 0;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1002 | 0
+tag: SELECT 1
+
+=== #12 (line 14)
+UPDATE bu SET c = 0 WHERE c IS NULL;
+--
+tag: UPDATE 0
+
+=== #13 (line 16)
+ALTER TABLE bu ADD COLUMN d int, ADD COLUMN low text, ADD COLUMN at timestamptz;
+--
+tag: ALTER TABLE
+
+=== #14 (line 17)
+UPDATE bu SET c = d, d = c, low = lower(name), at = now();
+--
+tag: UPDATE 3000
+
+=== #15 (line 18)
+SELECT count(c), sum(d), min(low), max(low), count(DISTINCT at) FROM bu;
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25) | max (text 25) | count (int8 20)
+row: 0 | 1998000 | name 1 | name 999 | 1
+tag: SELECT 1
+
+=== #16 (line 19)
+UPDATE bu SET (c, d) = (d, c), pad = pad || id WHERE id BETWEEN 1000 AND 2500;
+--
+tag: UPDATE 1501
+
+=== #17 (line 20)
+SELECT count(c), count(d), sum(length(pad)) FROM bu;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20)
+row: 1501 | 1499 | 126004
+tag: SELECT 1
+
+=== #18 (line 22)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #19 (line 23)
+SELECT id, a, c, low FROM bu WHERE id IN (1, 1000, 1001, 2500, 3000) ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | c (int4 23) | low (text 25)
+row: 1 | 7 | NULL | name 1
+row: 1000 | 0 | 0 | name 1000
+row: 1001 | 7 | 14 | name 1001
+row: 2500 | 500 | 1000 | name 2500
+row: 3000 | 0 | NULL | name 3000
+tag: SELECT 5
+
+=== #20 (line 24)
+SELECT count(*), sum(id) FROM bu WHERE a = 77;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3 | 3033
+tag: SELECT 1
+
+=== #21 (line 25)
+SELECT count(*) FROM bu WHERE id BETWEEN 990 AND 1010;
+--
+columns: count (int8 20)
+row: 21
+tag: SELECT 1
+
+=== #22 (line 26)
+RESET enable_seqscan;
+--
+tag: RESET
+
+=== #23 (line 28)
+UPDATE bu SET c = NULL;
+--
+tag: UPDATE 3000
+
+=== #24 (line 29)
+UPDATE bu SET c = id WHERE id BETWEEN 1 AND 500;
+--
+tag: UPDATE 500
+
+=== #25 (line 30)
+UPDATE bu SET c = id WHERE id IN (SELECT id FROM bu WHERE c IS NULL ORDER BY id LIMIT 300);
+--
+tag: UPDATE 300
+
+=== #26 (line 31)
+SELECT count(c), sum(c), max(c) FROM bu;
+--
+columns: count (int8 20) | sum (int8 20) | max (int4 23)
+row: 800 | 320400 | 800
+tag: SELECT 1
+
+=== #27 (line 32)
+UPDATE bu SET c = id WHERE id IN (SELECT id::bigint FROM bu WHERE c IS NULL ORDER BY id LIMIT 200);
+--
+tag: UPDATE 200
+
+=== #28 (line 33)
+UPDATE bu SET c = -c WHERE id IN (SELECT CASE WHEN g % 2 = 0 THEN g END FROM generate_series(1, 100) g);
+--
+tag: UPDATE 50
+
+=== #29 (line 34)
+UPDATE bu SET c = 1 WHERE id IN (SELECT id FROM bu WHERE id < 0);
+--
+tag: UPDATE 0
+
+=== #30 (line 35)
+UPDATE bu SET c = c + 1 WHERE id NOT IN (SELECT id FROM bu WHERE id > 20);
+--
+tag: UPDATE 20
+
+=== #31 (line 36)
+SELECT count(c), sum(c), max(c) FROM bu;
+--
+columns: count (int8 20) | sum (int8 20) | max (int4 23)
+row: 1000 | 495420 | 1000
+tag: SELECT 1
+
+=== #32 (line 37)
+UPDATE bu SET c = 5 WHERE id IN (SELECT 1 / (id - id) FROM bu WHERE id < 5);
+--
+ERROR 22012 division by zero
+
+=== #33 (line 38)
+SELECT count(*), sum(a) FROM bu WHERE id IN (SELECT a FROM bu WHERE id < 200);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 199 | 98100
+tag: SELECT 1
+
+=== #34 (line 39)
+DELETE FROM bu WHERE id IN (SELECT id FROM bu ORDER BY id DESC LIMIT 100);
+--
+tag: DELETE 100
+
+=== #35 (line 40)
+SELECT count(*), max(id) FROM bu;
+--
+columns: count (int8 20) | max (int4 23)
+row: 2900 | 2900
+tag: SELECT 1
+
+=== #36 (line 42)
+CREATE TABLE bus (id int PRIMARY KEY, x int);
+--
+tag: CREATE TABLE
+
+=== #37 (line 43)
+INSERT INTO bus SELECT i, i * 3 FROM generate_series(1, 2000) i;
+--
+tag: INSERT 0 2000
+
+=== #38 (line 44)
+UPDATE bu SET c = s.x FROM bus s WHERE s.id = bu.id;
+--
+tag: UPDATE 2000
+
+=== #39 (line 45)
+SELECT count(*) FROM bu WHERE c = id * 3;
+--
+columns: count (int8 20)
+row: 2000
+tag: SELECT 1
+
+=== #40 (line 46)
+UPDATE bu b SET d = s.x + b.a FROM bus s WHERE s.id = b.a AND s.x > 300;
+--
+tag: UPDATE 2598
+
+=== #41 (line 47)
+SELECT count(d), sum(d) FROM bu;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2740 | 5685562
+tag: SELECT 1
+
+=== #42 (line 49)
+UPDATE bu SET c = 100 / (id - 2000);
+--
+ERROR 22012 division by zero
+
+=== #43 (line 50)
+UPDATE bu SET c = id * 2000000;
+--
+ERROR 22003 integer out of range
+
+=== #44 (line 51)
+SELECT count(*) FROM bu WHERE c = id * 3;
+--
+columns: count (int8 20)
+row: 2000
+tag: SELECT 1
+
+=== #45 (line 52)
+ALTER TABLE bu ADD COLUMN n numeric(6, 2) DEFAULT 1, ADD COLUMN s smallint, ADD COLUMN v varchar(3);
+--
+tag: ALTER TABLE
+
+=== #46 (line 53)
+UPDATE bu SET n = id / 7.0;
+--
+tag: UPDATE 2900
+
+=== #47 (line 54)
+SELECT sum(n), max(n) FROM bu;
+--
+columns: sum (numeric 1700) | max (numeric 1700)
+row: 600921.43 | 414.29
+tag: SELECT 1
+
+=== #48 (line 55)
+UPDATE bu SET n = id * 100;
+--
+ERROR 22003 numeric field overflow
+
+=== #49 (line 56)
+UPDATE bu SET s = id * 20;
+--
+ERROR 22003 smallint out of range
+
+=== #50 (line 57)
+UPDATE bu SET v = name WHERE id > 5;
+--
+ERROR 22001 value too long for type character varying(3)
+
+=== #51 (line 58)
+UPDATE bu SET v = 'abc';
+--
+tag: UPDATE 2900
+
+=== #52 (line 59)
+ALTER TABLE bu ALTER COLUMN n SET NOT NULL;
+--
+tag: ALTER TABLE
+
+=== #53 (line 60)
+UPDATE bu SET n = NULLIF(id, 700);
+--
+ERROR 23502 null value in column "n" of relation "bu" violates not-null constraint
+
+=== #54 (line 61)
+ALTER TABLE bu ADD CONSTRAINT bu_small CHECK (n < 2000);
+--
+tag: ALTER TABLE
+
+=== #55 (line 62)
+UPDATE bu SET n = id;
+--
+ERROR 23514 new row for relation "bu" violates check constraint "bu_small"
+
+=== #56 (line 63)
+UPDATE bu SET n = id % 1000;
+--
+tag: UPDATE 2900
+
+=== #57 (line 64)
+UPDATE bu SET c = 1;
+--
+tag: UPDATE 2900
+
+=== #58 (line 65)
+SELECT count(*), sum(n), min(v), max(v), sum(c), count(s) FROM bu;
+--
+columns: count (int8 20) | sum (numeric 1700) | min (text 25) | max (text 25) | sum (int8 20) | count (int8 20)
+row: 2900 | 1404450.00 | abc | abc | 2900 | 0
+tag: SELECT 1
+
+=== #59 (line 67)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #60 (line 68)
+UPDATE bu SET c = 2;
+--
+tag: UPDATE 2900
+transaction status: T
+
+=== #61 (line 69)
+SAVEPOINT a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #62 (line 70)
+UPDATE bu SET c = c + id WHERE id <= 1000;
+--
+tag: UPDATE 1000
+transaction status: T
+
+=== #63 (line 71)
+SELECT count(*), sum(c) FROM bu;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2900 | 506300
+tag: SELECT 1
+transaction status: T
+
+=== #64 (line 72)
+UPDATE bu SET c = 100 / (c - 2);
+--
+ERROR 22012 division by zero
+transaction status: E
+
+=== #65 (line 73)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #66 (line 74)
+SELECT count(*), sum(c) FROM bu;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2900 | 5800
+tag: SELECT 1
+transaction status: T
+
+=== #67 (line 75)
+UPDATE bu SET c = c * 10, pad = repeat('y', 200) WHERE id > 1500;
+--
+tag: UPDATE 1400
+transaction status: T
+
+=== #68 (line 76)
+DELETE FROM bu WHERE id = 1501;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #69 (line 77)
+UPDATE bu SET id = 9000 WHERE id = 1502;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #70 (line 78)
+INSERT INTO bu (id, a, n) VALUES (1501, 1, 2);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #71 (line 79)
+UPDATE bu SET c = c + 1;
+--
+tag: UPDATE 2900
+transaction status: T
+
+=== #72 (line 80)
+COMMIT;
+--
+tag: COMMIT
+
+=== #73 (line 81)
+SELECT count(*), sum(c), sum(length(pad)) FROM bu;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2900 | 33879 | 341804
+tag: SELECT 1
+
+=== #74 (line 82)
+SELECT id, c, length(pad) FROM bu WHERE id IN (1500, 1501, 1502, 1503, 9000) ORDER BY id;
+--
+columns: id (int4 23) | c (int4 23) | length (int4 23)
+row: 1500 | 3 | 44
+row: 1501 | NULL | NULL
+row: 1503 | 21 | 200
+row: 9000 | 21 | 200
+tag: SELECT 4
+
+=== #75 (line 83)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #76 (line 84)
+UPDATE bu SET c = 0;
+--
+tag: UPDATE 2900
+transaction status: T
+
+=== #77 (line 85)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #78 (line 86)
+SELECT sum(c) FROM bu;
+--
+columns: sum (int8 20)
+row: 33879
+tag: SELECT 1
+
+=== #79 (line 88)
+UPDATE bu SET c = id WHERE id < 100 RETURNING id = c;
+--
+columns: ?column? (bool 16)
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+row: t
+tag: UPDATE 99
+
+=== #80 (line 89)
+CREATE TABLE bul (what text, n bigint);
+--
+tag: CREATE TABLE
+
+=== #81 (line 90)
+CREATE FUNCTION bu_note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_LEVEL = 'ROW' THEN new.c := -1; RETURN new; END IF; INSERT INTO bul SELECT TG_WHEN, sum(c) FROM bu; RETURN NULL; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #82 (line 91)
+CREATE TRIGGER bu_before BEFORE UPDATE ON bu FOR EACH STATEMENT EXECUTE FUNCTION bu_note();
+--
+tag: CREATE TRIGGER
+
+=== #83 (line 92)
+CREATE TRIGGER bu_after AFTER UPDATE ON bu FOR EACH STATEMENT EXECUTE FUNCTION bu_note();
+--
+tag: CREATE TRIGGER
+
+=== #84 (line 93)
+UPDATE bu SET c = 3;
+--
+tag: UPDATE 2900
+
+=== #85 (line 94)
+SELECT * FROM bul;
+--
+columns: what (text 25) | n (int8 20)
+row: BEFORE | 38532
+row: AFTER | 8700
+tag: SELECT 2
+
+=== #86 (line 95)
+CREATE TRIGGER bu_row BEFORE UPDATE ON bu FOR EACH ROW WHEN (old.id > 2000) EXECUTE FUNCTION bu_note();
+--
+tag: CREATE TRIGGER
+
+=== #87 (line 96)
+UPDATE bu SET c = 4;
+--
+tag: UPDATE 2900
+
+=== #88 (line 97)
+SELECT c, count(*) FROM bu GROUP BY c ORDER BY c;
+--
+columns: c (int4 23) | count (int8 20)
+row: -1 | 901
+row: 4 | 1999
+tag: SELECT 2
+
+=== #89 (line 98)
+DROP TRIGGER bu_row ON bu;
+--
+tag: DROP TRIGGER
+
+=== #90 (line 99)
+DROP TRIGGER bu_before ON bu;
+--
+tag: DROP TRIGGER
+
+=== #91 (line 100)
+DROP TRIGGER bu_after ON bu;
+--
+tag: DROP TRIGGER
+
+=== #92 (line 102)
+CREATE TABLE buf (id int PRIMARY KEY REFERENCES bu, r int REFERENCES bu DEFERRABLE INITIALLY DEFERRED, c int);
+--
+tag: CREATE TABLE
+
+=== #93 (line 103)
+INSERT INTO buf SELECT i, i, i FROM generate_series(1, 1000) i;
+--
+tag: INSERT 0 1000
+
+=== #94 (line 104)
+UPDATE buf SET c = c + 1;
+--
+tag: UPDATE 1000
+
+=== #95 (line 105)
+UPDATE bu SET c = 6;
+--
+tag: UPDATE 2900
+
+=== #96 (line 106)
+UPDATE buf SET r = r + 100;
+--
+tag: UPDATE 1000
+
+=== #97 (line 107)
+SELECT count(*), sum(r), sum(c) FROM buf;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 1000 | 600500 | 501500
+tag: SELECT 1
+
+=== #98 (line 108)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #99 (line 109)
+UPDATE buf SET r = 100000;
+--
+tag: UPDATE 1000
+transaction status: T
+
+=== #100 (line 110)
+UPDATE buf SET c = 0;
+--
+tag: UPDATE 1000
+transaction status: T
+
+=== #101 (line 111)
+COMMIT;
+--
+ERROR 23503 insert or update on table "buf" violates foreign key constraint "buf_r_fkey"
+
+=== #102 (line 112)
+SELECT count(*), sum(r), sum(c) FROM buf;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 1000 | 600500 | 501500
+tag: SELECT 1
+
+=== #103 (line 114)
+CREATE TABLE bug (id int, c int, g int GENERATED ALWAYS AS (c * 2) STORED);
+--
+tag: CREATE TABLE
+
+=== #104 (line 115)
+INSERT INTO bug SELECT i FROM generate_series(1, 500) i;
+--
+tag: INSERT 0 500
+
+=== #105 (line 116)
+UPDATE bug SET c = id;
+--
+tag: UPDATE 500
+
+=== #106 (line 117)
+SELECT sum(g) FROM bug;
+--
+columns: sum (int8 20)
+row: 250500
+tag: SELECT 1
+
+=== #107 (line 118)
+CREATE TABLE bui (id int, c int, d int, t text);
+--
+tag: CREATE TABLE
+
+=== #108 (line 119)
+INSERT INTO bui SELECT i, i, i, 'T' || i FROM generate_series(1, 500) i;
+--
+tag: INSERT 0 500
+
+=== #109 (line 120)
+CREATE INDEX ON bui (d) WHERE c > 0;
+--
+tag: CREATE INDEX
+
+=== #110 (line 121)
+UPDATE bui SET c = -c WHERE id > 250;
+--
+tag: UPDATE 250
+
+=== #111 (line 122)
+CREATE INDEX ON bui (lower(t));
+--
+tag: CREATE INDEX
+
+=== #112 (line 123)
+UPDATE bui SET t = 'U' || id;
+--
+tag: UPDATE 500
+
+=== #113 (line 124)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #114 (line 125)
+SELECT count(*) FROM bui WHERE d > 0 AND c > 0;
+--
+columns: count (int8 20)
+row: 250
+tag: SELECT 1
+
+=== #115 (line 126)
+SELECT id FROM bui WHERE lower(t) = 'u77';
+--
+columns: id (int4 23)
+row: 77
+tag: SELECT 1
+
+=== #116 (line 127)
+RESET enable_seqscan;
+--
+tag: RESET
+
+=== #117 (line 129)
+DROP INDEX bui_lower_idx;
+--
+tag: DROP INDEX
+
+=== #118 (line 130)
+UPDATE bui SET t = repeat('long' || id, 3000) WHERE id <= 100;
+--
+tag: UPDATE 100
+
+=== #119 (line 131)
+UPDATE bui SET t = 'short' || id WHERE id > 20;
+--
+tag: UPDATE 480
+
+=== #120 (line 132)
+SELECT count(*), sum(length(t)), min(left(t, 8)) FROM bui;
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25)
+row: 500 | 336761 | long10lo
+tag: SELECT 1
+
+=== #121 (line 133)
+DROP TABLE buf, bus, bug, bui, bul, bu;
+--
+tag: DROP TABLE
+
+=== #122 (line 134)
+DROP FUNCTION bu_note;
+--
+tag: DROP FUNCTION

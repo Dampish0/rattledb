@@ -262,7 +262,13 @@ fn take_points(bytes: &mut &[u8]) -> Result<Vec<P>> {
     Ok(out)
 }
 
-pub fn receive(kind: Kind, mut bytes: &[u8]) -> Result<Geo> {
+pub fn receive(kind: Kind, bytes: &[u8]) -> Result<Geo> { read(kind, bytes, false) }
+
+/// A value from a stored row: `circle(point, -5)` makes a radius that input
+/// refuses, as in PostgreSQL.
+pub fn stored(kind: Kind, bytes: &[u8]) -> Result<Geo> { read(kind, bytes, true) }
+
+fn read(kind: Kind, mut bytes: &[u8], stored: bool) -> Result<Geo> {
     let b = &mut bytes;
     let out = match kind {
         Kind::Point => Geo::Point(take_point(b)?),
@@ -284,7 +290,7 @@ pub fn receive(kind: Kind, mut bytes: &[u8]) -> Result<Geo> {
         Kind::Circle => {
             let center = take_point(b)?;
             let radius = take(b)?;
-            if radius < 0.0 { return Err(error("22P03", "invalid radius in external \"circle\" value")); }
+            if radius < 0.0 && !stored { return Err(error("22P03", "invalid radius in external \"circle\" value")); }
             Geo::Circle(center, radius)
         }
     };

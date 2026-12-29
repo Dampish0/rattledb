@@ -50,7 +50,10 @@ index.range(Bound::Included(&prefix), Bound::Included(&prefix),
   that has at most `most`, two levels and no free pages, which `room_to_fill`
   finds out. The old tree's blocks become free pages. The caller has logged the
   new pairs' undo.
-- These three hand their pages to a `NewPages`. `leaves` gets up to 512 leaves
+- `extend(strip, pages)` adds pairs that come behind all others, also to an
+  empty tree, and `ends_before(key)` says whether they would ([Pairs behind all
+  others](#pairs-behind-all-others)). The caller has logged their undo.
+- These four hand their pages to a `NewPages`. `leaves` gets up to 512 leaves
   whose blocks are already reserved and returns each page with the end of its log
   record, so that the caller can have several threads encode them. `append`
   logs the levels above and the metapage, one record at a time.
@@ -68,6 +71,8 @@ index.range(Bound::Included(&prefix), Bound::Included(&prefix),
   target 10 to 100 percent (None selects 90), allowing one oversize-for-target
   item. Inner levels target 70 percent. Only subtree edges survive each level.
   The final metapage publishes the build. DDL owns cleanup on failure.
+- `raise(&mut dyn MadeLeaves)` does it with leaves that the caller made and logged,
+  each as long as `Filling` says.
 - `check()` validates the reachable tree including virtual split completion,
   key order, inherited bounds, depth, distinct block visits and leaf links.
 
@@ -121,7 +126,38 @@ must not publish the failing edit. Prior successful structural edits stand.
 instead of once per pair. Each leaf is logged as Insert records, or as one
 image when that is shorter. When keys arrive in rising order, the leaf at the
 right edge splits at 90 %, not in the middle, so such an index stays dense.
-`delete_run` is its inverse; a pair that isn't there is no error.
+`delete_run` is its inverse; a pair that isn't there is no error. Where a leaf
+gets or loses fewer than eight pairs of a run, both change it in place, pair by
+pair, instead of taking it apart.
+
+## Pairs behind all others
+
+`extend` (`right.rs`) takes a `Strip`: sorted pairs in the bytes that a leaf
+stores. An undo record of the store holds a run in the same bytes, so a load
+makes them once for both. Pairs of the key that the tree ends with come behind
+it by their addresses, except in a unique index. The last leaf is filled up to
+90 %. For the rest:
+
+1. New leaves are made, each from a part of the strip, logged whole and put
+   into the pool. Their blocks follow each other in the file.
+2. The inner pages that lead to the last leaf are written again, to new blocks,
+   with the pivots of all new leaves but the first. Nothing refers to them yet.
+3. The last leaf also gets the first pair of the new leaves. A split record on
+   block zero then says that this leaf splits there, with the first new leaf as
+   its right half and the new inner pages as the tree.
+4. The split is completed like any other, and the old inner pages become free.
+
+So a leaf is logged once, not three times, and no record is of a new kind.
+After a crash before step 3 the tree has what it had and maybe some of the new
+pairs, which their undo removes. The new blocks are then lost until the index
+is built again, as after other interrupted splits.
+
+A `COPY` whose keys come in no order would touch nearly every leaf again for
+each batch of rows. So the store keeps the pairs of such an index in memory
+(`crates/store/src/held.rs`), with a hash of each unique key to notice one that
+comes twice, and sorts and adds them together: at the end of the load, before
+anything else uses the index, and whenever 256 MB wait. An empty index gets
+them by `extend`, one with pairs between the new ones by `insert_run`.
 
 ## Incomplete splits
 
@@ -203,16 +239,18 @@ reports encoded size including the six-byte TID, maximum 2700 bytes.
 Take the structure latch before any pin. Shared users descend top down,
 pinning a child before releasing its parent. A safe leaf can be edited
 independently. On overflow release all pins and the shared latch, then
-restart exclusively. Unique probes, structural edits, builds and checks
-also take exclusive access. Split work needs just one pin at a time.
+restart exclusively. So does an insert of a unique key unless the entries
+beside its place in the leaf show that no other row has the key. Structural
+edits, builds and checks also take exclusive access. Split work needs just one pin at a time.
 Scans release a leaf before visiting rows or following either link.
 
 Hash, GIN and GiST indexes are ordinary non-unique trees of derived keys
 built through the same interface; this crate knows nothing about them.
 See [indexes](indexes.md).
 Lookups and edits of one entry work on the stored bytes (`btree/src/raw.rs`):
-they walk a page's entries without copying the keys, and build the new page
-from the bytes before and behind the entry. A scan copies the leaf once.
+they find an entry by halving the page's entries, without copying the keys, and
+add it or take it away in the page itself once that is logged. Only where the
+log needs the whole page is a new one built first. A scan copies the leaf once.
 Do not reenter this index from visit. Concurrent ordinary leaf edits can
 be seen between pages. The caller supplies isolation. No latch upgrade,
 sibling pin pair, reverse parent acquisition or recursive pin is needed.

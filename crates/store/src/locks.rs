@@ -7,6 +7,8 @@ use std::time::Duration;
 
 mod light;
 use light::{heavy,light,Light};
+mod single;
+use single::{single,Single,Taken};
 
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Resource {
@@ -95,7 +97,24 @@ pub struct Pinned {
 
 pub trait Check: Send + Sync {
     fn check(&self) -> Result<(),SqlError>;
+
+    /// How long it will be until `check` fails by itself, if that is known.
+    fn left(&self) -> Option<Duration> { None }
 }
+
+/// How long a waiter sleeps at most before it looks whether its client is
+/// still there. A grant, a cancel request and the end of a time limit wake it
+/// in time, so with many waiters this should be rare.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// The same for who looks for a deadlock each time: whoever has waited for
+/// longer than deadlock_timeout, and at first who wants the store to itself.
+/// A cycle that others close is found here sooner than by them, who have only
+/// begun to wait.
+const LOOK_SOON: Duration = Duration::from_millis(10);
+
+/// How long "at first" is.
+const SOON: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 struct Queue {
@@ -125,9 +144,10 @@ pub type SessionHolds = BTreeMap<(Resource,u8),u64>;
 
 #[derive(Default)]
 struct State {
-    /// The locks of all sessions, but for light ones that nobody opposes.
+    /// The locks of all sessions, but for light ones that nobody opposes, and
+    /// those on rows and keys that nobody else wants.
     queues: BTreeMap<Resource,Queue>,
-    /// The transaction's grants with their places, but for the light ones.
+    /// The transaction's grants with their places, but for those two kinds.
     history: BTreeMap<u32,Vec<(Resource,u8,usize)>>,
     /// Advisory locks held until released, with how often each was taken.
     /// A grant stays in `held` while this or `history` still has it.
@@ -135,10 +155,9 @@ struct State {
     /// The advisory grants in `history`, so finding one doesn't scan it.
     xact: BTreeMap<u32,BTreeSet<(Resource,u8)>>,
     waiting: BTreeMap<u32,(Resource,u8,Arc<Condvar>)>,
-    /// Transaction IDs of sessions that have one, for pg_locks.
-    xids: BTreeMap<u32,u64>,
     pinned: BTreeMap<u32,Vec<Pinned>>,
     light: Arc<Light>,
+    single: Arc<Single>,
     /// Whom to wake once the state is free, if that is left to the caller.
     /// Someone who is woken before that only waits again, for the state, and
     /// so does everybody else for as long as waking them takes.
@@ -214,9 +233,14 @@ impl State {
         let noted = light(r,mode);
         if noted && self.light.has_noted(pid,r,mode) { return; }
         let q = self.queues.entry(r.clone()).or_default();
-        if !q.held.contains(&(pid,mode)) {
+        let new = !q.held.contains(&(pid,mode));
+        if new {
             q.held.push((pid,mode));
             if heavy(r,mode) { self.light.oppose(r); }
+        }
+        if single(r) {
+            if new { self.light.rows(pid,vec![r.clone()],mode); }
+            return;
         }
         if session {
             let count = self.session.entry(pid).or_default().entry((r.clone(),mode)).or_insert(0);
@@ -229,9 +253,10 @@ impl State {
         }
     }
 
-    /// Take over the light locks on `r`, which somebody opposes by now.
+    /// Take over the light locks on `r`, which somebody opposes by now, or
+    /// what `single` has of it.
     fn gather(&mut self,r:&Resource) {
-        let found = self.light.hand(r);
+        let found = if single(r) { self.single.hand(r) } else { self.light.hand(r) };
         if found.is_empty() { return; }
         let q = self.queues.entry(r.clone()).or_default();
         for grant in found { if !q.held.contains(&grant) { q.held.push(grant); } }
@@ -249,6 +274,11 @@ impl State {
     /// Release those of these light locks that are in the queues.
     fn release_noted(&mut self,pid:u32,gone:&[light::Noted]) {
         for n in gone { if n.moved { self.remove(&n.resource,pid,Some(n.mode)); } }
+    }
+
+    /// Release these locks on rows and keys, which are in the queues.
+    fn release_rows(&mut self,pid:u32,gone:&[light::RowGrant]) {
+        for (r,mode,_) in gone { self.remove(r,pid,Some(*mode)); }
     }
 
     /// Give up one transaction grant, unless the session holds it too.
@@ -273,7 +303,11 @@ impl State {
     /// Grant without asking, once: the grant was compatible when it was made.
     fn grant(&mut self,owner:u32,r:&Resource,mode:u8) {
         if self.queues.get(r).map_or(false,|q|q.held.contains(&(owner,mode))) { return; }
-        if !heavy(r,mode) { self.hold(owner,r,mode,false); return; }
+        if !heavy(r,mode) {
+            if single(r) { self.gather(r); }
+            self.hold(owner,r,mode,false);
+            return;
+        }
         self.light.oppose(r);
         self.gather(r);
         self.hold(owner,r,mode,false);
@@ -321,7 +355,10 @@ impl State {
                     }
                 }
             }
-            if q.held.is_empty() && q.line.is_empty() { self.queues.remove(r); }
+            if q.held.is_empty() && q.line.is_empty() {
+                self.queues.remove(r);
+                if single(r) { self.single.done(r); }
+            }
         }
     }
 }
@@ -341,7 +378,11 @@ struct Altered {
 pub struct Manager {
     state: Mutex<State>,
     light: Arc<Light>,
+    single: Arc<Single>,
+    /// What whoever gets a lock reads: the newest state, settled or not.
     image: Mutex<Option<SnapshotGuard>>,
+    /// The commit up to which everything is on disk and shown to all.
+    settled: AtomicU64,
     altered: Mutex<Altered>,
     /// The last commit in `altered`. Most statements need no more than this.
     last_altered: AtomicU64,
@@ -355,10 +396,13 @@ pub struct Manager {
 impl Default for Manager {
     fn default() -> Manager {
         let light: Arc<Light> = Arc::default();
+        let single: Arc<Single> = Arc::default();
         Manager {
-            state: Mutex::new(State { light: light.clone(), ..State::default() }),
+            state: Mutex::new(State { light: light.clone(), single: single.clone(), ..State::default() }),
             light,
+            single,
             image: Mutex::default(),
+            settled: AtomicU64::new(0),
             altered: Mutex::default(),
             last_altered: AtomicU64::new(0),
             advised: std::sync::atomic::AtomicBool::new(false),
@@ -375,6 +419,9 @@ impl Manager {
         self.state.lock().unwrap_or_else(|e|e.into_inner())
     }
 
+    /// `image` is what whoever gets a lock from now on has to go by. Call this
+    /// before the first lock of the commit that made it goes, and in the order
+    /// of the commits. It need not be on disk yet (see `Floor`).
     pub fn publish(&self,image:Option<SnapshotGuard>) {
         // Before anyone can see the new identities.
         if let Some(image) = &image {
@@ -387,6 +434,13 @@ impl Manager {
         drop(newest);
         drop(old);
     }
+
+    /// Everything up to commit `csn` is on disk and shown to all. Call this once
+    /// every new statement finds it there.
+    pub fn settle(&self,csn:Csn) { self.settled.store(csn,Ordering::SeqCst); }
+
+    /// The last commit that every new statement sees.
+    pub fn settled(&self) -> Csn { self.settled.load(Ordering::SeqCst) }
 
     /// Commit `csn` changed these tables. Call this before their locks go.
     pub fn alter(&self,tables:&BTreeSet<u32>,csn:Csn) {
@@ -408,7 +462,8 @@ impl Manager {
         all.floor > csn || all.tables.get(&oid).map_or(false,|at| *at > csn)
     }
 
-    /// The newest published image, or None while images are disabled.
+    /// The newest image, or None while images are disabled. It need not be
+    /// settled: a transaction asks its `Client`, which remembers that.
     pub fn latest(&self) -> Result<Option<SnapshotGuard>,SqlError> {
         Ok(self.image.lock().map_err(|_|offline())?.clone())
     }
@@ -447,8 +502,7 @@ impl Manager {
     /// Record `pid`'s transaction ID until `end`.
     pub fn own(&self,pid:u32,xid:u64) {
         self.running.open(xid);
-        self.light.known(pid);
-        let old = self.lock().xids.insert(pid,xid);
+        let old = self.light.own(pid,xid);
         // The statement started over in a new transaction.
         if let Some(old) = old.filter(|old| *old != xid) { self.running.close(old,false); }
     }
@@ -501,9 +555,14 @@ impl Manager {
             q.held.push((owner,n.mode));
             n.moved = true;
         }
+        for (r,mode,_) in &held.rows {
+            if !self.single.rename(pid,owner,r) { continue; }
+            if let Some(q) = state.queues.get_mut(r) {
+                for grant in &mut q.held { if *grant == (pid,*mode) { grant.0 = owner; } }
+            }
+        }
         self.light.stand(owner,held);
         if let Some(set) = state.xact.remove(&pid) { state.xact.insert(owner,set); }
-        if let Some(xid) = state.xids.remove(&pid) { state.xids.insert(owner,xid); }
     }
 
     /// The locks of a prepared transaction: `locks` are granted if `owner`
@@ -514,7 +573,7 @@ impl Manager {
         for (r,mode) in locks { state.grant(owner,&r,mode); }
         self.running.open(xid);
         self.light.known(owner);
-        state.xids.insert(owner,xid);
+        self.light.own(owner,xid);
         state.pinned.insert(owner,rows);
         if let Some(image) = image { state.repin(&image); }
         Ok(())
@@ -524,40 +583,75 @@ impl Manager {
     /// work has been published if it was committed.
     pub fn end(&self,pid:u32,committed:bool) {
         let Some(held) = self.light.leave(pid) else { return };
-        if !held.is_common() { return; }
-        let mut state = self.lock();
-        state.later = Some(Vec::new());
-        state.back(pid,0);
-        state.release_noted(pid,&held.noted);
-        let xid = state.xids.remove(&pid);
-        state.pinned.remove(&pid);
-        let bells = state.later.take().unwrap_or_default();
-        drop(state);
-        for bell in bells { bell.notify_one(); }
-        if let Some(xid) = xid { self.running.close(xid,committed); }
+        self.release_all(pid,held,committed);
+    }
+
+    /// Release what `pid` holds as soon as its commit is in the log and
+    /// `publish` has its image, before it is on disk. All of it stays until
+    /// `end` if one of the locks keeps out sessions that would not notice whom
+    /// they follow: they take a weak mode on a table and read what is settled.
+    pub fn end_early(&self,pid:u32) {
+        // The lists of its own have no such lock.
+        if self.light.is_common(pid) && self.lock().history.get(&pid).map_or(false,|log| log.iter()
+            .any(|(r,mode,_)| follows(r,*mode) && !matches!(r,Resource::Advisory(..)) || matches!(r,Resource::Name(..)))) { return; }
+        if let Some(held) = self.light.leave(pid) { self.release_all(pid,held,true); }
+    }
+
+    /// Everything of `pid`, which has left its own list already: `held`.
+    fn release_all(&self,pid:u32,held:light::Held,committed:bool) {
+        let rows = self.free(pid,held.rows);
+        if held.common || !rows.is_empty() || held.noted.iter().any(|n| n.moved) {
+            let mut state = self.lock();
+            state.later = Some(Vec::new());
+            state.back(pid,0);
+            state.release_noted(pid,&held.noted);
+            state.release_rows(pid,&rows);
+            state.pinned.remove(&pid);
+            let bells = state.later.take().unwrap_or_default();
+            drop(state);
+            for bell in bells { bell.notify_one(); }
+        }
+        if let Some(xid) = held.xid { self.running.close(xid,committed); }
+    }
+
+    /// Release these locks on rows and keys, but for those that are in the
+    /// common table, which are returned.
+    fn free(&self,pid:u32,mut rows:Vec<light::RowGrant>) -> Vec<light::RowGrant> {
+        rows.retain(|(r,mode,_)| self.single.free(pid,r,*mode));
+        rows
     }
 
     /// Sessions with a transaction ID, as pg_locks reports them.
-    pub fn xids(&self) -> Vec<(u32,u64)> {
-        self.lock().xids.iter().map(|(&p,&x)| (p,x)).collect()
+    pub fn xids(&self) -> Vec<(u32,u64)> { self.light.xids() }
+
+    /// If `pid` waits for a lock, have it look now whether it has to stop.
+    pub fn rouse(&self,pid:u32) {
+        let bell = self.lock().waiting.get(&pid).map(|(_,_,bell)| bell.clone());
+        if let Some(bell) = bell { bell.notify_one(); }
     }
 
     /// Undo the grants after `mark`.
     pub fn rewind(&self,pid:u32,mark:usize) {
-        let (gone,common) = self.light.back(pid,mark);
-        if !common && !gone.iter().any(|n| n.moved) { return; }
-        let mut state = self.lock();
-        state.release_noted(pid,&gone);
+        let Some(mut state) = self.back(pid,mark) else { return };
         state.back(pid,mark);
+    }
+
+    /// Undo the listed grants after `mark`. Returns the common table if that
+    /// may have others.
+    fn back(&self,pid:u32,mark:usize) -> Option<MutexGuard<'_,State>> {
+        let gone = self.light.back(pid,mark);
+        let rows = self.free(pid,gone.rows);
+        if !gone.common && rows.is_empty() && !gone.noted.iter().any(|n| n.moved) { return None; }
+        let mut state = self.lock();
+        state.release_noted(pid,&gone.noted);
+        state.release_rows(pid,&rows);
+        Some(state)
     }
 
     /// Undo the grants after `mark` except those on names and on tables that
     /// the statement changes. It runs again, and has waited for them.
     pub fn rewind_to_names(&self,pid:u32,mark:usize) {
-        let (gone,common) = self.light.back(pid,mark);
-        if !common && !gone.iter().any(|n| n.moved) { return; }
-        let mut state = self.lock();
-        state.release_noted(pid,&gone);
+        let Some(mut state) = self.back(pid,mark) else { return };
         let Some(mut log) = state.history.remove(&pid) else { return };
         let mut names = Vec::new();
         while log.last().map_or(false,|entry| entry.2 >= mark) {
@@ -574,14 +668,17 @@ impl Manager {
     /// Whether `pid` has `r` in exactly this mode.
     pub fn holds(&self,pid:u32,r:&Resource,mode:u8) -> bool {
         if light(r,mode) { return self.light.has_noted(pid,r,mode); }
+        if single(r) { if let Some(known) = self.single.has(pid,r,mode) { return known; } }
         self.lock().queues.get(r).map_or(false,|q| q.held.contains(&(pid,mode)))
     }
 
-    /// Give up `pid`'s grants on `r` before its transaction ends.
+    /// Give up `pid`'s grants on `r`, which is no row or key, before its
+    /// transaction ends.
     pub fn forget(&self,pid:u32,r:&Resource) {
         let gone = self.light.drop_noted(pid,r);
+        if !gone.common && !gone.noted.iter().any(|n| n.moved) { return; }
         let mut state = self.lock();
-        state.release_noted(pid,&gone);
+        state.release_noted(pid,&gone.noted);
         let mut modes = Vec::new();
         if let Some(log) = state.history.get_mut(&pid) {
             log.retain(|entry| { if entry.0 == *r { modes.push(entry.1); } entry.0 != *r });
@@ -662,6 +759,7 @@ impl Manager {
     pub fn report(&self) -> Vec<(Resource,u32,u8,bool)> {
         let state = self.lock();
         let mut rows = self.light.apart();
+        self.single.all(&mut rows);
         for (r,q) in &state.queues {
             for &(pid,m) in &q.held { rows.push((r.clone(),pid,m,true)); }
             for &(pid,m) in &q.line { rows.push((r.clone(),pid,m,false)); }
@@ -683,9 +781,51 @@ pub fn deleted() -> SqlError {
     SqlError::new("40001","could not serialize access due to concurrent delete".to_string())
 }
 
+/// The newest state that a transaction has seen by way of a lock although it
+/// was not settled: in the log, but maybe not on disk, and not shown to others.
+/// Without an image, it is what it has read in the store, as a snapshot without
+/// content (`hollow`).
+/// Until it is, the transaction must not end with an answer, and its later
+/// statements must not read anything older. All clients of a session share one.
+#[derive(Default)]
+pub struct Floor(Mutex<Option<SnapshotGuard>>);
+
+impl Floor {
+    fn lock(&self) -> MutexGuard<'_,Option<SnapshotGuard>> { self.0.lock().unwrap_or_else(|e|e.into_inner()) }
+
+    pub fn state(&self) -> Option<SnapshotGuard> { self.lock().clone() }
+
+    /// The transaction has seen the state `image`.
+    pub fn raise(&self,image:&SnapshotGuard) {
+        let mut held = self.lock();
+        if held.as_ref().map_or(false,|old| old.changes().csn >= image.changes().csn) { return; }
+        let old = held.replace(image.clone());
+        drop(held);
+        drop(old);
+    }
+
+    /// The transaction is over, or what it saw is settled.
+    pub fn clear(&self) {
+        let old = self.lock().take();
+        drop(old);
+    }
+}
+
+/// Whether whoever gets `mode` on `r` may count on seeing what the holders
+/// before it did, though nothing it reads for that goes through
+/// `Client::latest`: a strong lock on a table, or an advisory lock.
+fn follows(r:&Resource,mode:u8) -> bool {
+    match r {
+        Resource::Advisory(..) => true,
+        Resource::Schema | Resource::Writers | Resource::Table(_) => mode > ROW_EXCLUSIVE,
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub manager: Arc<Manager>,
+    pub floor: Arc<Floor>,
     pub pid: u32,
     pub timeout: u64,
     pub deadlock: u64,
@@ -694,35 +834,36 @@ pub struct Client {
 }
 
 impl Client {
+    /// The newest image, settled or not. From here on the transaction has seen it.
+    pub(crate) fn latest(&self) -> Result<Option<SnapshotGuard>,SqlError> {
+        let image = self.manager.latest()?;
+        if let Some(image) = &image {
+            if image.changes().csn > self.manager.settled() { self.floor.raise(image); }
+        }
+        Ok(image)
+    }
+
     /// Take a lock until the transaction ends or rolls back past it.
     pub fn acquire(&self,r:Resource,mode:u8,how:u8,table:&str) -> Result<bool,SqlError> {
         self.request(r,mode,how,table,false)
     }
 
-    /// Take these keys from the `from`th on, up to the first that somebody
+    /// Take these keys or rows from the `from`th on, up to the first that somebody
     /// else has or awaits: its place, or the end.
-    pub(crate) fn take_free(&self,keys:&[Resource],from:usize) -> usize {
-        let mut state = self.manager.lock();
+    pub(crate) fn take_free(&self,keys:&[Resource],from:usize,mode:u8) -> usize {
         let mut n = from;
         let mut taken = Vec::new();
         while let Some(r) = keys.get(n) {
-            let q = state.queues.entry(r.clone()).or_default();
-            if !q.held.iter().any(|&(p,h)| p==self.pid && covers(h,UPDATE)) {
-                if !q.held.is_empty() || !q.line.is_empty() { break; }
-                // As `hold` does for a key, but the places of all at once.
-                q.held.push((self.pid,UPDATE));
-                taken.push(r.clone());
+            match self.manager.single.take(self.pid,r,mode) {
+                Taken::New => taken.push(r.clone()),
+                Taken::Had => {}
+                // Somebody else has it, or waits for this one.
+                Taken::Common => if !self.manager.lock().queues.get(r).map_or(false,|q| q.held.iter()
+                    .any(|&(p,h)| p==self.pid && covers(h,mode))) { break; }
             }
             n = n.saturating_add(1);
         }
-        if !taken.is_empty() {
-            let mut at = state.light.counted(self.pid,taken.len());
-            let log = state.history.entry(self.pid).or_default();
-            for r in taken {
-                log.push((r,UPDATE,at));
-                at = at.saturating_add(1);
-            }
-        }
+        if !taken.is_empty() { self.manager.light.rows(self.pid,taken,mode); }
         n
     }
 
@@ -735,17 +876,29 @@ impl Client {
     fn request(&self,r:Resource,mode:u8,how:u8,table:&str,session:bool) -> Result<bool,SqlError> {
         if session { self.manager.advised.store(true,Ordering::Relaxed); }
         if light(&r,mode) && self.manager.light.take(self.pid,&r,mode) { return Ok(true); }
-        if !heavy(&r,mode) { return self.ask(r,mode,how,table,session); }
-        self.manager.light.oppose(&r);
-        let result = self.ask(r.clone(),mode,how,table,session);
-        self.manager.light.relent(&r);
-        result
+        if single(&r) {
+            match self.manager.single.take(self.pid,&r,mode) {
+                Taken::New => { self.manager.light.rows(self.pid,vec![r],mode); return Ok(true); }
+                Taken::Had => return Ok(true),
+                Taken::Common => {}
+            }
+        }
+        let follows = follows(&r,mode);
+        let granted = if heavy(&r,mode) {
+            self.manager.light.oppose(&r);
+            let result = self.ask(r.clone(),mode,how,table,session);
+            self.manager.light.relent(&r);
+            result?
+        } else { self.ask(r,mode,how,table,session)? };
+        // After the grant: the image of a commit comes before its locks go.
+        if granted && follows { self.latest()?; }
+        Ok(granted)
     }
 
     /// Request a lock from the common table. `r` is opposed if it has to be.
     fn ask(&self,r:Resource,mode:u8,how:u8,table:&str,session:bool) -> Result<bool,SqlError> {
         let mut state = self.manager.lock();
-        if heavy(&r,mode) { state.gather(&r); }
+        if heavy(&r,mode) || single(&r) { state.gather(&r); }
         let advisory = matches!(r,Resource::Advisory(..));
         if advisory {
             let held = if session { state.session.get(&self.pid).map_or(0,BTreeMap::len) }
@@ -779,16 +932,33 @@ impl Client {
         q.line.push((self.pid,mode));
         let bell = Arc::new(Condvar::new());
         state.waiting.insert(self.pid,(r.clone(),mode,bell.clone()));
-        let tick = if self.timeout == 0 { 10 } else { self.timeout.min(10) };
+        let deadlock = Duration::from_millis(self.deadlock);
+        let mut elapsed = Duration::ZERO;
+        let mut left = self.check.as_ref().and_then(|c|c.left());
         loop {
-            let (guard,_) = bell.wait_timeout(state,Duration::from_millis(tick))
+            // Until the next thing that could be due.
+            let mut rest = if elapsed >= deadlock || r == Resource::Writers && elapsed < SOON { LOOK_SOON } else { LOOK };
+            if self.timeout != 0 { rest = rest.min(Duration::from_millis(self.timeout).saturating_sub(elapsed)); }
+            if elapsed < deadlock { rest = rest.min(deadlock.saturating_sub(elapsed)); }
+            if let Some(left) = left { rest = rest.min(left); }
+            // Zero is no time to wait, and what is due shows below.
+            let (guard,_) = bell.wait_timeout(state,rest.max(Duration::from_millis(1)))
                 .unwrap_or_else(|e|e.into_inner());
-            drop(guard);
+            state = guard;
+            // Mostly it has been woken because the lock is free.
+            if state.queues.get(&r).map_or(false,|q| q.blockers(self.pid,mode).is_empty()) {
+                state.waiting.remove(&self.pid);
+                state.hold(self.pid,&r,mode,session);
+                state.remove(&r,self.pid,None);
+                return Ok(true);
+            }
+            drop(state);
+            left = self.check.as_ref().and_then(|c|c.left());
             let check = self.check.as_ref().map_or(Ok(()),|c|c.check())
                 .and_then(|_|Instant::try_now().map_err(clock));
             state = self.manager.lock();
             let result = check.and_then(|now| {
-                let elapsed = now.duration_since(start);
+                elapsed = now.duration_since(start);
                 if self.timeout != 0 && elapsed >= Duration::from_millis(self.timeout) {
                     return Err(SqlError::new("55P03","canceling statement due to lock timeout".to_string()));
                 }
@@ -797,8 +967,8 @@ impl Client {
                 if others.is_empty() { return Ok(true); }
                 // Two writers that both need the serialized path can only
                 // wait for each other: say so at once.
-                let soon = r == Resource::Writers && elapsed < Duration::from_millis(50);
-                if (soon || elapsed >= Duration::from_millis(self.deadlock)) && state.deadlocked(self.pid) {
+                let soon = r == Resource::Writers && elapsed < SOON;
+                if (soon || elapsed >= deadlock) && state.deadlocked(self.pid) {
                     return Err(SqlError::new("40P01","deadlock detected".to_string()).with_detail(
                         format!("Process {} waits for {} on {} {}; blocked by process {}.",
                             self.pid,name(mode),if advisory {"advisory lock"} else {"relation"},table,
@@ -831,7 +1001,7 @@ mod tests {
     #[test]
     fn tuple_upgrade() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let r = Resource::Row(12,1,9);
         // A non-key update admits a foreign key probe.
@@ -858,26 +1028,51 @@ mod tests {
     #[test]
     fn free_keys_up_to_a_busy_one() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let keys: Vec<Resource> = (0..5u8).map(|n| Resource::Key(9,Arc::new(vec![n]))).collect();
         assert!(matches!(b.acquire(keys[3].clone(),UPDATE,WAIT,"i"),Ok(true)));
         let mark = m.mark(1);
-        assert!(a.take_free(&keys,0) == 3);
-        assert!(a.take_free(&keys,4) == 5);
+        assert!(a.take_free(&keys,0,UPDATE) == 3);
+        assert!(a.take_free(&keys,4,UPDATE) == 5);
         assert!(matches!(b.acquire(keys[2].clone(),UPDATE,SKIP,"i"),Ok(false)));
         m.end(2,true);
         // Its own are no obstacle.
-        assert!(a.take_free(&keys,0) == 5);
+        assert!(a.take_free(&keys,0,UPDATE) == 5);
         // Going back to the savepoint frees them.
         m.rewind(1,mark);
-        assert!(b.take_free(&keys,0) == 5);
+        assert!(b.take_free(&keys,0,UPDATE) == 5);
+    }
+
+    #[test]
+    fn locks_that_go_early() {
+        let m = Arc::new(Manager::default());
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
+        let b = Client { pid:2,..a.clone() };
+        let row = Resource::Row(12,1,9);
+        let strong = [None,Some((Resource::Table(12),MAINTAIN)),Some((Resource::Table(7),EXCLUSIVE)),
+            Some((Resource::Schema,EXCLUSIVE)),
+            Some((Resource::Schema,ACCESS)),Some((Resource::Advisory(0,7,1),EXCLUSIVE))];
+        for (i,extra) in strong.into_iter().enumerate() {
+            assert!(matches!(a.acquire(Resource::Table(12),ROW_EXCLUSIVE,WAIT,"t"),Ok(true)));
+            assert!(matches!(a.acquire(row.clone(),UPDATE,WAIT,"t"),Ok(true)));
+            if let Some((r,mode)) = extra { assert!(matches!(a.acquire(r,mode,WAIT,"t"),Ok(true))); }
+            m.end_early(1);
+            // Weak ones and an advisory lock hinder nothing.
+            let goes = i == 0 || i > 3;
+            assert!(matches!(b.acquire(row.clone(),UPDATE,SKIP,"t"),Ok(free) if free == goes));
+            assert!(m.held(1).is_empty() == goes);
+            m.end(1,true);
+            assert!(m.held(1).is_empty());
+            assert!(matches!(b.acquire(row.clone(),UPDATE,SKIP,"t"),Ok(true)));
+            m.end(2,true);
+        }
     }
 
     #[test]
     fn a_waiter_is_seen_by_the_holder() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:1000,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:1000,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,timeout:1000,..a.clone() };
         assert!(matches!(a.acquire(Resource::Schema,ACCESS,WAIT,"t"),Ok(true)));
         assert!(!m.blocks(1));
@@ -895,7 +1090,7 @@ mod tests {
     #[test]
     fn a_cycle_through_the_line_is_reordered() {
         let m = Arc::new(Manager::default());
-        let s = Client { manager:m.clone(),pid:1,timeout:4000,deadlock:10,repeatable:false,check:None };
+        let s = Client { manager:m.clone(),pid:1,timeout:4000,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let r = Client { pid:2,..s.clone() };
         let t = Client { pid:3,..s.clone() };
         let advisory = Resource::Advisory(0,7,1);
@@ -923,7 +1118,7 @@ mod tests {
     #[test]
     fn a_cycle_of_held_locks_stays() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:4000,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:4000,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         assert!(a.acquire(Resource::Table(1),EXCLUSIVE,WAIT,"t").is_ok());
         assert!(b.acquire(Resource::Table(2),EXCLUSIVE,WAIT,"u").is_ok());
@@ -941,7 +1136,7 @@ mod tests {
     #[test]
     fn advisory_scopes() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let r = Resource::Advisory(0,1,1);
         let free = |m:&Manager| { let ok = matches!(b.acquire(r.clone(),UPDATE,SKIP,""),Ok(true)); m.end(2,true); ok };
@@ -967,7 +1162,7 @@ mod tests {
     #[test]
     fn restored_holds() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let (r,s,t) = (Resource::Advisory(0,1,1),Resource::Advisory(0,1,2),Resource::Advisory(0,1,3));
         for x in [&r,&s,&s] { assert!(matches!(a.acquire_session(x.clone(),UPDATE,WAIT,""),Ok(true))); }
@@ -992,7 +1187,7 @@ mod tests {
     #[test]
     fn forget_keeps_marks() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         assert!(a.acquire(Resource::Schema,ACCESS,WAIT,"").is_ok());
         assert!(a.acquire(Resource::Table(9),ACCESS,WAIT,"").is_ok());
@@ -1011,7 +1206,7 @@ mod tests {
     #[test]
     fn light_locks_meet_heavy_ones() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let c = Client { pid:3,..a.clone() };
         let t = Resource::Table(20000);
@@ -1053,7 +1248,7 @@ mod tests {
         let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut all = Vec::new();
         for pid in 1..5u32 {
-            let c = Client { manager:m.clone(),pid,timeout:0,deadlock:1000,repeatable:false,check:None };
+            let c = Client { manager:m.clone(),pid,timeout:0,deadlock:1000,repeatable:false,check:None,floor:Arc::default() };
             let inside = inside.clone();
             all.push(std::thread::Builder::new().spawn(move || {
                 let mut good = true;
@@ -1073,9 +1268,99 @@ mod tests {
     }
 
     #[test]
+    fn a_row_moves_to_the_common_table_and_back() {
+        let m = Arc::new(Manager::default());
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:1000,repeatable:false,check:None,floor:Arc::default() };
+        let b = Client { pid:2,..a.clone() };
+        let r = Resource::Row(12,1,9);
+        assert!(matches!(a.acquire(r.clone(),KEY_SHARE,WAIT,"t"),Ok(true)));
+        let mark = m.mark(1);
+        assert!(matches!(a.acquire(r.clone(),UPDATE,WAIT,"t"),Ok(true)));
+        assert!(m.lock().queues.is_empty() && m.report().len() == 2);
+        // Whoever comes second finds both modes, and leaves no trace.
+        assert!(matches!(b.acquire(r.clone(),KEY_SHARE,SKIP,"t"),Ok(false)));
+        assert!(m.lock().queues.get(&r).map_or(false,|q| q.held.len() == 2) && m.report().len() == 2);
+        assert!(m.holds(1,&r,UPDATE) && !m.holds(2,&r,KEY_SHARE));
+        m.rewind(1,mark);
+        assert!(matches!(b.acquire(r.clone(),KEY_SHARE,SKIP,"t"),Ok(true)));
+        assert!(m.held(1) == vec![(r.clone(),KEY_SHARE)]);
+        // A prepared transaction takes over what is there and what is here.
+        let own = Resource::Row(12,1,10);
+        assert!(matches!(a.acquire(own.clone(),UPDATE,WAIT,"t"),Ok(true)));
+        m.hand_over(1,STAND_IN);
+        assert!(m.held(1).is_empty() && m.held(STAND_IN).len() == 2);
+        assert!(matches!(a.acquire(own.clone(),SHARE,SKIP,"t"),Ok(false)));
+        assert!(matches!(a.acquire(r.clone(),UPDATE,SKIP,"t"),Ok(false)));
+        m.end(2,true);
+        m.end(STAND_IN,true);
+        assert!(m.lock().queues.is_empty() && m.report().is_empty());
+        assert!(matches!(a.acquire(r.clone(),UPDATE,WAIT,"t"),Ok(true)));
+        assert!(m.lock().queues.is_empty() && m.holds(1,&r,UPDATE));
+        m.end(1,true);
+        assert!(m.report().is_empty());
+    }
+
+    #[test]
+    fn rows_under_load() {
+        // Each adds to a counter that only the row's holder may touch.
+        let m = Arc::new(Manager::default());
+        let counts: Arc<Vec<AtomicU64>> = Arc::new((0..3).map(|_| AtomicU64::new(0)).collect());
+        let mut all = Vec::new();
+        for pid in 1..5u32 {
+            let c = Client { manager:m.clone(),pid,timeout:0,deadlock:1000,repeatable:false,check:None,floor:Arc::default() };
+            let counts = counts.clone();
+            all.push(std::thread::Builder::new().spawn(move || {
+                let mut good = true;
+                for n in 0..3000u64 {
+                    let row = n.wrapping_mul(u64::from(pid)) % 3;
+                    good &= matches!(c.acquire(Resource::Row(1,1,row),NO_KEY,WAIT,"t"),Ok(true));
+                    if let Some(count) = counts.get(row as usize) {
+                        let old = count.load(Ordering::Relaxed);
+                        if n % 16 == 0 { std::thread::yield_now(); }
+                        count.store(old.wrapping_add(1),Ordering::Relaxed);
+                    }
+                    if n % 2 == 0 { c.manager.end_early(pid); }
+                    c.manager.end(pid,true);
+                }
+                good
+            }));
+        }
+        for t in all { assert!(matches!(t.map(|t| t.join()),Ok(Ok(true)))); }
+        assert!(counts.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>() == 12000);
+        assert!(m.lock().queues.is_empty() && m.report().is_empty());
+    }
+
+    #[test]
+    fn a_waiter_hears_of_a_cancel_at_once() {
+        struct Flag(std::sync::atomic::AtomicBool);
+        impl Check for Flag {
+            fn check(&self) -> Result<(),SqlError> {
+                if self.0.load(Ordering::SeqCst) { Err(stale()) } else { Ok(()) }
+            }
+        }
+        let m = Arc::new(Manager::default());
+        let flag = Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:60_000,repeatable:false,check:None,floor:Arc::default() };
+        let b = Client { pid:2,check:Some(flag.clone()),..a.clone() };
+        let r = Resource::Row(12,1,9);
+        assert!(matches!(a.acquire(r.clone(),UPDATE,WAIT,"t"),Ok(true)));
+        let waiter = std::thread::Builder::new().spawn(move || b.acquire(r,UPDATE,WAIT,"t").is_err());
+        for _ in 0..500 {
+            if !m.blocking(2).is_empty() { break; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        flag.0.store(true,Ordering::SeqCst);
+        m.rouse(2);
+        assert!(matches!(waiter.map(|w| w.join()),Ok(Ok(true))));
+        assert!(m.blocking(2).is_empty());
+        m.end(1,true);
+        assert!(m.report().is_empty());
+    }
+
+    #[test]
     fn queue_edges_and_rewind() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let r = Resource::Row(12,1,7);
         assert!(a.acquire(r.clone(),SHARE,WAIT,"t").is_ok());

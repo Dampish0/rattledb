@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 mod gather;
 mod removal;
+mod renewal;
+pub(super) use renewal::Renewal;
 pub(super) use gather::settled;
 pub use gather::ROWS as COPY_ROWS;
 mod ready;
@@ -22,9 +24,20 @@ enum Fate {
     Move,
 }
 
-/// A change that foreign keys are checked for: the table, the new row's place
-/// and the old row.
-pub(super) type Edit = (u32,Option<Spot>,Option<Row>);
+/// A change that foreign keys are checked for.
+pub(super) struct Edit {
+    pub table: u32,
+    /// Where the new row is.
+    pub at: Option<Spot>,
+    pub old: Option<Row>,
+    /// Whether this transaction wrote the old row too, so that its key may
+    /// not have been checked even if it stays the same.
+    pub fresh: bool,
+}
+
+/// A row that a view shows: where it is stored, or else the row of a view
+/// below that INSTEAD OF triggers write.
+pub(super) type Viewed = (Option<Spot>,Row,Option<Row>);
 
 pub(super) struct Events {
     table: String,
@@ -155,14 +168,23 @@ impl Engine {
     pub(super) fn projected_events(&mut self, name: &QualifiedName, op: &'static str, cols: &[String], projection: Option<query::Plan>,
         reads: Vec<&Bound>, conflict: Option<&conflict::Conflict>)
         -> Result<Events,SqlError> {
-        let table = self.writable(name)?.clone();
+        let table = self.writable(name)?;
         let mut selected=BTreeSet::new();
         for b in reads { b.read_columns(table.columns.len(),&mut selected); }
         if let Some(p)=&projection {
             for t in &p.targets { t.bound.read_columns(table.columns.len(),&mut selected); }
         }
-        if let Some(c) = conflict { selected.extend(c.selected.iter().copied()); }
-        self.table_events(&table,op,cols,projection,self.relation_role(),selected)
+        if let Some(c) = conflict {
+            selected.extend(c.selected.iter().copied());
+            // The policies for the update are bound after the first trigger.
+            if !c.assignments.is_empty() && !self.lone(table)? && (c.asks() || self.protected(table)) { self.will_look()?; }
+        }
+        if table.view.is_some() {
+            let table = table.clone();
+            return self.table_events(&table,op,cols,projection,self.relation_role(),selected);
+        }
+        let e = self.queued(table,op,cols,projection,self.relation_role(),!selected.is_empty(),false)?;
+        self.begun(e)
     }
 
     /// The relation principal selects policies. Triggers and error detail
@@ -180,7 +202,20 @@ impl Engine {
 
     fn queue(&mut self, table:&Table, op:&'static str, cols:&[String],
         projection:Option<query::Plan>, who:u32, selected:BTreeSet<usize>, ri:bool) -> Result<Events,SqlError> {
-        let reads=!selected.is_empty();
+        let mut e = self.queued(table,op,cols,projection,who,!selected.is_empty(),ri)?;
+        if !e.instead && table.view.is_some() { e.route = Some(self.route(table.clone(),op,cols,selected)?); }
+        self.begun(e)
+    }
+
+    /// Whether a view is written through INSTEAD OF triggers alone, even when
+    /// session_replication_role keeps them from firing.
+    pub(super) fn instead_of(&self, view:u32, op:&str) -> bool {
+        self.objects.triggers.values().any(|(t,_)| t.instead && t.table_oid == view && t.enabled != b'D' && t.events.iter().any(|e| e == op))
+    }
+
+    /// What writing `table` needs, but for the way through a view.
+    fn queued(&self, table:&Table, op:&'static str, cols:&[String],
+        projection:Option<query::Plan>, who:u32, reads:bool, ri:bool) -> Result<Events,SqlError> {
         let (triggers,handed) = self.firing(table,op,cols)?;
         let foreign = self.checked_keys(table,op)?;
         let mut result = QueryResult::command(String::new());
@@ -193,26 +228,29 @@ impl Engine {
                 if reads { list.extend(self.row_filter_as(table,"select",false,who)?); }
                 Ok(list)
             };
-            let single=self.images.try_borrow().map_err(|_|no_transaction())?.single;
-            checks=if single { bind()? } else { self.between_writes(table,bind)? };
+            let lone=self.lone(table)?;
+            checks=if lone { bind()? } else { self.between_writes(table,bind)? };
+            if !lone && checks.iter().any(|f| f.can_call()) { self.will_look()?; }
+        }
+        if projection.as_ref().map_or(false,|p| p.targets.iter().chain(p.handed.iter().flat_map(|h| &h.targets)).any(|t| t.bound.can_call())) {
+            self.will_look()?;
         }
         let visible = if self.protected_as(table,who) { Visibility::default() } else { self.visibility(table,cols) };
-        // A view with INSTEAD OF triggers is written through them alone, even
-        // when session_replication_role keeps them from firing.
-        let instead = self.objects.triggers.values().any(|(t,_)| t.instead && t.table_oid == table.oid
-            && t.enabled != b'D' && t.events.iter().any(|e| e == op));
+        let instead = self.instead_of(table.oid,op);
         let key = table.key();
-        let route = if !instead && table.view.is_some() {
-            Some(self.route(table.clone(),op,cols,selected)?)
-        } else { None };
         let router = self.router(table)?.map(Arc::new);
         let keep = transition::kept(&triggers);
         let e = Events { named:table.oid, cols:cols.to_vec(), router, under:false, lens:None, handed, leaves:BTreeMap::new(),
-            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default(), bounds: Default::default() };
+            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route:None,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default(), bounds: Default::default() };
+        Ok(e)
+    }
+
+    /// All that the statement reads as it was before has been bound.
+    fn begun(&mut self, e:Events) -> Result<Events,SqlError> {
         self.take_images()?;
-        if self.images.get_mut().command != 0 { self.journal.watch(self.reaches(table.oid)?); }
+        if self.images.get_mut().command != 0 { self.journal.watch(self.reaches(e.named)?); }
         // The statements of one WITH fire these triggers once.
-        if self.changes.get_mut().begins(table.oid,op) { self.statement_triggers(op,&e.triggers,true,&e.captured)?; }
+        if self.changes.get_mut().begins(e.named,e.op) { self.statement_triggers(e.op,&e.triggers,true,&e.captured)?; }
         Ok(e)
     }
 
@@ -344,7 +382,7 @@ impl Engine {
         let argv = if t.args.is_empty() { Value::Null } else {
             let items = t.args.iter().map(|s| Some(Value::Text(s.clone()))).collect();
             let n = i32::try_from(t.args.len()).map_err(|_| SqlError::new("54000","too many trigger arguments".to_string()))?;
-            Value::Array(Type::Text,Box::new(types::Array::new(vec![(n,0)],items)?))
+            Value::Array(Type::Text,std::sync::Arc::new(types::Array::new(vec![(n,0)],items)?))
         };
         vars.push(Var::new("tg_argv",Type::Text.array(),argv));
         Ok(Some(vars))
@@ -352,11 +390,16 @@ impl Engine {
 }
 
 impl Events {
-    pub fn view_rows(&self, db: &Engine) -> Result<Vec<(Option<Spot>,Row)>,SqlError> {
+    pub fn view_rows(&self, db: &Engine) -> Result<Vec<Viewed>,SqlError> {
         if let Some(route) = &self.route { return route.rows(db); }
         let table=db.tables.get(&self.table).ok_or_else(no_transaction)?;
         let v=table.view.as_ref().ok_or_else(no_transaction)?;
-        Ok(db.expand(table.oid,v)?.execute(&Execution::new(db),&[])?.into_iter().map(|r| (None,r)).collect())
+        Ok(db.expand(table.oid,v)?.execute(&Execution::new(db),&[])?.into_iter().map(|r| (None,r,None)).collect())
+    }
+
+    /// The row to write next is this one of a view below. See [`Viewed`].
+    pub fn under(&mut self, row: Option<Row>) {
+        if let Some(route) = &mut self.route { route.under = row; }
     }
 
     /// See [`views::Route::merging`]. Nothing for a table.
@@ -449,7 +492,7 @@ impl Events {
             }
             let seen = if self.checks.is_empty() || self.lens.is_none() { None } else { Some(inherit::through(&self.lens,row.clone())) };
             for f in &self.checks {
-                if let Some(name) = f.refusal(db,seen.as_ref().unwrap_or(row))? {
+                if let Some(name) = db.as_before(|| f.refusal(db,seen.as_ref().unwrap_or(row)))? {
                     return Err(roles::denied(format!("new row violates row-level security policy {}for table \"{}\"",name,named.name)));
                 }
             }
@@ -487,6 +530,14 @@ impl Events {
         let (Some(router),Some(row)) = (&self.router,new) else { return Ok(true); };
         if !self.under { return router.admits(db,row); }
         router.keeps(db,db.tables.get(&self.table).ok_or_else(no_transaction)?.oid,row)
+    }
+
+    /// What RETURNING computes, each with the columns that the target of `width`
+    /// columns has there before those of the sources.
+    pub(super) fn returned(&self, width: usize) -> Vec<(usize,&Bound)> {
+        let Some(p) = &self.projection else { return Vec::new(); };
+        let ahead = if p.system_columns() == 0 { width } else { width.saturating_add(system_columns::COLUMNS.len()) };
+        p.targets.iter().map(|t| (ahead,&t.bound)).collect()
     }
 
     fn partitioned(&self) -> bool { !self.under && self.router.as_ref().map_or(false,|r| r.partitioned()) }
@@ -541,7 +592,7 @@ impl Events {
         let fate = leaf.store(db,None,&mut None,&mut new,source,&mut view)?;
         let at = leaf.at.map(|tid| (oid,tid));
         self.collect(oid,leaf);
-        if fate == Fate::Keep && self.foreign { self.edits.push((top,at,prior)); }
+        if fate == Fate::Keep && self.foreign { self.edits.push(Edit { table:top,at,old:prior,fresh:false }); }
         Ok(fate == Fate::Keep)
     }
 
@@ -608,7 +659,7 @@ impl Events {
 
     pub fn insert(&mut self, db: &mut Engine, row: Row, conflict: Option<&conflict::Conflict>,
         update: Option<&mut Events>, affected: &mut BTreeSet<Spot>) -> Result<(),SqlError> {
-        if self.instead {
+        if self.instead || self.route.as_ref().map_or(false,|r| r.base.instead) {
             self.write(db,None,None,Some(row))?;
         } else if let Some(route)=&mut self.route {
             let candidate=route.candidate(db,&row)?;
@@ -653,29 +704,29 @@ impl Events {
         }
         if self.before(db,&None,&mut candidate)? != Fate::Keep { return Ok(None); }
         // PostgreSQL's speculative insertion: wait for any in-progress
-        // inserter of a conflicting key (our key reservation queues behind
-        // it), then probe the latest committed state. A conflicting row is
-        // locked and re-checked; if it changed or vanished meanwhile, READ
-        // COMMITTED starts over and REPEATABLE READ fails with 40001.
+        // inserter of a key of an arbiter (our key reservation queues behind
+        // it), then probe the latest committed state. The arbiters go one by
+        // one, and the keys of the other unique indexes wait for `apply`: a
+        // row that is found is not inserted, so they don't matter to it. A
+        // conflicting row is locked and re-checked; if it changed or vanished
+        // meanwhile, READ COMMITTED starts over and REPEATABLE READ fails
+        // with 40001.
         while let Some(c) = conflict {
             let excluded = candidate.as_ref().ok_or_else(no_transaction)?;
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
             let oid = table.oid;
             let mark = db.tx()?.lock_mark();
-            let keyed = table.keyed(db,excluded)?;
-            let keys = c.keys(db,excluded)?;
-            {
+            let mut found = None;
+            for (index,key) in c.keys(db,excluded)? {
+                index.reserve(&*db.tx()?,&key)?;
+                db.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
                 let tx = db.tx()?;
-                table.reserve_keys(&tx,db,None,Some(&keyed))?;
+                found = match tx.constraint_view(oid)? {
+                    Some(latest) => index.row_of(&latest,&key)?,
+                    None => index.row_of(&*tx,&key)?,
+                };
+                if found.is_some() { break; }
             }
-            db.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
-            let found = {
-                let tx = db.tx()?;
-                match tx.constraint_view(oid)? {
-                    Some(latest) => c.find(&latest,&keys)?,
-                    None => c.find(&tx,&keys)?,
-                }
-            };
             let Some(id) = found else { break; };
             // Lock the row rather than its keys: a FOR UPDATE holder may
             // still delete it, and must not then wait for our reservation.
@@ -693,9 +744,15 @@ impl Events {
             // Found in a root newer than our refreshed snapshot (a
             // serialized writer moved it meanwhile): refresh and probe again.
             if !db.tx()?.knows_row(oid,id)? { continue; }
+            // An update of no key column lets others refer to the row.
+            let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+            let slot = |i: usize| view.map_or(Some(i),|(_,map)| map.get(i).copied().flatten());
+            let key_change = table.indexes.iter().any(|ix| ix.unique() && ix.eligible()
+                && c.assignments.iter().any(|(i,_)| slot(*i).map_or(true,|i| ix.keys.contains(&i))));
+            let mode = if key_change { locks::UPDATE } else { locks::NO_KEY };
             // Changed or deleted while we waited: probe again, as
             // PostgreSQL rechecks the arbiter after waiting on the holder.
-            let id = match db.tx()?.lock_row(oid,id,locks::UPDATE,locks::WAIT,&self.table)? {
+            let id = match db.tx()?.lock_row(oid,id,mode,locks::WAIT,&self.table)? {
                 Some((id,None)) => id,
                 _ => continue,
             };
@@ -706,24 +763,28 @@ impl Events {
                 for row in [&old,excluded] {
                     if let Some((projection,_))=view { input.extend(projection.image(db,row)?); } else { input.extend(row.iter().cloned()); }
                 }
-                let execution = Execution::new(db);
-                if let Some(f) = &c.filter {
-                    if !holds(&execution,f,&input,&[])? { return Ok(None); }
-                }
-                let table = db.trigger_table(self.named)?;
-                let using = db.row_filter_as(table,"update",false,u.who)?;
-                let select = if u.reads { db.row_filter_as(table,"select",false,u.who)? } else { None };
-                for f in using.iter().chain(select.iter()) {
-                    if let Some(name) = f.refusal(db,&old)? {
-                        return Err(roles::denied(format!("new row violates row-level security policy {}(USING expression) for table \"{}\"",name,table.name)));
+                let make = || -> Result<Option<Row>,SqlError> {
+                    let execution = Execution::new(db);
+                    if let Some(f) = &c.filter {
+                        if !holds(&execution,f,&input,&[])? { return Ok(None); }
                     }
-                }
-                let mut next = old.clone();
-                for (i,b) in &c.assignments {
-                    let slot=match view { Some((_,map))=>map.get(*i).copied().flatten().ok_or_else(no_transaction)?,None=>*i };
-                    *next.get_mut(slot).ok_or_else(no_transaction)? = eval(&execution,b,&input,&[])?;
-                }
-                let mut new = Some(next);
+                    let table = db.trigger_table(self.named)?;
+                    let using = db.row_filter_as(table,"update",false,u.who)?;
+                    let select = if u.reads { db.row_filter_as(table,"select",false,u.who)? } else { None };
+                    for f in using.iter().chain(select.iter()) {
+                        if let Some(name) = f.refusal(db,&old)? {
+                            return Err(roles::denied(format!("new row violates row-level security policy {}(USING expression) for table \"{}\"",name,table.name)));
+                        }
+                    }
+                    let mut next = old.clone();
+                    for (i,b) in &c.assignments {
+                        let slot=match view { Some((_,map))=>map.get(*i).copied().flatten().ok_or_else(no_transaction)?,None=>*i };
+                        *next.get_mut(slot).ok_or_else(no_transaction)? = eval(&execution,b,&input,&[])?;
+                    }
+                    Ok(Some(next))
+                };
+                let mut new = db.as_before(make)?;
+                if new.is_none() { return Ok(None); }
                 let old = Some(old);
                 match u.before(db,&old,&mut new)? {
                     Fate::Keep => {}
@@ -754,6 +815,7 @@ impl Events {
         // RETURNING may name system columns; a removed row's `xmin` is read first.
         let system = self.projection.as_ref().map_or(0,|p| p.system_columns());
         let mut removed = None;
+        let mut fresh = false;
         let live = if self.route.is_some() || self.instead { None } else {
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
             let before = old.as_ref().map(|row|table.keyed(db,row)).transpose()?;
@@ -763,7 +825,12 @@ impl Events {
             table.reserve_keys(tx,db,before.as_ref(),after.as_ref())?;
             let live = match (tid,&before,&after) {
                 (None,None,Some(row)) => Some(table.insert(tx,db,row,visible)?),
-                (Some(id),Some(prev),Some(row)) => Some(table.update(tx,db,id,prev,row,visible)?),
+                (Some(id),Some(prev),Some(row)) => {
+                    // Only a key that is NOT VALID has rows that were never checked.
+                    fresh = table.rules.iter().any(|r| !r.valid && matches!(r.test,constraints::Test::Foreign(_)))
+                        && tx.stamp(table.oid,id)? == tx.row_xid()?;
+                    Some(table.update(tx,db,id,prev,row,visible)?)
+                }
                 (Some(id),Some(prev),None) => {
                     if system != 0 { removed = Some(tx.stamp(table.oid,id)?); }
                     table.delete(tx,db,id,prev)?;
@@ -776,14 +843,14 @@ impl Events {
             db.note_write(oid,tid,live)?;
             live
         };
-        self.follow(db,(tid,live,removed),old,new,source,update)?;
+        self.follow(db,(tid,live,removed),fresh,old,new,source,update)?;
         Ok(live)
     }
 
     /// What follows from a written row: AFTER ROW triggers, transition
     /// tables, RETURNING and foreign keys. `at` is where the row was, where
-    /// it is and the stamp of a removed one.
-    fn follow(&mut self, db: &mut Engine, at: (Option<store::Tid>,Option<store::Tid>,Option<u32>), old: Option<Row>, new: Option<Row>,
+    /// it is and the stamp of a removed one. For `fresh` see [`Edit`].
+    fn follow(&mut self, db: &mut Engine, at: (Option<store::Tid>,Option<store::Tid>,Option<u32>), fresh: bool, old: Option<Row>, new: Option<Row>,
         source: &[Value], update: Option<&Events>) -> Result<(),SqlError> {
         let (tid,live,removed) = at;
         self.count = self.count.saturating_add(1);
@@ -821,12 +888,15 @@ impl Events {
                 }
             }
             input.extend(source.iter().cloned());
-            let mut row = Vec::new();
-            for target in &p.targets { row.push(eval(&Execution::sharing(db,self.memo.clone()),&target.bound,&input,&[])?); }
-            for list in &p.handed {
-                let given = std::mem::take(&mut row);
-                for target in &list.targets { row.push(eval(&Execution::sharing(db,self.memo.clone()),&target.bound,&given,&[])?); }
-            }
+            let row = db.as_before(|| {
+                let mut row = Vec::new();
+                for target in &p.targets { row.push(eval(&Execution::sharing(db,self.memo.clone()),&target.bound,&input,&[])?); }
+                for list in &p.handed {
+                    let given = std::mem::take(&mut row);
+                    for target in &list.targets { row.push(eval(&Execution::sharing(db,self.memo.clone()),&target.bound,&given,&[])?); }
+                }
+                Ok(row)
+            })?;
             let text = db.text_rows(self.result.columns.as_deref().unwrap_or_default(),std::slice::from_ref(&row));
             db.memory.add(crate::memory::row_bytes(&row).saturating_add(crate::memory::text_bytes(&text)))?;
             self.result.rows.extend(text);
@@ -834,7 +904,7 @@ impl Events {
         }
         if foreign {
             let oid = db.tables.get(&self.table).ok_or_else(no_transaction)?.oid;
-            self.edits.push((oid,live.map(|tid| (oid,tid)),old));
+            self.edits.push(Edit { table:oid,at:live.map(|tid| (oid,tid)),old,fresh });
         }
         Ok(())
     }

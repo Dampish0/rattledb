@@ -143,9 +143,15 @@ are written again for a generated or identity column, a default that calls a
 volatile function or any user-defined one, a column of a user-defined type
 with a default or of a domain, and a value of more than 2,000 bytes. DROP
 COLUMN always writes them again, and `atthasmissing` is false afterwards.
+Several threads write the rows of a table of about 1,000 rows or more if the
+expression has only built-in functions that may run in any order, `random()`,
+`random_normal()`, `gen_random_uuid()` and `uuid_generate_v4()` among them. After
+`setseed()`, and with `nextval`, user-defined functions or a domain, one thread
+goes through the rows in their order ([store](store.md)).
 VACUUM FULL and CLUSTER keep the value with the column, where PostgreSQL puts
 it into the rows.
-REINDEX and type changes allocate replacement tree OIDs.
+REINDEX allocates replacement tree OIDs. So does a type change for the indexes
+on the column, and in a table of less than about 1,000 rows for all.
 
 ### Assigning to a part of a column
 
@@ -193,10 +199,21 @@ conjuncts in the inference WHERE. An omitted target considers partial
 indexes only when the proposed tuple qualifies.
 
 Subqueries in RETURNING, ON CONFLICT DO UPDATE, MERGE actions and policy
-checks read the tables as they were when the statement began: the engine
-hides the statement's own writes from them. Functions follow their
-volatility, except that a STABLE function called in RETURNING sees the
-statement's rows, where PostgreSQL's doesn't.
+checks read the tables as they were when the statement began: they see
+neither the statement's own writes nor those of its triggers, to whatever
+table. The search for the rows to change does the same after a BEFORE
+STATEMENT trigger. Functions follow their volatility: a STABLE one reads what
+the statement began with, a VOLATILE one the newest rows.
+
+A transaction with a private write set keeps its view from before the first
+write for this; the serialized path and temporary tables use copies of the
+tables that are read. Differences from PostgreSQL that remain:
+
+- On the serialized path a STABLE function in RETURNING sees the statement's
+  rows, and so does the search for rows after a BEFORE STATEMENT trigger.
+- STABLE functions in CHECK constraints and defaults see the newest rows.
+- A sub-query with FOR UPDATE or FOR SHARE on a table that the statement
+  writes is refused there (0A000).
 
 The sub-queries and STABLE functions of a VALUES list are answered before the
 first row is written; an error among them comes at the turn of its row. So a
@@ -209,6 +226,30 @@ portals and PL/pgSQL INTO. UPDATE FROM and DELETE USING materialize the
 source using the SELECT join executor. Each target row uses the first
 match in execution order. Make the match unique for deterministic results.
 A bare star includes joined inputs. Use target_alias.* for only the target.
+
+### Many rows
+
+An UPDATE that changes no key, in a table of 64 rows or more, makes the new rows in
+several threads, by the rules for [parallel scans](parallel.md#when), locks them
+together and writes them as one block (`trigger/renewal.rs`). For a row that
+somebody else has, it waits, and computes that row anew from what it has become, as for a
+single row. The statement goes row by row if
+
+- it has RETURNING, a system column, a sub-query, a volatile or user-defined
+  function, or sets a part of an array;
+- the table is temporary, partitioned, inherited or behind a view, or it has a
+  row trigger, a row level security policy, a generated column, or a
+  column of a domain or a user-defined type;
+- a SET column is in an index or a foreign key, or an index of the table is
+  partial, over an expression or not a B-tree;
+- an unfinished statement around it, such as one that called a function with
+  this UPDATE, may still come to the table's rows;
+- the transaction is SERIALIZABLE or has added rows before, to any table.
+
+A join with FROM is made by the session's thread. `WHERE id IN (SELECT ...)`, where
+the sub-query reads nothing of the row around it, runs that query first in a table of
+1000 rows or more. It looks the values up in an index on `id` if they are at most an
+eighth as many as the table's rows. That holds for SELECT and DELETE, too.
 
 `COPY (INSERT ... RETURNING ...) TO` sends the rows that the statement
 returns, also for UPDATE, DELETE, MERGE and a WITH that contains one. The
@@ -236,7 +277,8 @@ and existing target rows locked, before any is written.
 The source drives a nested loop. An ON equality between the first key
 column of a plain index and a source column probes that index, unless a
 NOT MATCHED BY SOURCE clause needs every target row. There are no other
-join strategies, so EXPLAIN shows nested loops where PostgreSQL may hash.
+join strategies, so EXPLAIN shows a nested loop, with the `Index Cond` or
+`Join Filter`, where PostgreSQL may hash.
 
 MERGE runs beside other writers, in a
 [private write set](locks.md#what-runs-privately). A target row that a
@@ -261,7 +303,17 @@ tuple after BEFORE ROW triggers. CHECK expressions use the catalog's
 expression codec. Use scalar expressions without subqueries.
 ALTER TABLE supports ADD CONSTRAINT, NOT VALID, VALIDATE CONSTRAINT,
 DROP CONSTRAINT and ALTER COLUMN SET or DROP NOT NULL. NOT VALID skips
-the initial scan. Validation scans existing rows.
+the initial scan. SET NOT NULL, ADD CONSTRAINT and VALIDATE CONSTRAINT test
+all existing rows. For a table with 500 or more, the server first counts the
+rows that break the rule with a query over the packed columns, which
+[several threads](parallel.md) read, and for a foreign key with one join. The
+first broken row is looked for one by one, only if there is any. That way is
+also taken from the start for a CHECK that calls a function of a user or joins
+conditions of which one can fail (`a IS NULL OR 1 / a < 2`), for a foreign key
+to a partitioned table, and for one whose columns have types such as `float8`
+or an enum. Until a constraint is valid an UPDATE checks
+a foreign key only for rows whose key it changes and for rows that the same
+transaction wrote, so old rows without a parent can still be updated.
 
 Foreign keys require REFERENCES on the parent table or every referenced
 column, plus a primary key or a matching unique index. A column may have
@@ -326,7 +378,9 @@ SAVEPOINT records a store mark, settings and constraint state. The newest matchi
 wins. RELEASE removes that mark and all newer marks. ROLLBACK TO undoes
 newer work, restores settings, reloads catalog and index definitions and
 retains the target mark. Failed blocks with a savepoint retain the outer transaction
-so ROLLBACK TO can recover them. Existing compensation records cover
+so ROLLBACK TO can recover them. The error itself already undoes what was done
+since the last savepoint and gives up its locks, so nobody waits for them until
+the client answers. A block that has the store to itself keeps it. Existing compensation records cover
 heap, index, registry and catalog undo before the final commit.
 
 ## Exercising recovery and concurrency

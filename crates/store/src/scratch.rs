@@ -1,4 +1,5 @@
-//! The scratch file that holds what a snapshot image has no memory for.
+//! A scratch file that holds what a snapshot image has no memory for: one has
+//! the entries of leaves, another one packed columns.
 //!
 //! It has no name once it is open, so it ends with the process, and nothing
 //! in it is needed again: the image is built from the store at each start.

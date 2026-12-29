@@ -17,6 +17,7 @@ Share one pool per directory and one `Arc<Heap>` per live relation.
 | `pool.pin_read(rel, n)`, `pool.pin_write(rel, n)` | ReadGuard, WriteGuard |
 | `guard.page()`, `write_guard.page_mut()` | &Page, &mut Page |
 | `pool.warm(rel, n)` | () |
+| `pool.unlogged(rel, n)` | Option<Box<Page>> |
 | `pool.flush_all()`, `pool.sync_files(&chosen)`, `pool.discard_relation(rel)` | () |
 
 `rel` and `n` are u32. Opening creates missing directories and takes the
@@ -26,6 +27,12 @@ Extend reserves one block and returns its number. The file grows in 1 MiB
 steps. Open recovers the logical end by skipping trailing all-zero blocks.
 An unwritten reservation can disappear on restart. A written zero page has
 a checksum, so it remains distinguishable from unused allocation.
+
+Each open file has one handle for writes and syncs. The first read opens another,
+and reads beside that one take up to 128 more that all files share, so a write
+never waits for reads of the same file. At most 256 files have a handle for reading, and no more
+than an eighth of the files that the process may have open (`ulimit -n`);
+without one, or when the system gives no more, reads use the one for writes.
 
 Use `pool.files()` for file management. Use direct page I/O only with the
 cache offline. Under exclusive DDL access, retire the heap, call
@@ -85,6 +92,10 @@ go to `log.added` up to 512 at a time, which makes each with
 (`files.extend_by`), and `pool.put_new` takes a finished page without reading
 the file.
 
+`heap.renew_run(page, rows, log)` gives many rows of one page new bytes, or takes
+them out, and logs either one record for each or one image, whichever is
+shorter. `heap.crowded` says before that which rows have to leave the page.
+
 ## Pages before the gate
 
 One commit at a time changes pages, and all others wait behind it. So a
@@ -94,22 +105,52 @@ during it. At most an eighth of the frames load pages at a time, and one
 commit loads at most a sixteenth of them, so the installer always finds a
 frame. A failure is ignored: the installer meets it again.
 
+The first change of a page after a checkpoint has to log all 8 KB of it, and
+the checksum of that takes longer than everything else that a short commit does
+to the page. So `warm` also makes these records, up to 32 for one transaction:
+`pool.unlogged` copies a page of rows if its next change will need that, and if
+nobody uses it at the moment. The installer calls `Heap::edit` with an
+`EditLog`, whose `image` appends such a record if the page's LSN is still the
+one it was copied at, that is if nobody has changed the page since. Then the
+change itself follows as a small record. Otherwise the record is thrown away. If
+the page still has to be logged whole, that happens as described
+[below](#checkpoints-and-recovery).
+
+Mostly neither is needed. `pool.unready` picks the pages that need one of
+them, as a rule without the lock on the pool: for every fourth frame there is a
+hint of 16 bytes that names a page in memory and the LSN it was logged up to.
+Pages share hints, so a page without one is looked up under the lock. If a hint is
+wrong, the installer loads the page or logs it whole itself.
+
 ## Free space
 
 Each `Heap` keeps the room of its pages in memory, as a tree of maxima: an
 insert takes the last page used, else the last page of the file, else the
 lowest page with enough room. Edits keep it current. Nothing is stored, so
-after a restart it is learned again: an insert that finds no room reads up to
-64 pages that were not looked at yet before it extends the file, and
-`heap.survey(check)` reads them all. A page whose room came back by a rollback
-is found by the next survey or restart.
+after a restart it is learned again. In a file of up to 64 pages, an insert that
+finds no room looks at them before it extends the file. In a larger one all
+writers would wait for the disk behind it, so it extends the file and asks for a
+survey in the background (`pool.wanted_survey`). Until that is through, the file
+may grow though older pages have room. `heap.survey_run` reads the next 64 pages
+past the pool and without a lock, and fills in only what no edit has noted, which
+is newer than the file. A wrong hint costs a look: the insert checks the page. A
+damaged page counts as full, and a read that fails ends the survey. The server
+has one thread for this, which takes one file at a time and rests seven times as
+long as it reads. VACUUM looks at all pages itself (`heap.survey`).
+
+A new row takes the lowest slot without one, and what a page has room for
+depends on all of its rows. While each slot of the page that got the last row
+has one, the heap keeps their number and that room (`Tip`), so the next insert
+needn't go over them. That holds as long as the page has the same LSN.
 
 ## Checkpoints and recovery
 
 Set `pool.set_redo_lsn(checkpoint_lsn)` at startup and at checkpoint start
 under the engine writer lock. The initial horizon is zero. When the old
 page LSN is at or below it, the heap logs one FullImage of the finished
-page in place of its deltas. This includes first use of a zero block.
+page in place of its deltas, or, with a record made
+[beforehand](#pages-before-the-gate), the page as it was and then the deltas.
+This includes first use of a zero block.
 The image's own LSN and checksum are superseded by redo and write-out.
 
 `pool.dirty_pages() -> Vec<((u32, u32), u64)>` reports the latest published
@@ -124,7 +165,9 @@ Concurrent edits can redirty a visited page. Dropping the pool does no I/O.
 For offline redo, extend through the target block as needed. Decode exactly
 one payload with `PageOp::decode(&[u8])`. Apply records in LSN order with
 `storage::apply(&mut Page, &PageOp, lsn)`. It skips equal or older LSNs.
-A checksum or layout failure on read gives XX001. For a torn page, start
+A checksum or layout failure on read gives XX001. So does a page that is newer
+than the log was when the server started, unless this server has written it
+since ([a log that lost its end](wal.md#a-log-that-lost-its-end)). For a torn page, start
 from zeros and a covering FullImage, ignoring the damaged page's LSN.
 Without a covering image, report corruption. Write the repaired page
 through DataFiles. Raw write guards require the same WAL discipline.
@@ -154,9 +197,20 @@ give 8192 minus the 8-byte-aligned sum of 24 and 4. We match its
 This is the limit of one tuple. A table row may be longer: the store splits it
 into [several tuples](store.md). Only the system heap's rows meet the limit.
 
+An edit is logged before the page changes, so a failed append leaves the page as
+it was. A row that is deleted, replaced by one that isn't longer, or put where
+there is room for it is then changed in the pinned page itself. Other edits
+prepare a copy, which takes the page's place.
+
 Both guard types pin exclusively. A mutable borrow marks a frame dirty.
 A guard owns the frame's box until drop. CLOCK skips empty frame slots
 whose boxes are checked out. A miss with no victim gives 53000. During
 replacement, both page names point to the reserved frame so contenders
 wait on a condition variable while I/O runs outside the table mutex.
 Release pins before repinning the same page or calling flush_all.
+
+A frame gets its memory with its first page and keeps it: a page that is read
+or handed over is copied into it. The memory comes for 16 frames at first, then
+for as many again as have some, up to 2,048 at a time. One by one, the frames
+would lie between the rows of the load that fills them, and what the load frees
+around them could not go back to the system.

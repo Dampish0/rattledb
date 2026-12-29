@@ -232,10 +232,12 @@ impl Moment {
             "Y" => zeros(years(self.y)%10,0),
             "IYYY" | "IYY" | "IY" | "I" => {
                 let y = years(iso_date(self.y,self.m,self.d).0);
+                // As in PostgreSQL the calendar's year makes the room for a sign.
+                let sign = years(self.y);
                 match f.key {
-                    "IYYY" => self.number(f,y,4,y),
-                    "IYY" => self.number(f,y%1000,3,y),
-                    "IY" => self.number(f,y%100,2,y),
+                    "IYYY" => self.number(f,y,4,sign),
+                    "IYY" => self.number(f,y%1000,3,sign),
+                    "IY" => self.number(f,y%100,2,sign),
                     _ => zeros(y%10,0),
                 }
             }

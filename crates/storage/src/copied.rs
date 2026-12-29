@@ -5,13 +5,15 @@
 //! reading it from the system's memory.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use types::SqlError;
-use crate::{internal, ops, page, BufferPool, Page, PAGE_SIZE};
+use crate::{internal, BufferPool, DataFiles, Page, PAGE_SIZE};
 
 /// Fewer pages than this go through the pool one by one.
 const FEW: u32 = 8;
 
 pub struct Copied {
+    files: Arc<DataFiles>,
     rel: u32,
     first: u32,
     /// From the file, one after the other. Not checked yet.
@@ -27,7 +29,8 @@ impl Copied {
     }
 
     /// Visit the pages in order. With `check`, one from the file has to have
-    /// its checksum and a valid layout, as if the pool had read it.
+    /// its checksum and a valid layout and to be no newer than the log, as if
+    /// the pool had read it.
     pub fn each<F>(&self, check: bool, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(u32, &Page) -> Result<(), SqlError> {
         let mut p = Box::new([0; PAGE_SIZE]);
@@ -37,9 +40,7 @@ impl Copied {
                 Some(held) => visit(n, held)?,
                 None => {
                     p.copy_from_slice(bytes);
-                    if check && (!page::checksum_ok(&p) || ops::validate(&p).is_err()) {
-                        return Err(SqlError::new("XX001", format!("invalid page in block {} of relation base/{}", n, self.rel)));
-                    }
+                    if check { self.files.check(self.rel, n, &p)?; }
                     visit(n, &p)?;
                 }
             }
@@ -59,21 +60,20 @@ impl BufferPool {
         if count < FEW {
             for n in first..end { held.insert(n, Box::new(*self.pin_read(rel, n)?.page()?)); }
             let bytes = vec![0; PAGE_SIZE.saturating_mul(held.len())];
-            return Ok(Copied { rel, first, bytes, held });
+            return Ok(Copied { files: self.files().clone(), rel, first, bytes, held });
         }
         // Before the file is read: a page stays listed until it is written.
         let present = self.present(rel, first, end);
         let bytes = self.files().read_run(rel, first, count)?;
         for n in present { held.insert(n, Box::new(*self.pin_read(rel, n)?.page()?)); }
-        Ok(Copied { rel, first, bytes, held })
+        Ok(Copied { files: self.files().clone(), rel, first, bytes, held })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use crate::{heap_page, DataFiles, WalFlush};
+    use crate::{heap_page, page, WalFlush};
 
     struct NoWal;
     impl WalFlush for NoWal {
@@ -84,7 +84,8 @@ mod tests {
     /// unless it is only looked at.
     #[test]
     fn newest_pages_in_order() {
-        let files = Arc::new(DataFiles::open(&crate::scratch("copied")).unwrap());
+        let root = crate::scratch("copied");
+        let files = Arc::new(DataFiles::open(&root).unwrap());
         files.create(9).unwrap();
         let pool = BufferPool::new(files.clone(), 4, Arc::new(NoWal)).unwrap();
         for n in 0..12u32 {
@@ -111,5 +112,22 @@ mod tests {
         if let Some(b) = copy.bytes.get_mut(3 * PAGE_SIZE + PAGE_SIZE - 1) { *b ^= 1; }
         assert!(!rows(&copy).1);
         assert!(copy.each(false, |_, _| Ok(())).is_ok());
+        // Pages that are newer than the log, for a server that has only found them.
+        drop(copy);
+        drop(pool);
+        for n in 0..12u32 {
+            let mut p = *files.read_page(9, n).unwrap();
+            page::set_lsn(&mut p, u64::from(n) + 1);
+            files.write_page(9, n, &p).unwrap();
+        }
+        drop(files);
+        let files = Arc::new(DataFiles::open(&root).unwrap());
+        files.open_relation(9).unwrap();
+        files.log_ended(11);
+        let pool = BufferPool::new(files.clone(), 4, Arc::new(NoWal)).unwrap();
+        assert!(rows(&pool.copied(9, 0, 11).unwrap()).1);
+        let copy = pool.copied(9, 0, 12).unwrap();
+        assert!(rows(&copy).0.len() == 11 && copy.each(true, |_, _| Ok(())).err().map_or(false, |e| e.hint.is_some()));
+        assert!(copy.each(false, |_, _| Ok(())).is_ok() && pool.copied(9, 11, 1).is_err());
     }
 }

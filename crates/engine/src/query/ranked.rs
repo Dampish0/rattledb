@@ -12,7 +12,7 @@ use super::*;
 use super::sink::Sink;
 use bind::CmpOp;
 use by_column::{Arrays, Input, Names, Test};
-use columns::{Column, Data, Seed};
+use columns::{Bits, Column, Data, Part, Seed};
 use window::Rank;
 
 /// How deeply an expression may nest.
@@ -142,7 +142,7 @@ impl Codes {
 struct Read {
     codes: Vec<Codes>,
     rows: Vec<(u32,u32)>,
-    batches: Vec<Vec<Arc<Column>>>,
+    batches: Vec<Vec<Part>>,
     /// What it has counted as held.
     bytes: usize,
     seen: i64,
@@ -193,15 +193,16 @@ impl<'s> Ranked<'s> {
         let db = engine.engine;
         let (learned,seed) = (RefCell::default(),Seed::new());
         let mut told = true;
-        let all = db.tx()?.batches(self.table.oid,|batch| {
+        let all = db.tx()?.batches(self.table.oid,self.arrays.wanted(),|batch| {
             db.check_cancel()?;
             let from = self.arrays.load(batch,&learned)?;
-            let mut keep = vec![true; from.rows];
-            read.seen = read.seen.saturating_add(i64::try_from(keep.len()).unwrap_or(i64::MAX));
-            told = by_column::every(&self.tests,engine,&from,&mut keep);
+            let mut bits = Bits::all(from.rows);
+            read.seen = read.seen.saturating_add(i64::try_from(from.rows).unwrap_or(i64::MAX));
+            told = by_column::every(&self.tests,engine,&from,&mut bits);
             if !told { return Ok(false); }
-            let count = keep.iter().filter(|k| **k).count();
+            let count = bits.count();
             if count == 0 { return Ok(true); }
+            let keep = bits.list();
             let mut bytes = count.saturating_mul(self.keys.len().saturating_mul(8).saturating_add(8 + 16));
             for (k,codes) in self.keys.iter().zip(read.codes.iter_mut()) {
                 let had = codes.names.size();
@@ -211,7 +212,7 @@ impl<'s> Ranked<'s> {
             }
             let mut made = Vec::with_capacity(self.wanted.len());
             for n in &self.wanted {
-                let Some(c) = from.get(*n) else { told = false; return Ok(false); };
+                let Some(c) = from.part(*n) else { told = false; return Ok(false); };
                 bytes = bytes.saturating_add(c.weight());
                 made.push(c.clone());
             }

@@ -4,13 +4,22 @@ use super::*;
 use transport::*;
 
 /// A part grows to at least this size, or to the end of its last transaction.
-const PART: u64 = 16 * 1024 * 1024;
+pub const PART: u64 = 16 * 1024 * 1024;
 /// Length, checksum, kind, flags and transaction of a log record, and the
 /// position of its predecessor.
 const HEADER: usize = 26;
 
+/// So much of what was read to find the end of a range is kept for sending it.
+const KEPT: usize = 2 * PART as usize;
+
 /// The log from one position on, read forwards.
-struct Log<'a> { dir: &'a str, from: u64, bytes: Vec<u8> }
+struct Log<'a> {
+    dir: &'a str,
+    from: u64,
+    bytes: Vec<u8>,
+    /// The first bytes, once `bytes` no longer has them.
+    first: Vec<u8>,
+}
 
 impl Log<'_> {
     /// `n` bytes at `at`, which must not lie before the previous call's.
@@ -18,11 +27,14 @@ impl Log<'_> {
         let place = |from: u64| usize::try_from(at.saturating_sub(from)).map_err(|_| bad());
         let mut start = place(self.from)?;
         if at < self.from || self.bytes.len() < start.saturating_add(n) {
-            self.from = at;
-            self.bytes.clear();
-            start = 0;
-            while self.bytes.len() < n {
-                let pos = at.checked_add(self.bytes.len() as u64).ok_or_else(bad)?;
+            if self.bytes.len() >= KEPT || start > self.bytes.len() {
+                let old = std::mem::take(&mut self.bytes);
+                if self.first.is_empty() { self.first = old; }
+                self.from = at;
+                start = 0;
+            }
+            while self.bytes.len() < start.saturating_add(n) {
+                let pos = self.from.checked_add(self.bytes.len() as u64).ok_or_else(bad)?;
                 let len = chunk(pos, end);
                 if len == 0 { return Err(bad()); }
                 let mut f = File::open(segment(self.dir, pos)).map_err(|_| removed(pos))?;
@@ -37,12 +49,16 @@ impl Log<'_> {
 }
 
 /// The end of the range to send from `at`: `end`, or an earlier position
-/// between two transactions if that is far away.
-pub fn cut(dir: &str, at: u64, end: u64) -> Result<u64, SqlError> { split(dir, at, end, PART) }
+/// between two transactions if that is far away. With it comes the log from
+/// `at` on as far as it had to be read and fits in memory.
+pub fn cut(dir: &str, at: u64, end: u64) -> Result<(u64, Vec<u8>), SqlError> {
+    let mut log = Log { dir, from: at, bytes: Vec::new(), first: Vec::new() };
+    let end = split(&mut log, at, end, PART)?;
+    Ok((end, if log.first.is_empty() { log.bytes } else { log.first }))
+}
 
-fn split(dir: &str, at: u64, end: u64, part: u64) -> Result<u64, SqlError> {
+fn split(log: &mut Log<'_>, at: u64, end: u64, part: u64) -> Result<u64, SqlError> {
     if end.saturating_sub(at) <= part { return Ok(end); }
-    let mut log = Log { dir, from: at, bytes: Vec::new() };
     let mut pos = at;
     // Transactions follow one another in the log, so one is open at most.
     let mut open = false;
@@ -89,14 +105,24 @@ mod tests {
         }
         fs::write(&segment(&dir, 0), &log).unwrap();
         let end = log.len() as u64;
+        let split = |from: u64, end: u64, part: u64| super::split(&mut Log { dir: &dir, from, bytes: Vec::new(), first: Vec::new() }, from, end, part);
         let at = |i: usize| ends.get(i).copied().unwrap();
-        assert!(split(&dir, 0, end, end).unwrap() == end);
-        assert!(split(&dir, 0, end, 10).unwrap() == at(1));
-        assert!(split(&dir, at(1), end, 10).unwrap() == at(2));
-        assert!(split(&dir, at(2), end, 10).unwrap() == at(5));
-        assert!(split(&dir, at(5), end, 10).unwrap() == at(7));
-        assert!(split(&dir, 0, end, 100030).unwrap() == at(2));
+        assert!(split(0, end, end).unwrap() == end);
+        assert!(split(0, end, 10).unwrap() == at(1));
+        assert!(split(at(1), end, 10).unwrap() == at(2));
+        assert!(split(at(2), end, 10).unwrap() == at(5));
+        assert!(split(at(5), end, 10).unwrap() == at(7));
+        assert!(split(0, end, 100030).unwrap() == at(2));
+        // What was read on the way is the log itself.
+        let mut ahead = Log { dir: &dir, from: 0, bytes: Vec::new(), first: Vec::new() };
+        assert!(super::split(&mut ahead, 0, end, 100030).unwrap() == at(2));
+        // The long record was skipped, so only what lies before that is kept.
+        assert!(!ahead.first.is_empty() && log.starts_with(&ahead.first));
+        let mut ahead = Log { dir: &dir, from: at(2), bytes: Vec::new(), first: Vec::new() };
+        assert!(super::split(&mut ahead, at(2), end, 70040).unwrap() == at(5));
+        let rest = log.get(at(2) as usize..).unwrap();
+        assert!(rest.starts_with(if ahead.first.is_empty() { &ahead.bytes } else { &ahead.first }));
         // A record that goes past the end.
-        assert!(split(&dir, 0, 50000, 10).is_err());
+        assert!(split(0, 50000, 10).is_err());
     }
 }

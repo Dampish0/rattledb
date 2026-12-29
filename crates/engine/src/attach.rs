@@ -100,7 +100,7 @@ impl Engine {
             child.rules.push(Rule { oid,name:name.clone(),valid:false,alone:false,test:rule.test.clone() });
             child.rules.sort_by(|a,b| a.name.cmp(&b.name));
             child.rename_stored(&parent.name,&child.name.clone(),true);
-            if rule.valid { self.validate_rule(child,&name)?; }
+            if rule.valid { self.validate_rule(child,&name,false)?; }
         }
         for x in &parent.indexes { self.adopt(parent,x,child)?; }
         Ok(())
@@ -609,7 +609,7 @@ impl Engine {
         for mut child in self.partitions(parent).into_iter().cloned().collect::<Vec<_>>() {
             let c = child.columns.get(slot).ok_or_else(no_transaction)?;
             if !c.not_null {
-                if child.scan(&*self.tx()?,self.cancel.as_deref())?.iter().any(|(_,row)| row.get(slot).map_or(true,Value::is_null)) {
+                if !self.all_filled(&child,slot)? && child.scan(&*self.tx()?,self.cancel.as_deref())?.iter().any(|(_,row)| row.get(slot).map_or(true,Value::is_null)) {
                     return Err(self.contains_null(&child,&c.name));
                 }
                 child.columns.get_mut(slot).ok_or_else(no_transaction)?.not_null = true;

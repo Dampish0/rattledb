@@ -1,0 +1,17 @@
+create table late_error (i int, j int, t text);
+insert into late_error select n, n % 7, 'w' || n % 3 from generate_series(1, 3000) n;
+insert into late_error values (2147483647, 1, 'w1'), (0, 2, 'x');
+select count(*) from late_error where 100 / i > 1 and j = 6;
+select count(*) from late_error where j = 6 and 100 / i > 1;
+select count(*) from late_error where j between 1 and 6 and i + 1 > 5 and t = 'nothing';
+select t, count(*) from late_error where t like 'w%' and i + 1 > 5 and j = 5 group by t order by t;
+select i from late_error where i + 1 > 5 and j = 5 order by i limit 3;
+select i from late_error where j = 5 and i + 1 > 5 order by i limit 3;
+select i, j from late_error where i + 1 > 5 and j = 9;
+select count(*) from late_error where (100 / i > 1 or j = 3) and j = 4;
+select count(*) from late_error where (j = 2 or 100 / i > 1) and j = 4;
+select count(*) from late_error where case when i = 0 then false else 100 / i > 1 end and j = 4;
+select count(*) from late_error where t::text || 'a' <> 'xa' and substr(t, 2)::int > 1 and j = 2;
+select count(*) from late_error where substr(t, 2)::int > 1 and t <> 'x';
+select count(*) from late_error where t <> 'x' and substr(t, 2)::int > 1;
+drop table late_error;

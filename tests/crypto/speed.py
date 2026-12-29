@@ -65,7 +65,7 @@ def references():
 
 
 if __name__ == "__main__":
-    result = subprocess.check_output(["bazel-bin/tests/crypto/probe.verdict", "bench"], text=True)
+    result = subprocess.check_output(["bazel-bin/tests/crypto/probe", "bench"], text=True)
     print(result, flush=True)
     refs = references()
     print("operation bytes rattleDB/s reference/s reference/rattleDB")

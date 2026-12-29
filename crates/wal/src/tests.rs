@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan::Scan;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -132,6 +133,50 @@ fn pages_encoded_beforehand() {
     ok(wal.flush_to(ok(wal.end_lsn())));
     let mut reader = ok(Reader::with_segment_size(&dir, 0, 16384));
     for pair in expected { assert!(ok(reader.next_record()) == Some(pair)); }
+    assert!(ok(reader.next_record()).is_none());
+}
+
+/// A page that gets its number later is the same record as with it from the start.
+#[test]
+fn pages_numbered_later() {
+    let image: Vec<u8> = (0..8192u32).map(|n| (n % 251) as u8).collect();
+    let mut frame = ok(PageFrame::new(7, 0, &[2], &image));
+    for n in [0u32, 1, 5, 4095, 65_536, 0x8000_0001, u32::MAX, 3] {
+        ok(frame.renumber(n));
+        assert!(frame.bytes() == ok(PageFrame::new(7, n, &[2], &image)).bytes());
+    }
+    // One of another length has no table for it.
+    let mut short = ok(PageFrame::new(7, 9, &[2], &image[..100]));
+    ok(short.renumber(77));
+    assert!(short.bytes() == ok(PageFrame::new(7, 77, &[2], &image[..100])).bytes());
+}
+
+/// With a thread that syncs the log behind a load, everything still gets to
+/// the disk, and what counts as flushed is never ahead of what is written.
+#[test]
+fn a_thread_syncs_behind_a_load() {
+    let dir = scratch("followed");
+    let size = 32 * 1024 * 1024;
+    let wal = std::sync::Arc::new(ok(Wal::with_segment_size(&dir, size)));
+    let behind = wal.clone();
+    std::thread::spawn(move || loop { if behind.follow().is_err() { return; } });
+    let mut last = 0;
+    let mut ends = Vec::new();
+    for i in 0..100 {
+        last = ok(wal.append(&logical(1, last, (1 << 20) + i)));
+        ends.push(last);
+        assert!(ok(wal.flushed_lsn()) <= last);
+    }
+    // Nobody asked for a sync, but it comes.
+    for _ in 0..6000 {
+        if last - ok(wal.flushed_lsn()) < 24 << 20 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(last - ok(wal.flushed_lsn()) < 24 << 20);
+    ok(wal.flush_to(last));
+    assert!(ok(wal.flushed_lsn()) == last);
+    let mut reader = ok(Reader::with_segment_size(&dir, 0, size));
+    for end in ends { assert!(ok(reader.next_record()).map(|r| r.0) == Some(end)); }
     assert!(ok(reader.next_record()).is_none());
 }
 
@@ -356,7 +401,7 @@ struct Mock {
 }
 
 impl RecoveryHandler for Mock {
-    fn redo(&mut self, lsn: Lsn, _: &Record) -> Result<(), SqlError> {
+    fn redo(&mut self, lsn: Lsn, _: &View<'_>) -> Result<(), SqlError> {
         self.events.push((true, lsn));
         if !self.live.contains(&lsn) {
             self.live.push(lsn);
@@ -446,10 +491,196 @@ fn interrupted_undo() {
     assert!(handler.live.is_empty());
 }
 
+/// A handler that gives up after so many inverses.
+struct Tired { left: usize, redone: Vec<Lsn>, undone: Vec<Lsn> }
+
+impl RecoveryHandler for Tired {
+    fn redo(&mut self, lsn: Lsn, view: &View<'_>) -> Result<(), SqlError> {
+        assert!(!matches!(&view.body, Body::Other(_)));
+        self.redone.push(lsn);
+        Ok(())
+    }
+
+    fn undo(&mut self, lsn: Lsn, record: &Record) -> Result<(), SqlError> {
+        assert!(matches!(&record.kind, Kind::Logical { .. }) && record.xid == 3);
+        self.left = self.left.checked_sub(1).ok_or_else(|| invalid("interrupted undo"))?;
+        self.undone.push(lsn);
+        Ok(())
+    }
+}
+
+/// Redo runs along with analysis, over segments that records cross. It has to
+/// find the same end and last commit as a scan of its own, give each record to
+/// the handler once, and take back a long loser over several kills.
+#[test]
+fn one_pass_over_many_segments() {
+    let dir = scratch("one_pass");
+    let size = 4096;
+    let wal = ok(Wal::with_segment_size(&dir, size));
+    let old = ok(wal.append(&page(1, 0)));
+    ok(wal.append(&Record::new(1, old, Kind::CommitAt(100))));
+    let redo_lsn = ok(wal.end_lsn());
+    // Before the checkpoint's record, but redo needs them. The page change is
+    // in its file already.
+    let first = ok(wal.append(&logical(3, 0, 5000)));
+    ok(wal.append(&page(0, 0)));
+    ok(wal.flush_to(ok(wal.end_lsn())));
+    ok(checkpoint(&wal, ok(wal.end_lsn()), Kind::Checkpoint {
+        redo_lsn, dirty_pages: vec![], active_xids: vec![(3, first)], next_xid: 4, next_rel: 8,
+    }));
+    let mut chain = vec![first];
+    for i in 0..2500 {
+        let last = chain.last().copied().unwrap_or(0);
+        chain.push(ok(wal.append(&logical(3, last, if i % 500 == 7 { 9000 } else { i % 90 }))));
+    }
+    let other = ok(wal.append(&page(4, 0)));
+    ok(wal.append(&Record::new(4, other, Kind::CommitAt(777))));
+    let end = ok(wal.end_lsn());
+    ok(wal.flush_to(end));
+    // The start of a record that never became whole.
+    ok(wal.append(&logical(5, 0, 3000)));
+    ok(wal.flush_to(ok(wal.end_lsn())));
+    drop(wal);
+    let base = end - end % size;
+    let mut file = ok(OpenOptions::new().write(true).open(segment::path(&dir, base)));
+    ok(file.seek(SeekFrom::Start(end - base + 30)));
+    ok(file.write_all(&[1; 5]));
+    drop(file);
+
+    let mut redone = chain.clone();
+    redone.push(other);
+    let mut undone = Vec::new();
+    let mut clrs = 0;
+    for left in [0, 1, 1500, 5000] {
+        let mut handler = Tired { left, redone: Vec::new(), undone: Vec::new() };
+        let result = recover_and_open(&dir, size, &mut handler);
+        assert!(handler.redone == redone);
+        // What was logged as undone is only repeated, in the same order.
+        let repeated = handler.undone.len().min(clrs);
+        let expected: Vec<Lsn> = chain.iter().rev().copied().collect();
+        assert!(expected.starts_with(&handler.undone));
+        if let Ok((report, wal)) = result {
+            assert!(left == 5000 && report.replayed_clrs as usize == clrs && repeated == clrs);
+            assert!(report.undone as usize == chain.len() - clrs && report.dirty_pages == 1);
+            assert!(report.committed == 1 && report.in_flight == 1 && report.next_xid == 5);
+            assert!(ok(wal.last_commit()) == Some(777) && ok(wal.end_lsn()) == report.end_lsn);
+            // The writer goes on where recovery ended.
+            let next = ok(wal.append(&Record::new(6, 0, Kind::CommitAt(888))));
+            ok(wal.flush_to(next));
+            drop(wal);
+            let wal = ok(Wal::with_segment_size(&dir, size));
+            assert!(ok(wal.end_lsn()) == next && ok(wal.last_commit()) == Some(888));
+        } else {
+            assert!(left != 5000);
+        }
+        undone = handler.undone;
+        // A group is logged as a whole before the first of it is applied.
+        let mut reader = ok(Reader::with_segment_size(&dir, end, size));
+        clrs = 0;
+        while let Some((_, record)) = ok(reader.next_record()) {
+            if matches!(&record.kind, Kind::Compensation { .. }) { clrs += 1; }
+        }
+    }
+    assert!(undone.len() == chain.len());
+}
+
+/// The ends of the records from `from` on, and the error or the end after them.
+fn walk(dir: &str, from: Lsn, size: u64, until: Lsn, threads: Option<usize>) -> (Vec<(Lsn, u64)>, Option<SqlError>, Lsn) {
+    let mut seen = Vec::new();
+    let Some(threads) = threads else {
+        let mut reader = ok(Reader::with_segment_size(dir, from, size));
+        loop {
+            match reader.next_view() {
+                Ok(Some((end, view))) => seen.push((end, view.xid)),
+                Ok(None) => return (seen, None, reader.position()),
+                Err(e) => return (seen, Some(e), reader.position()),
+            }
+        }
+    };
+    let mut scan = ok(Scan::with(dir, from, size, until, threads, 0));
+    loop {
+        match scan.next_view() {
+            Ok(Some((end, view))) => seen.push((end, view.xid)),
+            Ok(None) => return (seen, None, scan.position()),
+            Err(e) => return (seen, Some(e), scan.position()),
+        }
+    }
+}
+
+/// `Scan` finds the same records as `Reader`, the same end behind damage, and
+/// the same error, with and without threads.
+#[test]
+fn scan_like_a_reader() {
+    let dir = scratch("scan");
+    let size = 512 * 1024;
+    let wal = ok(Wal::with_segment_size(&dir, size));
+    let mut middle = 0;
+    for i in 0..12000u64 {
+        // One is longer than what is read at first.
+        let len = if i == 20 { 300_000 } else { (i * i % 700) as usize };
+        let end = ok(wal.append(&logical(i + 1, 0, len)));
+        if i == 8000 { middle = end; }
+    }
+    let end = ok(wal.end_lsn());
+    ok(wal.flush_to(end));
+    drop(wal);
+    let compare = |from: Lsn, some: usize| {
+        let expected = walk(&dir, from, size, Lsn::MAX, None);
+        assert!(expected.0.len() == some);
+        for threads in [0, 1, 2, 5] { assert!(walk(&dir, from, size, Lsn::MAX, Some(threads)) == expected); }
+        expected
+    };
+    assert!(compare(0, 12000).2 == end);
+    compare(middle, 3999);
+    // Up to a place, which is a boundary or not.
+    for threads in [0, 2] {
+        for until in [middle, middle - 1] {
+            let (seen, error, _) = walk(&dir, 0, size, until, Some(threads));
+            assert!(error.is_none() && seen.len() >= 8001 && seen.contains(&(middle, 8001)));
+        }
+    }
+    // A later segment that is too long: an error, but only after the records before.
+    let last = segment::path(&dir, end - end % size);
+    let whole = ok(fs::read(&last));
+    ok(fs::write(&last, vec![0u8; size as usize + 1]));
+    let expected = walk(&dir, 0, size, Lsn::MAX, None);
+    assert!(expected.1.is_some());
+    compare(0, expected.0.len());
+    // Damage before it ends the log, and nobody sees that error.
+    let damaged = segment::path(&dir, middle - middle % size);
+    let mut file = ok(OpenOptions::new().write(true).open(&damaged));
+    ok(file.seek(SeekFrom::Start(middle % size + 9)));
+    ok(file.write_all(&[0xff; 3]));
+    drop(file);
+    assert!(compare(0, 8001).1.is_none());
+    // So does a segment that is missing.
+    ok(fs::write(&last, whole));
+    ok(fs::remove_file(segment::path(&dir, size)));
+    let expected = walk(&dir, 0, size, Lsn::MAX, None);
+    assert!(expected.1.is_none() && expected.2 <= size);
+    compare(0, expected.0.len());
+}
+
+/// A log that ends before the checkpoint does isn't one to start from.
+#[test]
+fn checkpoint_missing_from_the_log() {
+    let dir = scratch("lost_checkpoint");
+    let wal = ok(Wal::open(&dir));
+    let at = ok(wal.append(&logical(0, 0, 50)));
+    ok(checkpoint(&wal, at, Kind::Checkpoint { redo_lsn: 0, dirty_pages: vec![], active_xids: vec![], next_xid: 5, next_rel: 8 }));
+    drop(wal);
+    let mut file = ok(OpenOptions::new().write(true).open(segment::path(&dir, 0)));
+    ok(file.seek(SeekFrom::Start(30)));
+    ok(file.write_all(&[1; 5]));
+    drop(file);
+    let mut counter = Count(0);
+    assert!(recover(&dir, &mut counter).is_err() && counter.0 == 0);
+}
+
 struct Count(u64);
 
 impl RecoveryHandler for Count {
-    fn redo(&mut self, _: Lsn, _: &Record) -> Result<(), SqlError> {
+    fn redo(&mut self, _: Lsn, _: &View<'_>) -> Result<(), SqlError> {
         self.0 += 1;
         Ok(())
     }
@@ -473,4 +704,77 @@ fn recovery_time() {
     let report = ok(recover(&dir, &mut counter));
     assert!(counter.0 == 100000 && report.analyzed == 100000);
     println!("100000 records recovered in {} us", report.elapsed.as_micros());
+}
+
+/// Segments that were prepared beforehand hold the same log, and what is left
+/// of one that wasn't used is never taken for a segment.
+#[test]
+fn prepared_segments() {
+    let dir = scratch("prepared");
+    let size = 16u64 << 20;
+    let wal = ok(Wal::with_segment_size(&dir, size));
+    let has = |name: &str| fs::symlink_metadata(format!("{}/wal/{}", dir, name)).is_ok();
+    assert!(!ok(wal.reserve()));
+    let record = page(0, 0);
+    let mut written = 0u64;
+    let mut made = 0;
+    while ok(wal.end_lsn()) < 5 * size / 2 {
+        for _ in 0..2000 { ok(wal.append(&record)); written += 1; }
+        ok(wal.flush_to(ok(wal.end_lsn())));
+        // The second one is left to the commits.
+        if ok(wal.end_lsn()) / size != 1 { while ok(wal.reserve()) { made += 1; } }
+        assert!(made <= 16 || has("0000000001000000"));
+    }
+    assert!(made > 16 && has("spare.tmp") && !has("spare"));
+    // One that was in use when the system stopped may have records in it.
+    ok(fs::write(format!("{}/wal/spare", dir), b"junk"));
+    drop(wal);
+    let mut counter = Count(0);
+    let report = ok(recover_with_segment_size(&dir, size, &mut counter));
+    assert!(counter.0 == written && report.analyzed == written);
+    assert!(!has("spare") && !has("spare.tmp"));
+}
+
+/// Two records in one step are the same as one after the other, nothing comes
+/// between them, and neither may end a transaction.
+#[test]
+fn two_in_one_step() {
+    let dir = scratch("two");
+    let size = 64 * 1024 * 1024;
+    let wal = Arc::new(ok(Wal::with_segment_size(&dir, size)));
+    let (first, second) = (logical(5, 0, 33), page(0, 0));
+    let whole = ok(first.encode()).len() as u64;
+    let start = ok(wal.end_lsn());
+    let (a, b, c) = ok(wal.append_two(&first, &second));
+    assert!(a == start && b == start + whole && c == b + ok(second.encode()).len() as u64);
+    assert!(ok(wal.end_lsn()) == c);
+    for kind in [Kind::Commit, Kind::CommitAt(1), Kind::Abort] {
+        let end = Record::new(5, 0, kind);
+        assert!(wal.append_two(&end, &second).is_err() && wal.append_two(&first, &end).is_err());
+    }
+    assert!(ok(wal.end_lsn()) == c);
+    let mut threads = Vec::new();
+    for i in 1..=4u64 {
+        let shared = Arc::clone(&wal);
+        threads.push(ok(std::thread::Builder::new().spawn(move || {
+            for j in 0..300u64 {
+                let long = if j % 100 == 7 { 700_000 } else { j as usize };
+                let mark = Record::new(0, i * 1000 + j, Kind::PageRedo { rel: 1, page_no: 1, payload: vec![4; 9] });
+                let (_, _, end) = ok(shared.append_two(&logical(i, i * 1000 + j, long), &mark));
+                // The buffer that was written is used again.
+                if j % 10 == 0 { ok(shared.flush_to(end)); }
+            }
+        })));
+    }
+    for t in threads { assert!(t.join().is_ok()); }
+    ok(wal.flush_to(ok(wal.end_lsn())));
+    let mut reader = ok(Reader::with_segment_size(&dir, c, size));
+    let mut pairs = 0;
+    while let Some((_, one)) = ok(reader.next_record()) {
+        let Some((_, two)) = ok(reader.next_record()) else { panic!("a record without the other") };
+        assert!(matches!(one.kind, Kind::Logical { .. }) && matches!(two.kind, Kind::PageRedo { .. }));
+        assert!(one.prev_lsn == two.prev_lsn && one.xid == one.prev_lsn / 1000);
+        pairs += 1;
+    }
+    assert!(pairs == 1200);
 }

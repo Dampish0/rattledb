@@ -2,6 +2,9 @@
 //! It is a tree of maxima, so the lowest page that fits a row is found
 //! without looking at all of them. Nothing of it is on disk.
 
+/// Said of a page that is known to have no room. Nothing is known of one with 0.
+pub(crate) const FULL: u16 = 1;
+
 /// `tree[1]` is the root and the pages are the leaves from `width` on.
 pub(crate) struct FreeSpace {
     width: usize,
@@ -44,9 +47,15 @@ impl FreeSpace {
         }
     }
 
+    /// Whether the room of a page was ever set to something.
+    pub fn known(&self, page: u32) -> bool {
+        (page as usize) < self.width && self.at(self.width.saturating_add(page as usize)) != 0
+    }
+
     /// The lowest page at or after `from` with at least `need` bytes of room.
+    /// One with a single byte counts as full, see `FULL`.
     pub fn first(&self, need: u16, from: u32) -> Option<u32> {
-        let need = need.max(1);
+        let need = need.max(FULL + 1);
         let from = from as usize;
         if from >= self.width { return None; }
         let mut i = self.width.saturating_add(from);

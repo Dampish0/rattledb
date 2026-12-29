@@ -232,7 +232,7 @@ impl Engine {
             let tags = if t.tags.is_empty() { Value::Null } else {
                 let items: Vec<_> = t.tags.iter().map(|s| Some(Value::Text(s.clone()))).collect();
                 let n = i32::try_from(items.len()).unwrap_or(0);
-                types::Array::new(vec![(n, 1)], items).map_or(Value::Null, |a| Value::Array(Type::Text, Box::new(a)))
+                types::Array::new(vec![(n, 1)], items).map_or(Value::Null, |a| Value::Array(Type::Text, std::sync::Arc::new(a)))
             };
             rows.push(&[("oid", system::id(t.oid)), ("evtname", system::text(name)), ("evtevent", system::text(&t.event)),
                 ("evtowner", system::id(t.owner)), ("evtfoid", system::id(t.function)),
@@ -331,7 +331,7 @@ impl Engine {
             let n = i32::try_from(items.len()).unwrap_or(0);
             let dims = if n == 0 { Vec::new() } else { vec![(n, 1)] };
             types::Array::new(dims, items.iter().map(|s| Some(Value::Text(s.clone()))).collect())
-                .map_or(Value::Null, |a| Value::Array(Type::Text, Box::new(a)))
+                .map_or(Value::Null, |a| Value::Array(Type::Text, std::sync::Arc::new(a)))
         };
         Ok(context.dropped.iter().map(|d| {
             let o = &d.object;

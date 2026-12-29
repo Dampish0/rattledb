@@ -1,48 +1,142 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Castagnoli {𝓁} ⦃this_target : ThisTarget⦄ where
 use Rattle.crc32c.crate.needs {𝓁} as needs
-from Rattle.crc32c.crate.proofs.Words use eight_steps
+from Rattle.crc32c.crate.proofs.Words use eight_steps, peel, turns
 from Rattle.crc32c.crate.proofs.Table use entries, entry
-from Rattle.crc32c.crate.contracts {𝓁} use castagnoli-TABLE-value
-from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌+◌, ◌/◌
-from Rattle.crc32c.specs use bit_steps, byte_step, extend
-from native.Bits use bit_and-le_right
-from native.List use get_elem?
-from std.List use List, [], foldl, ◌∷◌
-from std.Logic use inl, inr
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.crc32c.crate.contracts {𝓁} use
+    castagnoli-AFTER_1-value, castagnoli-AFTER_2-value, castagnoli-AFTER_3-value, castagnoli-AFTER_4-value,
+    castagnoli-AFTER_5-value, castagnoli-AFTER_6-value, castagnoli-AFTER_7-value, castagnoli-TABLE-value
+from Prim.Native.Nat use bit_and, bit_xor, suc, ℕ, ◌/◌, ◌<◌
+from Rattle.crc32c.specs use HasLow, after, bit_steps, byte_step, extend
+from native.Bits use bit_xor-zero, bit_xor_comm
+from native.List use drop, get_elem?, length, take, take-append-drop
+from std.List use List, [], foldl, foldl-append, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
--- Every one of the 256 entries of the table in the code is what the definition gives for its index.
-table : castagnoli-TABLE-value ≡ entries 256 0
+-- Every entry of the tables in the code is what the definition gives for its index.
+table : castagnoli-TABLE-value ≡ entries 1 256 0
 table = refl
 
--- One turn of the loop is the definition's step over the byte that it read.
+after_1 : castagnoli-AFTER_1-value ≡ entries 2 256 0
+after_1 = refl
+
+after_2 : castagnoli-AFTER_2-value ≡ entries 3 256 0
+after_2 = refl
+
+after_3 : castagnoli-AFTER_3-value ≡ entries 4 256 0
+after_3 = refl
+
+after_4 : castagnoli-AFTER_4-value ≡ entries 5 256 0
+after_4 = refl
+
+after_5 : castagnoli-AFTER_5-value ≡ entries 6 256 0
+after_5 = refl
+
+after_6 : castagnoli-AFTER_6-value ≡ entries 7 256 0
+after_6 = refl
+
+after_7 : castagnoli-AFTER_7-value ≡ entries 8 256 0
+after_7 = refl
+
+-- What was looked up in one of them.
+low : {values : List ℕ} (k x found : ℕ) → values ≡ entries k 256 0 → HasLow values x found
+    → found ≡ turns k (bit_and x 255)
+low k x found same has =
+    entry k 256 0 (bit_and x 255) found (sym (ap (λ t. get_elem? t (bit_and x 255)) same) ∙ has)
+    ∙ ap (turns k) omega
+
+-- A list of eight, from what it has at each place.
+listed : (list : List ℕ) (a b c d e f g h : ℕ) → length list ≡ 8
+    → get_elem? list 0 ≡ some a → get_elem? list 1 ≡ some b → get_elem? list 2 ≡ some c → get_elem? list 3 ≡ some d
+    → get_elem? list 4 ≡ some e → get_elem? list 5 ≡ some f → get_elem? list 6 ≡ some g → get_elem? list 7 ≡ some h
+    → list ≡ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []
+listed [] a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = absurd grind
+listed (x0 ∷ []) a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = absurd grind
+listed (x0 ∷ x1 ∷ []) a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = absurd grind
+listed (x0 ∷ x1 ∷ x2 ∷ []) a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = absurd grind
+listed (x0 ∷ x1 ∷ x2 ∷ x3 ∷ []) a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = absurd grind
+listed (x0 ∷ x1 ∷ x2 ∷ x3 ∷ x4 ∷ []) a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = absurd grind
+listed (x0 ∷ x1 ∷ x2 ∷ x3 ∷ x4 ∷ x5 ∷ []) a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = absurd grind
+listed (x0 ∷ x1 ∷ x2 ∷ x3 ∷ x4 ∷ x5 ∷ x6 ∷ []) a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = absurd grind
+listed (x0 ∷ x1 ∷ x2 ∷ x3 ∷ x4 ∷ x5 ∷ x6 ∷ x7 ∷ []) a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = grind
+listed (x0 ∷ x1 ∷ x2 ∷ x3 ∷ x4 ∷ x5 ∷ x6 ∷ x7 ∷ x8 ∷ more) a b c d e f g h long p0 p1 p2 p3 p4 p5 p6 p7 = absurd grind
+
+-- One of the eight bytes: what was found for it, combined with what the later ones make of the rest of the register.
+turn : (r rest b x found later : ℕ) (bytes : List ℕ) → b < 256 → x ≡ bit_xor r b → rest ≡ r / 256
+    → found ≡ turns (suc (length bytes)) (bit_and x 255) → later ≡ after bytes rest
+    → bit_xor found later ≡ after (b ∷ bytes) r
+turn r rest b x found later bytes small index shifted is goes_on =
+    ap₂ bit_xor
+      (is ∙ ap (λ v. turns (suc (length bytes)) (bit_and v 255)) index)
+      (goes_on ∙ ap (after bytes) shifted)
+    ∙ sym (peel r b bytes small)
+
+nothing : (r b : ℕ) → r ≡ 0 → b ≡ bit_xor r b
+nothing r b none = sym (ap (λ v. bit_xor v b) none ∙ bit_xor_comm 0 b ∙ bit_xor-zero b)
+
+pub castagnoli-eight-returns : needs.castagnoli-eight-returns-goal
+castagnoli-eight-returns known =
+    let c = known.args.c in
+    let b0 = known.element-block.value in
+    let b1 = known.element-block-2.value in
+    let b2 = known.element-block-3.value in
+    let b3 = known.element-block-4.value in
+    let b4 = known.element-block-5.value in
+    let b5 = known.element-block-6.value in
+    let b6 = known.element-block-7.value in
+    let b7 = known.element-block-8.value in
+    let whole = listed known.args.block.now b0 b1 b2 b3 b4 b5 b6 b7 known.ranges.block-length
+      known.element-block.is known.element-block-2.is known.element-block-3.is known.element-block-4.is
+      known.element-block-5.is known.element-block-6.is known.element-block-7.is known.element-block-8.is in
+    let last : known.entry-8.result ≡ after (b7 ∷ []) 0 =
+      sym (bit_xor-zero known.entry-8.result)
+      ∙ turn 0 0 b7 b7 known.entry-8.result 0 [] known.ranges-b7.b7 (nothing 0 b7 refl) refl
+          (low 1 b7 known.entry-8.result table known.entry-8.ensures.value) refl in
+    let sixth = turn 0 0 b6 b6 known.entry-7.result _ (b7 ∷ []) known.ranges-b6.b6 (nothing 0 b6 refl) refl
+          (low 2 b6 known.entry-7.result after_1 known.entry-7.ensures.value) last in
+    let fifth = turn 0 0 b5 b5 known.entry-6.result _ (b6 ∷ b7 ∷ []) known.ranges-b5.b5 (nothing 0 b5 refl) refl
+          (low 3 b5 known.entry-6.result after_2 known.entry-6.ensures.value) sixth in
+    let fourth = turn 0 0 b4 b4 known.entry-5.result _ (b5 ∷ b6 ∷ b7 ∷ []) known.ranges-b4.b4 (nothing 0 b4 refl) refl
+          (low 4 b4 known.entry-5.result after_3 known.entry-5.ensures.value) fifth in
+    let third = turn (c / 16777216) 0 b3 (bit_xor (c / 16777216) b3) known.entry-4.result _ (b4 ∷ b5 ∷ b6 ∷ b7 ∷ [])
+          known.ranges-b3.b3 refl (omega known.ranges.c)
+          (low 5 (bit_xor (c / 16777216) b3) known.entry-4.result after_4 known.entry-4.ensures.value) fourth in
+    let second = turn (c / 65536) (c / 16777216) b2 (bit_xor (c / 65536) b2) known.entry-3.result _
+          (b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ []) known.ranges-b2.b2 refl omega
+          (low 6 (bit_xor (c / 65536) b2) known.entry-3.result after_5 known.entry-3.ensures.value) third in
+    let first = turn (c / 256) (c / 65536) b1 (bit_xor (c / 256) b1) known.entry-2.result _
+          (b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ []) known.ranges-b1.b1 refl omega
+          (low 7 (bit_xor (c / 256) b1) known.entry-2.result after_6 known.entry-2.ensures.value) second in
+    turn c (c / 256) b0 (bit_xor c b0) known.entry.result _ (b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ [])
+      known.ranges-b0.b0 refl refl
+      (low 8 (bit_xor c b0) known.entry.result after_7 known.entry.ensures.value) first
+    ∙ ap (λ b. after b c) (sym whole)
+
+-- Eight bytes at a time.
+pub castagnoli-extend-loop-left-preserved : needs.castagnoli-extend-loop-left-preserved-goal
+castagnoli-extend-loop-left-preserved known =
+    let left = known.loop-left.left.now in
+    let c = known.loop-left.c in
+    let cut = rw known.in-Some.is at known.split_first_chunk.ensures.value in
+    ap₂ after cut.1.1 (known.eight-c.ensures.value ∙ ap (λ b. after b c) cut.1.0)
+    ∙ sym (foldl-append byte_step c (take 8 left) (drop 8 left))
+    ∙ ap (λ b. after b c) (take-append-drop 8 left)
+    ∙ known.loop-left.invariant
+
+-- One turn of the last loop is the definition's step over the byte that it read.
 pub castagnoli-extend-loop-b-preserved : needs.castagnoli-extend-loop-b-preserved-goal
 castagnoli-extend-loop-b-preserved known =
-    let b = known.in-Some.field-0.now in
+    let b = known.in-Some-next.field-0.now in
     let c = known.loop-b.c in
-    let index = known.i.result in
-    let yielded = rw known.in-Some.is at known.next.ensures.value.lower in
-    let looked = known.get.ensures.value in
-    let read : known.match-get.t ≡ bit_steps 8 index =
-      elim known.match-get.branch
-        [ inl way ↦
-            let found = (rw way.in-Some-get.is at looked).1 in
-            let shifted : 0 + index ≡ index = omega in
-            way.t-is
-            ∙ entry 256 0 index _ (sym (ap (λ t. get_elem? t index) table) ∙ found)
-            ∙ ap (bit_steps 8) shifted
-        | inr way ↦
-            let outside = rw way.in-None.is at looked in
-            absurd (outside (omega (bit_and-le_right (bit_xor c b) 255, known.i.is))) ] in
+    let yielded = rw known.in-Some-next.is at known.next.ensures.value.lower in
     let step : known.c-2.result ≡ byte_step c b =
       known.c-2.is
-      ∙ ap (λ v. bit_xor v (c / 256)) (read ∙ ap (bit_steps 8) known.i.is)
+      ∙ ap (λ v. bit_xor v (c / 256)) (low 1 (bit_xor c b) known.entry.result table known.entry.ensures.value)
       ∙ sym (eight_steps c b known.ranges-b.b) in
-    (known.c-2.range,
-      ap (λ r. foldl byte_step r known.borrow-next.new) step
-      ∙ ap (foldl byte_step c) (sym yielded)
-      ∙ known.loop-b.invariant.1)
+    ap (after known.borrow-next.new) step
+    ∙ ap (λ list. after list c) (sym yielded)
+    ∙ known.loop-b.invariant
 
 -- The definition gives the published check value of CRC-32C (0xe3069283) on the digits "123456789".
 check_value : extend 0 (49 ∷ 50 ∷ 51 ∷ 52 ∷ 53 ∷ 54 ∷ 55 ∷ 56 ∷ 57 ∷ []) ≡ 0xe3069283

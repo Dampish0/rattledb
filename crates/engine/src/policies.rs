@@ -4,7 +4,7 @@
 //! with subqueries pins its relations and calls as a view does.
 use super::*;
 use plpgsql::Cursor;
-use roles::{qualified,names};
+use roles::qualified;
 
 /// A stored USING or WITH CHECK expression.
 #[derive(Clone,Default)]
@@ -75,6 +75,10 @@ pub(super) struct Filter {
     allow:Vec<Bound>,
     /// The restrictive ones, by name.
     require:Vec<(String,Bound)>,
+    /// For a query that reads: the conditions of all of them as they are tested.
+    shown:Vec<Bound>,
+    /// What the first of these costs that might tell something about a row.
+    first:f64,
     /// The results of subqueries that depend on no row.
     memo:query::SharedMemo,
     queries:bool,
@@ -84,8 +88,49 @@ impl Filter {
     /// Whether a policy may call a function, which needs the transaction.
     pub fn can_call(&self) -> bool { self.allow.iter().chain(self.require.iter().map(|(_,b)|b)).any(Bound::can_call) }
 
+    /// Whether it lets the same rows pass until the statement ends. See
+    /// [`query::answers`].
+    pub fn lasting(&self,e:&Execution) -> bool {
+        self.allow.iter().chain(self.require.iter().map(|(_,b)|b)).all(|b|query::answers::lasting(e,b,&mut Vec::new()))
+    }
+
+    /// Whether a query may see the row.
     pub fn passes(&self,db:&Engine,row:&Row) -> Result<bool,SqlError> {
-        self.refusal(db,row).map(|r|r.is_none())
+        if self.queries { db.nested(||self.shows(db,row)) } else { self.shows(db,row) }
+    }
+
+    fn shows(&self,db:&Engine,row:&Row) -> Result<bool,SqlError> {
+        if self.allow.is_empty() { return Ok(false); }
+        if self.shown.is_empty() { return self.judge(db,row).map(|r|r.is_none()); }
+        let exec=Execution::sharing(db,self.memo.clone());
+        for b in &self.shown { if !holds(&exec,b,row,&[])? { return Ok(false); } }
+        Ok(true)
+    }
+
+    /// Puts the conditions in PostgreSQL's order for a query that reads: the
+    /// restrictive policies one after another, by name, then the permissive
+    /// ones. What is cheap and leakproof comes with the first of them.
+    fn arrange(&mut self,db:&Engine,own:usize) {
+        let any=self.allow.iter().cloned().reduce(|a,b|Bound::new(Kind::Or(Box::new(a),Box::new(b)),Type::Bool,0));
+        let mut ranks=Vec::new();
+        for (level,b) in self.require.iter().map(|(_,b)|b).chain(&any).enumerate() {
+            for t in access::terms(Some(b)) {
+                let cost=quals::cost(db,t,own);
+                let open=quals::leakproof(t,own) && cost<quals::OPEN;
+                if level==0 && !open && cost<self.first { self.first=cost; }
+                ranks.push((if open { 0 } else { level },cost,quals::class(t),t.clone()));
+            }
+        }
+        ranks.sort_by(|a,b|a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+        self.shown=ranks.into_iter().map(|r|r.3).collect();
+    }
+
+    /// The conditions of a query's `filter` that are tested before those of the
+    /// policies: they are cheap and tell nothing about a row that is hidden.
+    pub fn ahead<'a>(&self,db:&Engine,filter:&[&'a Bound],own:usize) -> Vec<&'a Bound> {
+        filter.iter().copied().filter(|b|{
+            quals::leakproof(b,own) && { let cost=quals::cost(db,b,own); cost<quals::OPEN && cost<self.first }
+        }).collect()
     }
 
     /// Why `row` is refused, for a message: the quoted name of the restrictive
@@ -379,7 +424,7 @@ impl Engine {
             p.command=c.id()?;
             if !matches!(p.command.as_str(),"all"|"select"|"insert"|"update"|"delete") { return Err(c.bad()); }
         }
-        if c.eat("to") { p.roles=names(c)?.iter().map(|n|self.grantee(n)).collect::<Result<_,_>>()?; }
+        if c.eat("to") { p.roles=roles::role_names(c)?.iter().map(|n|self.grantee(n)).collect::<Result<_,_>>()?; }
         // PostgreSQL gives no position in a policy's expression.
         let plain=|mut e:SqlError| { e.position=None; e };
         if c.eat("using") { p.using=self.policy_clause(table,c).map_err(plain)?; }
@@ -412,7 +457,7 @@ impl Engine {
         if self.settings.value("row_security") == Some("off") {
             return Err(roles::denied(format!("query would be affected by row-level security policy for table \"{}\"",t.name)));
         }
-        let mut f=Filter { allow:Vec::new(),require:Vec::new(),memo:query::SharedMemo::default(),queries:false };
+        let mut f=Filter { allow:Vec::new(),require:Vec::new(),shown:Vec::new(),first:f64::INFINITY,memo:query::SharedMemo::default(),queries:false };
         let applicable:Vec<_>=self.applicable(t.oid,op,who).collect();
         if applicable.iter().any(|p|p.clauses().iter().any(|c|c.queries())) {
             self.policy_cycle(t.oid,op,who,&mut Vec::new(),&mut BTreeSet::new())?;
@@ -429,6 +474,7 @@ impl Engine {
             if p.permissive { f.allow.push(b); } else { f.require.push((p.name.clone(),b)); }
         }
         f.require.sort_by(|a,b|a.0.cmp(&b.0));
+        if !check { f.arrange(self,t.columns.len()); }
         Ok(Some(f))
     }
 

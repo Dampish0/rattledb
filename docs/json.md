@@ -40,6 +40,7 @@ the `build` functions all agree. Arrays become arrays and records become
 objects, to any depth up to 64. Numbers and booleans stay bare, except NaN
 and Infinity; json and jsonb are embedded; everything else is the string
 `types::format_json` writes, so dates are ISO 8601 whatever DateStyle is.
+`oid` and `reg*` values are strings too, as in PostgreSQL.
 An anonymous record names its fields `f1`, `f2`, ...; a subquery's row
 keeps the column names. Casts from a column type to json are not consulted.
 

@@ -8,7 +8,9 @@
 //! are here to the common table, and goes on there as ever.
 //!
 //! A session's part also counts its grants, light ones and others, for
-//! savepoints. Lock the common table before a session's part, never after.
+//! savepoints, and lists its locks on rows and keys, whether `single` has them
+//! or the common table. Lock the common table before a session's part, never
+//! after.
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
@@ -42,13 +44,30 @@ pub(super) struct Noted {
     pub(super) moved: bool,
 }
 
+/// A lock on a row or key with its mode and its place among the grants.
+pub(super) type RowGrant = (Resource,u8,usize);
+
+/// What a session gives up when it goes back to a savepoint.
+#[derive(Default)]
+pub(super) struct Gone {
+    pub(super) noted: Vec<Noted>,
+    pub(super) rows: Vec<RowGrant>,
+    /// Whether the common table may have others.
+    pub(super) common: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Held {
     pub(super) noted: Vec<Noted>,
+    /// Apart from the others, because there can be very many.
+    pub(super) rows: Vec<RowGrant>,
     /// How many grants the transaction has had, as savepoints count them.
     pub(super) count: usize,
-    /// Whether the common table has anything else of the transaction.
+    /// Whether the common table has anything else of the transaction, but for
+    /// what `noted` and `rows` list.
     pub(super) common: bool,
+    /// The transaction ID, if it has one.
+    pub(super) xid: Option<u64>,
 }
 
 impl Held {
@@ -58,9 +77,15 @@ impl Held {
         self.noted.push(Noted { resource:r.clone(),mode,at:self.count,moved });
         self.count = self.count.saturating_add(1);
     }
+}
 
-    /// Whether the end of the transaction concerns the common table.
-    pub(super) fn is_common(&self) -> bool { self.common || self.noted.iter().any(|n| n.moved) }
+impl Manager {
+    /// Whether nobody has or wants a lock that keeps others from reading
+    /// `table`. Who reads a published image right after this answer, and then
+    /// never comes back to it, is as good as one who was done before.
+    pub fn readable(&self,table:u32) -> bool {
+        !self.light.opposed(&Resource::Schema) && !self.light.opposed(&Resource::Table(table))
+    }
 }
 
 /// Two sessions that run on different processors don't share a cache line, nor
@@ -147,30 +172,63 @@ impl Light {
     /// The common table has something of `pid` that is no grant.
     pub(super) fn known(&self,pid:u32) { self.part(pid,|all| all.entry(pid).or_default().common = true) }
 
-    pub(super) fn count(&self,pid:u32) -> usize { self.part(pid,|all| all.get(&pid).map_or(0,|held| held.count)) }
+    /// `pid` has a transaction ID now. Returns the one it had before.
+    pub(super) fn own(&self,pid:u32,xid:u64) -> Option<u64> {
+        self.part(pid,|all| all.entry(pid).or_default().xid.replace(xid))
+    }
 
-    /// Go back to `count` grants. Returns the light ones that go, and whether
-    /// the common table may have others.
-    pub(super) fn back(&self,pid:u32,count:usize) -> (Vec<Noted>,bool) {
-        self.part(pid,|all| {
-            let Some(held) = all.get_mut(&pid) else { return (Vec::new(),false) };
-            // They are in the order of their places.
-            let mut gone = Vec::new();
-            while held.noted.last().map_or(false,|n| n.at >= count) {
-                if let Some(n) = held.noted.pop() { gone.push(n); }
+    /// Who has a transaction ID, and which.
+    pub(super) fn xids(&self) -> Vec<(u32,u64)> {
+        let mut found = Vec::new();
+        for part in &self.parts {
+            for (pid,held) in part.held.lock().unwrap_or_else(|e|e.into_inner()).iter() {
+                if let Some(xid) = held.xid { found.push((*pid,xid)); }
             }
-            held.count = held.count.min(count);
-            (gone,held.common)
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// List these new locks on rows or keys in one mode.
+    pub(super) fn rows(&self,pid:u32,all_of:Vec<Resource>,mode:u8) {
+        self.part(pid,|all| {
+            let held = all.entry(pid).or_default();
+            for r in all_of {
+                held.rows.push((r,mode,held.count));
+                held.count = held.count.saturating_add(1);
+            }
         })
     }
 
-    /// The light locks that `pid` gives up on `r`.
-    pub(super) fn drop_noted(&self,pid:u32,r:&Resource) -> Vec<Noted> {
+    pub(super) fn count(&self,pid:u32) -> usize { self.part(pid,|all| all.get(&pid).map_or(0,|held| held.count)) }
+
+    /// Whether the common table has anything of `pid` that isn't listed.
+    pub(super) fn is_common(&self,pid:u32) -> bool { self.part(pid,|all| all.get(&pid).map_or(false,|held| held.common)) }
+
+    /// Go back to `count` grants. Returns those that go.
+    pub(super) fn back(&self,pid:u32,count:usize) -> Gone {
         self.part(pid,|all| {
-            let Some(held) = all.get_mut(&pid) else { return Vec::new() };
-            let mut gone = Vec::new();
+            let Some(held) = all.get_mut(&pid) else { return Gone::default() };
+            // They are in the order of their places.
+            let mut gone = Gone { common:held.common,..Gone::default() };
+            while held.noted.last().map_or(false,|n| n.at >= count) {
+                if let Some(n) = held.noted.pop() { gone.noted.push(n); }
+            }
+            while held.rows.last().map_or(false,|n| n.2 >= count) {
+                if let Some(n) = held.rows.pop() { gone.rows.push(n); }
+            }
+            held.count = held.count.min(count);
+            gone
+        })
+    }
+
+    /// What `pid` gives up on `r`, which is no row or key.
+    pub(super) fn drop_noted(&self,pid:u32,r:&Resource) -> Gone {
+        self.part(pid,|all| {
+            let Some(held) = all.get_mut(&pid) else { return Gone::default() };
+            let mut gone = Gone { common:held.common,..Gone::default() };
             for n in std::mem::take(&mut held.noted) {
-                if n.resource == *r { gone.push(n); } else { held.noted.push(n); }
+                if n.resource == *r { gone.noted.push(n); } else { held.noted.push(n); }
             }
             gone
         })
@@ -195,10 +253,11 @@ impl Light {
         found
     }
 
-    /// The light locks of `pid`, with their places.
+    /// The locks of `pid` that are listed here, with their places.
     pub(super) fn noted_of(&self,pid:u32) -> Vec<(usize,(Resource,u8))> {
         self.part(pid,|all| all.get(&pid).map_or_else(Vec::new,|held|
-            held.noted.iter().map(|n| (n.at,(n.resource.clone(),n.mode))).collect()))
+            held.noted.iter().map(|n| (n.at,(n.resource.clone(),n.mode)))
+                .chain(held.rows.iter().map(|(r,mode,at)| (*at,(r.clone(),*mode)))).collect()))
     }
 
     /// The light locks that only this list has.

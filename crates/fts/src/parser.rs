@@ -428,22 +428,42 @@ impl Text {
     }
 }
 
-/// Splits `document` into its tokens.
-pub fn parse(document: &str) -> Vec<Token> {
-    let text = Text { chars: document.chars().collect() };
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while at < text.chars.len() {
-        let end = text.next(&mut out, at).filter(|&end| end > at);
-        at = match end {
+/// A document that is split a piece at a time, as the tokens of a long one
+/// take many times its memory.
+pub struct Splitter {
+    text: Text,
+    at: usize,
+}
+
+impl Splitter {
+    pub fn of(document: &str) -> Splitter {
+        Splitter { text: Text { chars: document.chars().collect() }, at: 0 }
+    }
+
+    /// Adds the tokens of the next piece to `out`; false at the end.
+    pub fn split_next(&mut self, out: &mut Vec<Token>) -> bool {
+        let at = self.at;
+        if at >= self.text.chars.len() {
+            return false;
+        }
+        let end = self.text.next(out, at).filter(|&end| end > at);
+        self.at = match end {
             Some(end) => end,
             None => {
-                let end = text.run(at.saturating_add(1), |c| {
+                let end = self.text.run(at.saturating_add(1), |c| {
                     !word_char(c) && !matches!(c, '<' | '-' | '+' | '&' | '/')
                 });
-                text.token(&mut out, BLANK, at, end)
+                self.text.token(out, BLANK, at, end)
             }
         };
+        true
     }
+}
+
+/// Splits `document` into its tokens.
+pub fn parse(document: &str) -> Vec<Token> {
+    let mut splitter = Splitter::of(document);
+    let mut out = Vec::new();
+    while splitter.split_next(&mut out) {}
     out
 }

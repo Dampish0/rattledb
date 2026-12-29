@@ -224,6 +224,13 @@ impl Call {
     /// The sort keys, first those of the partition, and how many these are.
     pub fn order(&self) -> (&[SortKey],usize) { (&self.keys,self.split) }
 
+    /// Compute nothing but its sort keys, since nobody reads its values.
+    pub fn spare(&mut self) {
+        self.name = "row_number".to_string();
+        self.args.clear();
+        self.agg = None;
+    }
+
     /// Where its values go, see [`put`].
     pub fn at(&self) -> usize { self.slot }
 

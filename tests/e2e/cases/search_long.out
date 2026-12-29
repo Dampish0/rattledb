@@ -1,0 +1,65 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select length(to_tsvector('simple', repeat('a b c ', 400000) || 'last'));
+--
+columns: length (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #2 (line 3)
+select to_tsvector('simple', repeat('a ', 1200000) || 'last') @@ 'last'::tsquery;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #3 (line 4)
+select length(to_tsvector('simple', (select string_agg('w' || g, ' ') from generate_series(1, 90000) g)));
+--
+columns: length (int4 23)
+row: 90000
+tag: SELECT 1
+
+=== #4 (line 5)
+select length(to_tsvector('simple', (select string_agg('w' || g, ' ') from generate_series(1, 200000) g)));
+--
+ERROR 54000 string is too long for tsvector (2197986 bytes, max 1048575 bytes)
+
+=== #5 (line 6)
+select length(to_tsvector('simple', (select string_agg('ab' || g, ' ') from generate_series(1, 150000) g)));
+--
+ERROR 54000 string is too long for tsvector (1779804 bytes, max 1048575 bytes)
+
+=== #6 (line 7)
+select length(to_tsvector('simple', (select json_agg('w' || g) from generate_series(1, 200000) g)));
+--
+ERROR 54000 string is too long for tsvector (2197986 bytes, max 1048575 bytes)
+
+=== #7 (line 8)
+create table search_long(body text, v tsvector);
+--
+tag: CREATE TABLE
+
+=== #8 (line 9)
+create trigger fill before insert on search_long for each row execute function tsvector_update_trigger(v, 'pg_catalog.simple', body);
+--
+tag: CREATE TRIGGER
+
+=== #9 (line 10)
+insert into search_long select string_agg('w' || g, ' ') from generate_series(1, 200000) g;
+--
+ERROR 54000 string is too long for tsvector (2197986 bytes, max 1048575 bytes)
+
+=== #10 (line 11)
+insert into search_long select string_agg('w' || g, ' ') from generate_series(1, 90000) g returning length(v);
+--
+columns: length (int4 23)
+row: 90000
+tag: INSERT 0 1
+
+=== #11 (line 12)
+drop table search_long;
+--
+tag: DROP TABLE

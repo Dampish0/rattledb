@@ -4,6 +4,12 @@
 use super::*;
 use transport::*;
 
+/// How many messages with log may be without an answer. That is 2 MiB: enough
+/// for a network that takes a while, and little for a standby that is busy.
+const WINDOW: usize = 32;
+/// How often the position of a slot is saved, at most.
+const SAVE_MS: u64 = 500;
+
 fn timeline(value: Option<&&str>) -> Result<u32, SqlError> {
     value.and_then(|v| v.parse().ok()).filter(|n| *n > 0).ok_or_else(bad)
 }
@@ -57,12 +63,17 @@ fn status(node: &Node, pid: u32, sock: &mut TcpStream) -> Result<bool, SqlError>
         p.flush = flush;
         p.apply = apply;
         p.keep = p.keep.max(flush);
+        let due = p.saved.elapsed() >= Duration::from_millis(SAVE_MS);
         if let Some(name) = p.slot.clone() {
-            let pos = s.meta.slots.get_mut(&name).ok_or_else(bad)?;
-            if *pos == u64::MAX { return Err(error("replication slot has been invalidated")); }
-            if flush > *pos {
-                *pos = flush;
-                s.meta.write(&node.dir)?;
+            if *s.meta.slots.get(&name).ok_or_else(bad)? == u64::MAX { return Err(error("replication slot has been invalidated")); }
+            // Syncing that for each answer would hold up what is to be sent.
+            if due {
+                if let Some(mut peer) = s.peers.remove(&pid) {
+                    let saved = node.save_slot(&mut s, &peer);
+                    peer.saved = Instant::now();
+                    s.peers.insert(pid, peer);
+                    saved?;
+                }
             }
         }
         let end = s.end;
@@ -73,7 +84,7 @@ fn status(node: &Node, pid: u32, sock: &mut TcpStream) -> Result<bool, SqlError>
 }
 
 fn stream(node: &Node, host: &dyn Host, sock: &mut TcpStream, pid: u32, app: &str, args: &[&str]) -> Result<(), SqlError> {
-    let addr = sock.peer_addr().map_err(io)?.ip().to_string();
+    let addr = sock.peer_shown().map_err(io)?.0;
     let mut s = node.lock()?;
     let history = &s.meta.history;
     let (slot, mut at, tli) = start(args, history.timeline())?;
@@ -91,12 +102,15 @@ fn stream(node: &Node, host: &dyn Host, sock: &mut TcpStream, pid: u32, app: &st
     if at > s.end { return Err(error("requested WAL position is ahead of primary")); }
     if at < s.end && File::open(segment(&node.dir, at)).is_err() { return Err(removed(at)); }
     s.peers.insert(pid, Peer { reply: 0, application: app.replace('\t', " ").replace('\n', " "), addr,
-        slot, sent: at, write: 0, flush: 0, apply: 0, keep: at });
+        slot, sent: at, write: 0, flush: 0, apply: 0, keep: at, saved: Instant::now() });
     drop(s);
     send(sock, b'W', &[0,0,0])?;
     sock.set_read_timeout(Some(Duration::from_secs(30))).map_err(io)?;
     let mut last = Instant::now();
     let mut initial = true;
+    // It grows with each answer, so one who ends the stream at once, as after a
+    // look at where the log ends, isn't sent much more.
+    let mut window = 1usize;
     loop {
         let end = node.lock()?.end;
         if at == end {
@@ -109,11 +123,21 @@ fn stream(node: &Node, host: &dyn Host, sock: &mut TcpStream, pid: u32, app: &st
             keepalive(sock, end, true)?;
             if !status(node, pid, sock)? { break; }
         }
-        let end = ranges::cut(&node.dir, at, end)?;
-        while at < end {
-            at = data(sock, &node.dir, at, end)?;
-            node.lock()?.peers.get_mut(&pid).ok_or_else(bad)?.sent = at;
+        let from = at;
+        let (end, ahead) = ranges::cut(&node.dir, at, end)?;
+        // Each message gets one answer.
+        let mut waiting = 0usize;
+        while at < end || waiting > 0 {
+            if at < end {
+                let read = usize::try_from(at.saturating_sub(from)).ok().and_then(|n| ahead.get(n..)).unwrap_or_default();
+                at = part(sock, &node.dir, at, end, read)?;
+                node.lock()?.peers.get_mut(&pid).ok_or_else(bad)?.sent = at;
+                waiting = waiting.saturating_add(1);
+                if waiting < window && at < end { continue; }
+            }
             if !status(node, pid, sock)? { return send(sock, b'c', &[]); }
+            waiting = waiting.saturating_sub(1);
+            window = window.saturating_add(1).min(WINDOW);
         }
         initial = false;
         last = Instant::now();
@@ -221,11 +245,8 @@ fn serve_inner(node: &Node, host: &dyn Host, sock: &mut TcpStream, pid: u32, app
         };
         node.sessions.running(pid, &text);
         let res = command(node, host, sock, pid, app, db, &text);
-        let mut s = node.lock()?;
-        s.peers.remove(&pid);
-        s.backups.remove(&pid);
-        drop(s);
-        if let Err(e) = res {
+        let left = node.leave(pid);
+        if let Err(e) = res.and(left) {
             eprintln!("replication command {} failed: {}", text.split_whitespace().next().unwrap_or(""), e.message);
             return Err(e);
         }

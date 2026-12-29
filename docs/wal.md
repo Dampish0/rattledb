@@ -49,16 +49,25 @@ segments and syncs before reuse.
 Segments are named `wal/{start:016X}`. Default size is 64 MiB. Keep a custom
 size (1 KiB to 1 GiB) fixed across Wal and Reader `with_segment_size` calls
 and `recover_with_segment_size(dir, size, handler)`. New files are extended
-with set_len (zero-filled, potentially sparse). A write that reaches a new
-1 MiB piece of the file fills it with zeros first, so that the syncs after it
-have no new blocks to record. M2 retains history because
+with set_len (zero-filled, potentially sparse). A sync that also has to record
+new blocks of the file takes about twice as long, so the zeros are written and
+synced beforehand: a thread of the server (`Store::reserve_log`) prepares the
+next segment as `wal/spare.tmp`, 1 MiB at a time and a third faster than the
+log grows, and renames it to `wal/spare` when it is complete. The write that
+begins a segment renames that into place. Without one, as after a start or
+with segments below 16 MiB, a write that reaches a new 1 MiB piece of the file
+fills that with zeros itself. A start deletes both files: after a crash of the
+system the spare one may already have records in it. M2 retains history because
 active undo chains and compensation records can reach behind redo. Delete
 obsolete segments once retention tracking exists. No recycling.
 
 ## Durability
 
-The flush leader takes the pending bytes under a mutex and releases it before
-I/O, so other threads can append while it writes. A segment that is full by
+`append_two` adds two records that belong together under one lock, with nothing
+between them. Neither may end a transaction. The flush leader takes the pending
+bytes under a mutex and releases it before I/O, so other threads can append
+while it writes. It brings the buffer back empty, for the next bytes, if that is
+no larger than 1 MiB. A segment that is full by
 then is synced at once, and so is the directory after a new name. Then the
 leader syncs the newest segment. When the sync is done, it names the next
 leader, for all whose records it didn't write, and it tells each waiter what
@@ -91,6 +100,11 @@ together, and always when it fills a segment. So only the newest segment can
 hold bytes that aren't synced, and a crash loses at most its end, where
 recovery stops as after any torn batch.
 
+A thread of the server (`Store::follow_log`) syncs the log behind such a load
+as soon as the files have 4 MiB more than the syncs at work cover. While it
+runs, the load only syncs by itself once more than 48 MiB aren't on disk, or
+when it fills a segment.
+
 On any batch write or sync error, stop serving and investigate the storage
 failure. All further work on that handle fails, including earlier waiters.
 Never retry fsync to declare those bytes durable. Async commits can be lost.
@@ -98,6 +112,8 @@ The server should periodically call `flush_to(end_lsn()?)` and do so before
 shutdown. Drop does no I/O. Before writing any page, flush to its page LSN.
 
 ## Fuzzy checkpoints
+
+The server's usual checkpoint isn't one of these: see below.
 
 1. Write back pages in the background under the WAL rule. Sync data files
    before excluding their pages from the dirty table. Retain the earliest
@@ -123,21 +139,43 @@ shutdown. Drop does no I/O. Before writing any page, flush to its page LSN.
    `Control::write` after quiescing and syncing everything. Clear before
    accepting writes. Recovery always checks WAL regardless of the flag.
 
-The server has a thread for checkpoints, one for each 256 MiB of WAL
-(`Store::tend`). It writes back and syncs the dirty pages twice beside the
-writers, then waits until no writer is active and keeps the next one out only
-for the pages changed since. A writer makes a checkpoint itself only when
-1 GiB has come together. Both count from where recovery would start.
-`CHECKPOINT` works the same way (`Store::checkpoint_soon`), but waits for at
-most a second. While one transaction stays active longer, and in a transaction
+The server has a thread for checkpoints, one for each 1 GiB of WAL
+(`Store::tend`; `--checkpoint-distance` sets another amount):
+
+1. It waits until no writer is active, and logs the checkpoint record there,
+   with that same place as the start of recovery and no dirty pages. From here
+   on the first change of each page logs the whole page again. Writers wait
+   only for this step, which needs no disk.
+2. Beside the writers it writes the pages that were dirty at that point, in
+   the order of the files, 128 at a time, and syncs them. It spreads them over
+   the next 80 % of the distance, by how far the log has come, so that the
+   commits' syncs find the disk free. When nobody writes, it goes on every 100
+   ms. A page may have been changed again by then; the log has that.
+3. When all of them are on disk, `krait.control` gets the position of the
+   record. Until then recovery starts at the checkpoint before, and passes
+   this one by.
+
+So the record promises something that isn't true yet, but nobody believes it
+before the control file names it. A standby that meets the record writes back
+all of its own pages first, as before. Another checkpoint that is made during
+step 2, as by `BASE_BACKUP`, takes its place.
+
+A writer makes a checkpoint itself, with the others waiting, only when three
+times as much has come together. Both count from where recovery would start. `CHECKPOINT`
+works like the thread (`Store::checkpoint_soon`), but doesn't spread the pages,
+and waits for at most a second for the writer. A pool of fewer than 64 pages is
+written during step 1. While one transaction stays active longer, and in a transaction
 block, the checkpoint is fuzzy, and recovery still starts at the one before.
 
 That distance decides how much a small commit logs. The first change of a page
 after a checkpoint carries the whole page, so with 16 MiB between checkpoints
 a commit that updates one random row of a large table logged about 8 kB, and
-500 bytes with 256 MiB. In return recovery has more to read: about 4 seconds
-for 256 MiB of such commits. (PostgreSQL makes a checkpoint for each 1 GB, or
-every 5 minutes.)
+500 bytes with 256 MiB. With 1 GiB instead of 256 MiB, TPC-B at scale 50 made
+13 to 25 % more transactions per second from 16 clients up. In return recovery
+has more to read. Killed in the middle of that load, the server was ready again
+after 2 seconds with 256 MiB, 5 to 6 with 512 MiB and 5 to 7.5 with 1 GiB, and
+PostgreSQL with `max_wal_size` at 1 GB after 5. After a crash during step 2
+recovery reads up to nearly twice the distance, as in PostgreSQL.
 
 ### Control file versions
 
@@ -177,21 +215,79 @@ then scans to the valid end. Redo repeats history, including losers. It
 scans from redo_lsn for logical actions and CLRs and delivers page changes
 starting at the minimum rec_lsn. Check the page LSN and skip changes already
 applied. The store keeps the pages that redo changes in memory, as many as its
-pool has frames, and writes them back when it needs the room and at the end:
-small commits change the same pages again and again, in no order. A crash
-meanwhile does no harm, since the next recovery starts at the same checkpoint.
+pool has frames but at least 1024, and writes them back when it needs the room
+and at the end: small commits change the same pages again and again, in no
+order. A crash meanwhile does no harm, since the next recovery starts at the
+same checkpoint.
+
+A long log is replayed by several threads. The first one reads the log and
+decides, in its order, everything that isn't a change of one page:
+transactions, new relations and the length of files, index inverses. The log is
+read 1 MiB at a time (`wal/src/scan.rs`), and up to two threads compare the
+checksums of whole pieces. The first bad record in the order of the log ends it,
+and nothing that was read ahead after that counts, not even an I/O error. Page
+changes go to up to six threads in batches of 256 KiB (`store/src/redo.rs`).
+Each has the pages of its own, chosen by relation and block, with its share of
+the memory above and its own file handles, so every page sees its changes in the
+order of the log. Compensations in the log are such changes too. Of several
+errors the one with the lowest LSN is reported, as one thread would have done.
+`redone` waits for all threads before the log is written to again, and undo then
+runs in the first thread alone. With eight CPUs, five threads change pages
+and two check; with two CPUs, one changes pages; with one CPU, or for less than
+1 MiB of page changes and 4 MiB of log, there are no extra threads.
+
+Both happen in one scan, record by record: redo needs neither the losers nor
+the end of the log. The checkpoint's own record is read first, and what lies
+between redo_lsn and its end is only repeated. Before the scan the log is
+synced from redo_lsn on, since a killed server may have written more than it
+synced, and pages may only reach their files after the log that changed them.
+`recover_and_open` hands over the writer that logged the undo, which knows the
+end of the log and the last commit time, so that nobody reads the log again.
+
+`redo` gets a `View`, whose payload stays in the reader's buffer unless another
+thread is to apply it. A change of
+one index entry is done in the page (`btree::redo`), as is a change of one row
+(`storage::redo`), and gives the same bytes as `apply`. A record with the whole
+page needs nothing from the file, so the old page isn't read.
+
+### A log that lost its end
+
+The log ends at the first record that isn't whole, which is right after a crash:
+nothing behind it was confirmed. But if a file of `wal/` was removed, or a disk
+loses or changes what it had synced, the log ends too early as well, and commits
+are missing. Pages tell the difference: one only goes to its file after the log
+up to its LSN is on disk. So after recovery `DataFiles` remembers where the log
+ended, and a page with a later LSN is refused with `XX001`, a detail with both
+positions and the hint to restore a backup. The server's log says so once. An
+image reads every page, so with images it is noticed right after the start. The
+check compares two numbers for each page that is read from disk.
+
+Three kinds of pages are newer than that and right: those that this server has
+written since, for which there is a bit for each block, those that redo has
+replaced by a whole page of the log, and those of a new relation file. A standby
+flushes what it receives before it replays it, so the rule holds there, too, and
+after a promotion.
+
+It can't tell everything. If no page with a later change had reached its file,
+the directory is an older but consistent state, and nothing shows what is
+missing. Without an image only pages that somebody reads are compared. And
+once the log has grown past the position again and the server starts anew, a
+page that nobody has read since looks like any other.
+
 Make logical changes repeatable. Account for opaque catalog ID
 allocations separately from the report's checkpoint and visible ID bounds.
 
 Only if losers remain, index their record boundaries for backwards lookup,
-scanning from the redo boundary, and again from zero if a chain leads behind it
+scanning from where the first of them began (from the redo boundary if the
+checkpoint names one), and again from zero if a chain leads behind it
 and the checkpoint had no `prune` flag. The store's boundary covers all chains. Follow each
 prev_lsn strictly backwards within its xid. M2 assumes independent loser
 chains (single writer). The handler decides which records have row inverses.
 A normal Abort means rollback has already been logged by the caller.
 
 Before applying an inverse, append and flush a redo-only compensation log
-record (CLR) referencing the original and its predecessor. On restart redo
+record (CLR) referencing the original and its predecessor. A handler that takes
+batches gets up to 1024 inverses, of up to 1 MiB of log, for one flush. On restart redo
 replays the inverse even for aborted transactions. Undo skips the compensated
 step by following undo_next_lsn. The default `compensate` calls
 `undo(original_end, &original)`. Override it for page updates to check and

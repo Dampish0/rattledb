@@ -130,9 +130,9 @@ impl Temporary {
         Ok(key)
     }
     /// A new index with these entries: keys as `Spec::key` encodes them.
-    pub fn build(&mut self,spec: Spec,keys: Vec<(Vec<u8>,Tid)>) -> Result<u32,SqlError> {
+    pub fn build(&mut self,spec: Spec,keys: crate::Keys) -> Result<u32,SqlError> {
         let mut pairs = Pairs::new();
-        for (key,tid) in keys { pairs.entry(key).or_default().insert(tid); }
+        for (key,tid) in keys.iter() { pairs.entry(key.to_vec()).or_default().insert(tid); }
         let oid = self.create()?;
         self.objects.get_mut(&oid).ok_or_else(corrupt)?.index = Some((spec,pairs));
         Ok(oid)

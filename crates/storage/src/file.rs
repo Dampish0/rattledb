@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use types::SqlError;
@@ -28,11 +29,127 @@ impl Handle {
     fn shared(file: File) -> Arc<Mutex<Handle>> { Arc::new(Mutex::new(Handle { file, unsynced: true })) }
 }
 
+/// The handles for reading a relation's file. Writes have one of their own, or
+/// each would wait for the reads before it: a dirty page that makes room for
+/// another one is written while the disk is busy with others of the same file.
+struct Spares {
+    /// The usual one, opened by the first read.
+    usual: Mutex<Option<File>>,
+    /// More of them, for those who want to read while the usual one is in use:
+    /// the disk serves several at a time.
+    idle: Mutex<Vec<File>>,
+    /// How many of those more all relations have open.
+    open: Arc<AtomicUsize>,
+    /// How many relations have a usual one, and those `withheld`.
+    readers: Arc<AtomicUsize>,
+}
+
+/// So many handles more than one per relation are open at most, and so many of
+/// one relation stay open when nobody uses them.
+const SPARES: usize = 128;
+const IDLE: usize = 16;
+
+/// So many relations have a handle for reading at most, as a process can't have
+/// any number of files open. The others are read with the one for writes.
+const READERS: usize = 256;
+
+/// How many of them are out of reach from the start, as clients need most of
+/// the files that this process may have open: an eighth is left for these.
+fn withheld(limits: &str) -> usize {
+    let most = limits.lines().find_map(|l| l.strip_prefix("Max open files"))
+        .and_then(|l| l.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok());
+    // Without a number there is no limit.
+    READERS.saturating_sub(most.map_or(READERS, |n| n / 8))
+}
+
+impl Spares {
+    fn new(open: &Arc<AtomicUsize>, readers: &Arc<AtomicUsize>) -> Arc<Spares> {
+        Arc::new(Spares { usual: Mutex::new(None), idle: Mutex::new(Vec::new()), open: open.clone(), readers: readers.clone() })
+    }
+
+    /// Have the usual one open, if there can be another.
+    fn ready(&self, usual: &mut Option<File>, path: &str) {
+        if usual.is_some() { return; }
+        if self.readers.fetch_add(1, Ordering::Relaxed) < READERS {
+            if let Ok(file) = File::open(path) { *usual = Some(file); return; }
+        }
+        self.readers.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// None if there can't be another one now. The usual handle always works.
+    fn take(&self, path: &str) -> Option<File> {
+        if let Some(file) = self.idle.lock().ok()?.pop() { return Some(file); }
+        if self.open.fetch_add(1, Ordering::Relaxed) < SPARES {
+            if let Ok(file) = File::open(path) { return Some(file); }
+        }
+        self.open.fetch_sub(1, Ordering::Relaxed);
+        None
+    }
+
+    fn give(&self, file: File) {
+        if let Ok(mut idle) = self.idle.lock() {
+            if idle.len() < IDLE { idle.push(file); return; }
+        }
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Spares {
+    fn drop(&mut self) {
+        let left = self.idle.lock().map_or(0, |idle| idle.len());
+        self.open.fetch_sub(left, Ordering::Relaxed);
+        if self.usual.lock().map_or(false, |usual| usual.is_some()) { self.readers.fetch_sub(1, Ordering::Relaxed); }
+    }
+}
+
 struct Relation {
-    /// Whoever holds this lock doesn't ask for that of the relations.
+    /// For writes and syncs. Whoever holds this lock doesn't ask for that of
+    /// the relations.
     handle: Arc<Mutex<Handle>>,
+    spares: Arc<Spares>,
     pages: u32,
     allocated: u64,
+    written: Written,
+}
+
+/// Which blocks of a file this server has written since it started. All others
+/// are as the one before it left them.
+#[derive(Default)]
+struct Written {
+    /// It has made the file itself.
+    all: bool,
+    /// A bit for each block, as far as there are any.
+    blocks: Vec<u64>,
+}
+
+impl Written {
+    fn add(&mut self, n: u32) {
+        if self.all { return; }
+        let at = (n / 64) as usize;
+        if at >= self.blocks.len() { self.blocks.resize(at.saturating_add(1), 0); }
+        if let Some(b) = self.blocks.get_mut(at) { *b |= 1 << (n % 64); }
+    }
+
+    fn has(&self, n: u32) -> bool {
+        self.all || self.blocks.get((n / 64) as usize).map_or(false, |b| *b >> (n % 64) & 1 == 1)
+    }
+}
+
+impl Relation {
+    /// Have at least so many pages.
+    fn grow(&mut self, pages: u32) -> Result<(), SqlError> {
+        if pages <= self.pages { return Ok(()); }
+        if offset(pages) > self.allocated {
+            let size = ((offset(pages) - 1) / EXTENT + 1) * EXTENT;
+            let mut h = open(&self.handle)?;
+            h.unsynced = true;
+            h.file.set_len(size).map_err(io_error)?;
+            drop(h);
+            self.allocated = size;
+        }
+        self.pages = pages;
+        Ok(())
+    }
 }
 
 /// Own the directory lock for as long as any relation can be accessed.
@@ -41,6 +158,13 @@ pub struct DataFiles {
     /// Locked for a moment only, never while a page is read or written: every
     /// change of a row asks how many pages there are.
     relations: Mutex<BTreeMap<u32, Relation>>,
+    /// See `Spares::open`.
+    spares: Arc<AtomicUsize>,
+    readers: Arc<AtomicUsize>,
+    /// Where the log ended when the server started, once that is known.
+    end: AtomicU64,
+    /// Whether the server's messages say already that this was too early.
+    told: AtomicBool,
     _lock: File,
 }
 
@@ -68,11 +192,21 @@ fn open(handle: &Mutex<Handle>) -> Result<MutexGuard<'_, Handle>, SqlError> {
     handle.lock().map_err(|_| internal())
 }
 
-fn read(file: &mut File, rel: u32, n: u32, p: &mut Page) -> Result<(), SqlError> {
+/// Read pages from block `n` on, as many as `p` has room for.
+fn read(file: &mut File, rel: u32, n: u32, p: &mut [u8]) -> Result<(), SqlError> {
     file.seek(SeekFrom::Start(offset(n))).map_err(io_error)?;
     file.read_exact(p).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof { invalid(rel, n) } else { io_error(e) }
     })
+}
+
+/// How PostgreSQL writes a position in the log.
+fn position(lsn: u64) -> String { format!("{:X}/{:X}", lsn >> 32, lsn & 0xffff_ffff) }
+
+/// Whether a page as it was read can be used.
+fn sound(rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
+    if !page::checksum_ok(p) || ops::validate(p).is_err() { return Err(invalid(rel, n)); }
+    Ok(())
 }
 
 impl DataFiles {
@@ -91,11 +225,40 @@ impl DataFiles {
                 "lock file \"krait.pid\" already exists".to_string()),
             TryLockError::Error(err) => io_error(err),
         })?;
-        Ok(DataFiles { base, relations: Mutex::new(BTreeMap::new()), _lock: lock })
+        let readers = fs::read_to_string("/proc/self/limits").map_or(0, |limits| withheld(&limits));
+        Ok(DataFiles { base, relations: Mutex::new(BTreeMap::new()), spares: Arc::new(AtomicUsize::new(0)), readers: Arc::new(AtomicUsize::new(readers)),
+            end: AtomicU64::new(u64::MAX), told: AtomicBool::new(false), _lock: lock })
     }
 
     fn files(&self) -> Result<MutexGuard<'_, BTreeMap<u32, Relation>>, SqlError> {
         self.relations.lock().map_err(|_| internal())
+    }
+
+    /// Recovery has found the end of the log. Pages go to their files after the
+    /// log that changed them, so from now on a page with a later change that
+    /// this server hasn't written itself is refused: the log has lost its end,
+    /// and other pages may lack changes that were made before that one.
+    pub fn log_ended(&self, lsn: u64) { self.end.store(lsn, Ordering::Release); }
+
+    /// Refuse a page from the file that has a change from behind that end.
+    pub(crate) fn covered(&self, rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
+        let (at, end) = (page::lsn(p), self.end.load(Ordering::Acquire));
+        // Nearly all pages of a server that has just started end here.
+        if at <= end { return Ok(()); }
+        if self.files()?.get(&rel).map_or(true, |r| r.written.has(n)) { return Ok(()); }
+        if !self.told.swap(true, Ordering::Relaxed) {
+            eprintln!("the write-ahead log has lost its end: block {} of relation base/{} was changed at {}, but the log ended at {} when the server \
+                started. Changes that were committed are missing. Restore the data directory from a backup.", n, rel, position(at), position(end));
+        }
+        Err(invalid(rel, n)
+            .with_detail(format!("The page was changed at {}, but the write-ahead log ended at {} when the server started.", position(at), position(end)))
+            .with_hint("The log has lost its end, and changes that were committed are missing. Restore the data directory from a backup.".to_string()))
+    }
+
+    /// Refuse a page from the file that is damaged or has such a change.
+    pub(crate) fn check(&self, rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
+        sound(rel, n, p)?;
+        self.covered(rel, n, p)
     }
 
     /// Create and open a new relation. Never truncate an existing file.
@@ -104,7 +267,7 @@ impl DataFiles {
         let path = format!("{}/{}", self.base, rel);
         let file = OpenOptions::new().read(true).write(true).create_new(true)
             .open(path.as_str()).map_err(io_error)?;
-        files.insert(rel, Relation { handle: Handle::shared(file), pages: 0, allocated: 0 });
+        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares, &self.readers), pages: 0, allocated: 0, written: Written { all: true, blocks: Vec::new() } });
         Ok(())
     }
 
@@ -138,7 +301,7 @@ impl DataFiles {
         if pages > u32::MAX as u64 {
             return Err(too_large());
         }
-        files.insert(rel, Relation { handle: Handle::shared(file), pages: pages as u32, allocated });
+        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares, &self.readers), pages: pages as u32, allocated, written: Written::default() });
         Ok(())
     }
 
@@ -164,17 +327,16 @@ impl DataFiles {
         let mut files = self.files()?;
         let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
         let n = r.pages;
-        let next = n.checked_add(count).ok_or_else(too_large)?;
-        if count > 0 && offset(next) > r.allocated {
-            let size = ((offset(next) - 1) / EXTENT + 1) * EXTENT;
-            let mut h = open(&r.handle)?;
-            h.unsynced = true;
-            h.file.set_len(size).map_err(io_error)?;
-            drop(h);
-            r.allocated = size;
-        }
-        r.pages = next;
+        r.grow(n.checked_add(count).ok_or_else(too_large)?)?;
         Ok(n)
+    }
+
+    /// Have at least the blocks up to `n`. Several may ask at once, each for
+    /// a block of its own.
+    pub fn extend_to(&self, rel: u32, n: u32) -> Result<(), SqlError> {
+        let mut files = self.files()?;
+        let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
+        r.grow(n.checked_add(1).ok_or_else(too_large)?)
     }
 
     /// The file with block `n`. A file never gets shorter, so the block stays
@@ -187,36 +349,66 @@ impl DataFiles {
         Ok(r.handle.clone())
     }
 
-    /// Reject bad CRCs and malformed layouts before admission to the cache.
+    /// The same for a caller that is about to write the blocks from `first` to
+    /// `last`.
+    fn writing(&self, rel: u32, first: u32, last: u32) -> Result<Arc<Mutex<Handle>>, SqlError> {
+        let mut files = self.files()?;
+        let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
+        if last >= r.pages { return Err(invalid(rel, last)); }
+        for n in first..=last { r.written.add(n); }
+        Ok(r.handle.clone())
+    }
+
+    /// Reject bad CRCs, malformed layouts and pages that are newer than the log
+    /// before admission to the cache.
     pub fn read_page(&self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
-        let handle = self.holding(rel, n)?;
         let mut p = Box::new([0; PAGE_SIZE]);
-        let mut h = open(&handle)?;
-        read(&mut h.file, rel, n, &mut p)?;
-        // Checking takes longer than reading, and others wait for the file.
-        drop(h);
-        if !page::checksum_ok(&p) || ops::validate(&p).is_err() {
-            return Err(invalid(rel, n));
-        }
+        self.fetch(rel, n, 1, &mut *p)?;
+        // Checking takes longer than reading, so nobody waits for the file
+        // meanwhile.
+        self.check(rel, n, &p)?;
         Ok(p)
+    }
+
+    /// Read `count` blocks from `first` on into `bytes`, which has that size,
+    /// beside others that read or write the file.
+    fn fetch(&self, rel: u32, first: u32, count: u32, bytes: &mut [u8]) -> Result<(), SqlError> {
+        let (handle, spares) = {
+            let files = self.files()?;
+            let r = files.get(&rel).ok_or_else(|| missing(rel))?;
+            if first.checked_add(count).map_or(true, |end| end > r.pages) { return Err(invalid(rel, first)); }
+            (r.handle.clone(), r.spares.clone())
+        };
+        let path = format!("{}/{}", self.base, rel);
+        let mut without = false;
+        if let Ok(mut usual) = spares.usual.try_lock() {
+            spares.ready(&mut usual, &path);
+            if let Some(file) = usual.as_mut() { return read(file, rel, first, bytes); }
+            without = true;
+        }
+        // A relation that can't have one for reading takes the other if that
+        // is free.
+        if without {
+            if let Ok(mut h) = handle.try_lock() { return read(&mut h.file, rel, first, bytes); }
+        }
+        match spares.take(&path) {
+            Some(mut file) => {
+                let done = read(&mut file, rel, first, bytes);
+                spares.give(file);
+                done
+            }
+            None => read(&mut open(&handle)?.file, rel, first, bytes),
+        }
     }
 
     /// The bytes of `count` pages from `first` on, as the file has them. The
     /// caller checks each page.
     pub(crate) fn read_run(&self, rel: u32, first: u32, count: u32) -> Result<Vec<u8>, SqlError> {
-        let (handle, end) = {
-            let files = self.files()?;
-            let r = files.get(&rel).ok_or_else(|| missing(rel))?;
-            let end = first.checked_add(count).filter(|end| *end <= r.pages).ok_or_else(|| invalid(rel, first))?;
-            (r.handle.clone(), end)
-        };
-        let size = usize::try_from(offset(end).saturating_sub(offset(first))).map_err(|_| too_large())?;
-        let mut bytes = vec![0; size];
-        let mut h = open(&handle)?;
-        h.file.seek(SeekFrom::Start(offset(first))).map_err(io_error)?;
-        h.file.read_exact(&mut bytes).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof { invalid(rel, first) } else { io_error(e) }
-        })?;
+        // Before the memory is asked for.
+        let pages = self.num_pages(rel)?;
+        if first.checked_add(count).map_or(true, |end| end > pages) { return Err(invalid(rel, first)); }
+        let mut bytes = vec![0; usize::try_from(offset(count)).map_err(|_| too_large())?];
+        self.fetch(rel, first, count, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -224,7 +416,7 @@ impl DataFiles {
     pub fn write_page(&self, rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
         let mut image = *p;
         page::set_checksum(&mut image);
-        let handle = self.holding(rel, n)?;
+        let handle = self.writing(rel, n, n)?;
         let mut h = open(&handle)?;
         h.unsynced = true;
         h.file.seek(SeekFrom::Start(offset(n))).map_err(io_error)?;
@@ -311,6 +503,70 @@ impl DataFiles {
     }
 }
 
+/// How many files a `Lane` has open at most.
+const LANE: usize = 64;
+
+/// A way to the files for one of several threads that each have pages of their
+/// own. It has handles of its own too, as the others would wait for a shared
+/// one during each read and write. Files may only grow meanwhile.
+pub struct Lane {
+    files: Arc<DataFiles>,
+    open: BTreeMap<u32, Own>,
+}
+
+struct Own {
+    file: File,
+    /// At least so many pages exist.
+    pages: u32,
+}
+
+impl Lane {
+    pub fn new(files: Arc<DataFiles>) -> Lane { Lane { files, open: BTreeMap::new() } }
+
+    pub fn files(&self) -> &Arc<DataFiles> { &self.files }
+
+    fn own(&mut self, rel: u32) -> Result<&mut Own, SqlError> {
+        if !self.open.contains_key(&rel) {
+            let pages = self.files.num_pages(rel)?;
+            if self.open.len() >= LANE { self.open.clear(); }
+            let path = format!("{}/{}", self.files.base, rel);
+            let file = OpenOptions::new().read(true).write(true).open(path.as_str()).map_err(io_error)?;
+            self.open.insert(rel, Own { file, pages });
+        }
+        self.open.get_mut(&rel).ok_or_else(internal)
+    }
+
+    /// Whether the relation has block `n`.
+    pub fn has(&mut self, rel: u32, n: u32) -> Result<bool, SqlError> {
+        if n < self.own(rel)?.pages { return Ok(true); }
+        let pages = self.files.num_pages(rel)?;
+        self.own(rel)?.pages = pages;
+        Ok(n < pages)
+    }
+
+    pub fn read_page(&mut self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
+        if !self.has(rel, n)? { return Err(invalid(rel, n)); }
+        let mut p = Box::new([0; PAGE_SIZE]);
+        read(&mut self.own(rel)?.file, rel, n, &mut *p)?;
+        self.files.check(rel, n, &p)?;
+        Ok(p)
+    }
+
+    /// Write pages that follow one another from block `first` on, whose
+    /// checksums are set, with one call.
+    pub fn write_run(&mut self, rel: u32, first: u32, pages: &[u8]) -> Result<(), SqlError> {
+        let count = u32::try_from(pages.len() / PAGE_SIZE).map_err(|_| too_large())?;
+        let last = first.checked_add(count).and_then(|n| n.checked_sub(1)).ok_or_else(too_large)?;
+        if !self.has(rel, last)? { return Err(invalid(rel, last)); }
+        let handle = self.files.writing(rel, first, last)?;
+        let file = &mut self.own(rel)?.file;
+        let written = file.seek(SeekFrom::Start(offset(first))).and_then(|_| file.write_all(pages));
+        // Said afterwards: a sync in between may not have covered all of it.
+        open(&handle)?.unsynced = true;
+        written.map_err(io_error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +605,51 @@ mod tests {
         assert!(files.open_relation(42).is_err());
     }
 
+    /// A page with a change from behind the end of the log is refused, but not
+    /// one that this server has written or whose file it has made.
+    #[test]
+    fn pages_newer_than_the_log_are_refused() {
+        let path = crate::scratch("log_ended");
+        let page_at = |lsn: u64| { let mut p = [0; PAGE_SIZE]; heap_page::init(&mut p); page::set_lsn(&mut p, lsn); p };
+        let files = DataFiles::open(&path).unwrap();
+        files.create(5).unwrap();
+        files.extend_by(5, 200).unwrap();
+        for n in 0..200u32 { files.write_page(5, n, &page_at(u64::from(n) + 1)).unwrap(); }
+        files.log_ended(3);
+        assert!(files.read_page(5, 199).is_ok());
+        drop(files);
+
+        let files = Arc::new(DataFiles::open(&path).unwrap());
+        files.open_relation(5).unwrap();
+        // Nobody knows the end yet.
+        assert!(files.read_page(5, 199).is_ok());
+        files.log_ended(150);
+        let mut lane = Lane::new(files.clone());
+        for n in 0..200u32 {
+            let (one, other) = (files.read_page(5, n), lane.read_page(5, n));
+            assert!(one.is_ok() == (n < 150) && other.is_ok() == (n < 150));
+            let Err(e) = one else { continue; };
+            assert!(e.code == "XX001" && e.message == format!("invalid page in block {} of relation base/5", n));
+            assert!(e.detail == Some(format!("The page was changed at 0/{:X}, but the write-ahead log ended at 0/96 when the server started.", n + 1)) && e.hint.is_some());
+        }
+        assert!(files.told.load(Ordering::Relaxed));
+        files.write_page(5, 170, &page_at(400)).unwrap();
+        let mut two = [page_at(500), page_at(501)];
+        for p in &mut two { page::set_checksum(p); }
+        lane.write_run(5, 191, &two.concat()).unwrap();
+        files.extend(5).unwrap();
+        files.write_page(5, 200, &page_at(600)).unwrap();
+        for n in 150..=200u32 {
+            let ours = [170, 191, 192, 200].contains(&n);
+            assert!(files.read_page(5, n).is_ok() == ours && lane.read_page(5, n).is_ok() == ours);
+        }
+        assert!(files.write_page(5, 201, &page_at(1)).is_err());
+        files.create(6).unwrap();
+        files.extend(6).unwrap();
+        files.write_page(6, 0, &page_at(700)).unwrap();
+        assert!(files.read_page(6, 0).is_ok());
+    }
+
     #[test]
     fn sync_covers_the_files_that_changed() {
         let files = Arc::new(DataFiles::open(&crate::scratch("sync_all")).unwrap());
@@ -371,5 +672,50 @@ mod tests {
         DataFiles::sync_all(&files, &|_| true).unwrap();
         assert!(files.unsynced() == Ok(vec![]));
         assert!(files.sync(7).err().map(|e| e.code) == Some("42P01"));
+    }
+
+    #[test]
+    fn a_busy_file_is_read_with_another_handle() {
+        let files = DataFiles::open(&crate::scratch("spares")).unwrap();
+        files.create(5).unwrap();
+        let mut p = [0; PAGE_SIZE];
+        heap_page::init(&mut p);
+        for n in 0..3 {
+            assert!(files.extend(5) == Ok(n));
+            files.write_page(5, n, &p).unwrap();
+        }
+        let open = || files.spares.load(Ordering::Relaxed);
+        let readers = || files.readers.load(Ordering::Relaxed);
+        let none = readers();
+        assert!(files.read_page(5, 1).is_ok() && open() == 0 && readers() == none + 1);
+        let handle = files.holding(5, 0).unwrap();
+        let spares = files.files().unwrap().get(&5).unwrap().spares.clone();
+        // No read waits for a write.
+        let held = handle.lock().unwrap();
+        for n in 0..3 { assert!(files.read_page(5, n).is_ok()); }
+        assert!(files.read_page(5, 3).err() == Some(invalid(5, 3)));
+        assert!(files.read_run(5, 1, 2).unwrap().len() == 2 * PAGE_SIZE && files.read_run(5, 1, 3).is_err());
+        assert!(open() == 0);
+        drop(held);
+        // Neither a write nor another read waits for a read.
+        let held = spares.usual.lock().unwrap();
+        files.write_page(5, 1, &p).unwrap();
+        files.sync(5).unwrap();
+        for n in 0..3 { assert!(files.read_page(5, n).is_ok()); }
+        assert!(files.read_run(5, 0, 3).is_ok() && open() == 1);
+        drop(held);
+        // They go with the relation.
+        drop(spares);
+        files.drop_relation(5).unwrap();
+        assert!(open() == 0 && readers() == none);
+        // Without a descriptor to spare, all is done with the one for writes.
+        files.readers.store(READERS, Ordering::Relaxed);
+        files.spares.store(SPARES, Ordering::Relaxed);
+        files.create(6).unwrap();
+        for n in 0..3 { files.extend(6).unwrap(); files.write_page(6, n, &p).unwrap(); }
+        for n in 0..3 { assert!(files.read_page(6, n).is_ok()); }
+        assert!(files.read_run(6, 0, 3).is_ok() && open() == SPARES && readers() == READERS);
+        let limit = |n: &str| withheld(&format!("Max processes  9  9  processes\nMax open files            {}   524288   files\n", n));
+        assert!(limit("1024") == 128 && limit("4096") == 0 && limit("10") == 255 && limit("unlimited") == 0 && withheld("") == 0);
     }
 }

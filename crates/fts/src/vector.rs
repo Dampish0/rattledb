@@ -10,7 +10,7 @@ use crate::{error, quote, read_word, MAX_POSITION, MAX_WORD};
 const MAX_POSITIONS: usize = 256;
 
 /// The most lexemes that one vector holds, which bounds what a row or an index has to take.
-const MAX_WORDS: usize = 131_072;
+const MAX_WORDS: usize = 1_048_575;
 
 /// The weight D, C, B or A as 0 to 3.
 pub fn weight_of(position: u16) -> u8 {
@@ -61,7 +61,10 @@ impl Builder {
     pub fn add(&mut self, word: String, position: Option<u16>) {
         let positions = self.words.entry(word).or_default();
         if let Some(position) = position {
-            positions.push(position);
+            // All places after the last one that a vector knows are the same.
+            if positions.last() != Some(&position) {
+                positions.push(position);
+            }
         }
     }
 
@@ -92,13 +95,47 @@ fn normalize(mut positions: Vec<u16>) -> Vec<u16> {
     out
 }
 
+/// The most bytes of words and positions in the vector of a document.
+const MAX_BYTES: usize = 1_048_575;
+
+fn within(bytes: usize) -> Result<(), SqlError> {
+    if bytes <= MAX_BYTES { return Ok(()); }
+    Err(error(codes::PROGRAM_LIMIT_EXCEEDED,
+        &format!("string is too long for tsvector ({bytes} bytes, max {MAX_BYTES} bytes)")))
+}
+
+/// Fails for a lexeme that is longer than PostgreSQL's can be.
+pub fn check_word(word: &str) -> Result<(), SqlError> {
+    if word.len() <= MAX_WORD { return Ok(()); }
+    Err(error(codes::PROGRAM_LIMIT_EXCEEDED,
+        &format!("word is too long ({} bytes, max {MAX_WORD} bytes)", word.len())))
+}
+
 impl Vector {
+    /// Fails if the vector of a document has more words and positions than PostgreSQL's can have.
+    pub fn check_size(&self) -> Result<(), SqlError> { within(self.size()) }
+
+    /// The bytes that PostgreSQL's form of the words and positions takes.
+    pub fn size(&self) -> usize {
+        let mut bytes = 0usize;
+        for word in &self.words {
+            bytes = bytes.saturating_add(word.text.len());
+            // Only a word with positions has their count, at an even place.
+            if !word.positions.is_empty() {
+                bytes = bytes.saturating_add(bytes % 2);
+                bytes = bytes.saturating_add(2).saturating_add(word.positions.len().saturating_mul(2));
+            }
+        }
+        bytes
+    }
+
     /// Parses the text form, such as `'a':1,3A b`.
     pub fn parse(input: &str) -> Result<Vector, SqlError> {
         let syntax = || error(codes::SYNTAX_ERROR, &format!("syntax error in tsvector: \"{input}\""));
         let chars: Vec<char> = input.chars().collect();
         let mut builder = Builder::default();
         let mut at = 0usize;
+        let mut bytes = 0usize;
         loop {
             while chars.get(at).is_some_and(|c| c.is_ascii_whitespace()) {
                 at = at.saturating_add(1);
@@ -107,10 +144,10 @@ impl Vector {
                 break;
             }
             let (word, end) = read_word(&chars, at, false).ok_or_else(syntax)?;
-            if word.len() > MAX_WORD {
-                let message = format!("word is too long ({} bytes, max {MAX_WORD} bytes)", word.len());
-                return Err(error(codes::PROGRAM_LIMIT_EXCEEDED, &message));
-            }
+            check_word(&word)?;
+            // PostgreSQL counts each word here, also one that it has already seen.
+            within(bytes)?;
+            bytes = bytes.saturating_add(word.len());
             at = end;
             if chars.get(at) == Some(&':') {
                 at = at.saturating_add(1);
@@ -148,11 +185,10 @@ impl Vector {
             } else {
                 builder.add(word, None);
             }
-            if builder.words.len() > MAX_WORDS {
-                return Err(error(codes::PROGRAM_LIMIT_EXCEEDED, "string is too long for tsvector"));
-            }
         }
-        Ok(builder.finish())
+        let vector = builder.finish();
+        vector.check_size()?;
+        Ok(vector)
     }
 
     /// The text form, as PostgreSQL prints it.
@@ -192,17 +228,23 @@ impl Vector {
         out
     }
 
-    pub fn receive(bytes: &[u8]) -> Result<Vector, SqlError> {
+    pub fn receive(bytes: &[u8]) -> Result<Vector, SqlError> { Self::read(bytes, false) }
+
+    /// A vector from a stored row. It may be larger than new ones can be:
+    /// 0.5.0 and older checked the limits only in some functions.
+    pub fn stored(bytes: &[u8]) -> Result<Vector, SqlError> { Self::read(bytes, true) }
+
+    fn read(bytes: &[u8], stored: bool) -> Result<Vector, SqlError> {
         let bad = || error(codes::INVALID_PARAMETER_VALUE, "invalid tsvector data");
         let mut reader = Reader { bytes, at: 0 };
         let count = reader.u32().ok_or_else(bad)?;
-        if count as usize > MAX_WORDS {
+        if count as usize > MAX_WORDS && !stored {
             return Err(bad());
         }
         let mut builder = Builder::default();
         for _ in 0..count {
             let text = reader.string().ok_or_else(bad)?;
-            if text.len() > MAX_WORD || text.is_empty() {
+            if text.is_empty() || text.len() > MAX_WORD && !stored {
                 return Err(bad());
             }
             let positions = reader.u16().ok_or_else(bad)?;

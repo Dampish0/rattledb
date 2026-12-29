@@ -10,17 +10,19 @@ mod scan;
 mod part;
 mod bulk;
 mod run;
+mod right;
 mod unlink;
 mod verify;
 
 #[cfg(test)]
 mod tests;
 
-pub use bulk::{distinct, outline, Leaf, NewPages};
-pub use key::{Column, Spec, encode};
-pub use ops::{BtreeOp, apply, LEAF};
+pub use bulk::{distinct, outline, Filling, Laid, Leaf, MadeLeaves, NewPages};
+pub use key::{Column, Plain, Spec, encode, plain_onto, whole};
+pub use ops::{BtreeOp, apply, is_image, redo, LEAF};
 pub use part::Part;
 pub use run::NewPair;
+pub use right::Strip;
 pub use tree::{Append, Bound, Btree, Direction, InsertResult};
 pub use unlink::{Look, Swept};
 pub use storage::Tid;

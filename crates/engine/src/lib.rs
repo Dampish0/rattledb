@@ -3,6 +3,8 @@
 
 mod access_methods;
 mod advance;
+mod sought;
+pub use sought::Sought;
 mod cascades;
 mod dispatch;
 mod event_changes;
@@ -64,6 +66,7 @@ mod record_call;
 mod regtype;
 mod convalidated;
 mod statements;
+mod step;
 pub use prepared_list::{PreparedList, PreparedRow};
 mod vectors;
 pub use convalidated::sets_convalidated;
@@ -92,12 +95,15 @@ mod builtin_rows;
 mod stat_io;
 mod index;
 mod index_ddl;
+mod keying;
 mod system_columns;
 mod partitions;
 mod persistence;
 mod methods;
 mod exclusion;
+mod existing;
 mod refill;
+mod remake;
 mod stored;
 mod stored_fields;
 mod stored_types;
@@ -108,6 +114,7 @@ use store::{Options, Store, Txn, locks};
 use statistics::counters;
 use syscat::{builtin_objects, metadata};
 mod bind;
+mod own_binary;
 mod params;
 mod places;
 mod snapshot;
@@ -115,6 +122,7 @@ mod prepared;
 mod private_ddl;
 pub use private_ddl::{may_define,may_define_locally};
 mod ahead;
+mod early;
 mod copy;
 pub use params::{parameter_type, Description, Kept, Schema};
 pub use builtin_domains::{converted_parameter,element_parameter};
@@ -126,9 +134,11 @@ pub use exclusion::{end_exclusion, hand_over_exclusion};
 /// once every session has ended. Reported at shutdown for leak checks.
 pub fn exclusion_announcements() -> usize { am::registry::len() }
 pub use ahead::ahead;
-pub use copy::{CopyTarget, Fields, COPY_TEXT, Copied, CopyRows};
+pub use early::{Early, Held};
+pub use copy::{CopyTarget, Plan, Fields, COPY_TEXT, Copied, CopyRows};
 pub use trigger::{Maker, Ready, COPY_ROWS};
 pub use query::parallel::Crew;
+pub use query::point::{Hit, List, Point};
 mod catalog;
 mod comments;
 mod objects;
@@ -142,6 +152,7 @@ mod casts;
 mod collations;
 mod languages;
 mod eval;
+mod quals;
 mod query;
 mod window;
 mod stats;
@@ -150,10 +161,11 @@ mod attach;
 mod inherit;
 mod inline;
 mod shared;
+mod seldom;
 mod frames;
 mod inherit_ddl;
 mod maintain;
-pub use maintain::{Sample as AnalyzeSample, Target as AnalyzeTarget};
+pub use maintain::{Sample as AnalyzeSample, Target as AnalyzeTarget, VacuumTargets};
 mod merge;
 mod cursors;
 pub use cursors::Cursors;
@@ -216,7 +228,7 @@ use catalog::{display, ColumnDef, Row, Table};
 use eval::{eval, holds, AggState};
 
 /// The `server_version` reported to clients: the PostgreSQL version rattleDB speaks, then rattleDB's own.
-pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.5.1-alpha)";
+pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.6.0-alpha)";
 
 /// PostgreSQL's limit on the columns of a table.
 const MAX_COLUMNS: usize = 1600;
@@ -315,6 +327,11 @@ pub struct Engine {
     counters: counters::Counters,
     reserved: BTreeSet<String>,
     batch: RefCell<Option<Txn>>,
+    /// Handles that the last transaction had and the next one uses again. All
+    /// sessions share what they lead to, and counting each use of it there
+    /// would keep the processors waiting for each other.
+    sequencer: Option<store::Sequencer>,
+    manager: Option<std::sync::Arc<store::locks::Manager>>,
     objects: shared::Shared<functions_user::Catalog>,
     runtime: functions_user::Runtime,
     stack: functions_user::CallStack,
@@ -469,7 +486,13 @@ fn bind_default(column: &ColumnDef, db: literals::Session) -> Result<Bound, SqlE
                     if name=="nextval" { *name="#identity".to_string(); }
                 }
             }
-            binder.assign(b, column)
+            let mut b = binder.assign(b, column)?;
+            // Its row is shown before it's read back, which names it.
+            if let (None, Kind::Const(Value::Enum(3734, oid @ 16384.., _))) = (db, &b.kind) {
+                let text = Bound { kind: Kind::Const(Value::Text(oid.to_string())), ty: Type::Text, typmod: -1, pos: b.pos };
+                b.kind = Kind::Call(literals::KEPT_CONFIGURATION.to_string(), vec![text]);
+            }
+            Ok(b)
         }
         None => Ok(Bound { kind: Kind::Const(Value::Null), ty: column.ty, typmod: column.typmod(), pos: 0 }),
     }

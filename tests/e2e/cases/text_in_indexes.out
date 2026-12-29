@@ -1,0 +1,276 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP SCHEMA IF EXISTS ti_r CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+-- setup
+DROP TABLE IF EXISTS ti_t, ti_g, ti_g2;
+--
+(setup: output not checked)
+
+=== #3 (line 7)
+-- setup
+DROP TYPE IF EXISTS ti_e;
+--
+(setup: output not checked)
+
+=== #4 (line 8)
+create type ti_e as enum ('A','B');
+--
+tag: CREATE TYPE
+
+=== #5 (line 9)
+create table ti_t(e ti_e, n name, c "char", d date, ts timestamptz, x text, v varchar);
+--
+tag: CREATE TABLE
+
+=== #6 (line 10)
+create index on ti_t (lower(e::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #7 (line 11)
+create index on ti_t ((e::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #8 (line 12)
+create index on ti_t ((d::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #9 (line 13)
+create index on ti_t ((ts::date));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #10 (line 14)
+create index on ti_t ((x || e));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #11 (line 15)
+create index on ti_t ((x || d));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #12 (line 16)
+create index on ti_t (lower(n::text));
+--
+tag: CREATE INDEX
+
+=== #13 (line 17)
+create index on ti_t ((x::ti_e));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #14 (line 18)
+create index on ti_t (x) where e::text = 'A';
+--
+ERROR 42P17 functions in index predicate must be marked IMMUTABLE
+
+=== #15 (line 19)
+create index on ti_t ((array[e]::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #16 (line 20)
+create index on ti_t ((array[x]::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #17 (line 21)
+create index on ti_t ((array[e]::text[]));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #18 (line 22)
+create index on ti_t ((concat(x, x)));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #19 (line 23)
+create index on ti_t ((row(x)::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #20 (line 24)
+create table ti_g(e ti_e, t text generated always as (e::text) stored);
+--
+ERROR 42P17 generation expression is not immutable
+
+=== #21 (line 25)
+create table ti_g2(d date, t text generated always as (d::text) stored);
+--
+ERROR 42P17 generation expression is not immutable
+
+=== #22 (line 26)
+drop table ti_t;
+--
+tag: DROP TABLE
+
+=== #23 (line 27)
+drop type ti_e;
+--
+tag: DROP TYPE
+
+=== #24 (line 28)
+create schema ti_r;
+--
+tag: CREATE SCHEMA
+
+=== #25 (line 29)
+create type ti_r.p as (a int, b text);
+--
+tag: CREATE TYPE
+
+=== #26 (line 30)
+create type ti_r.pi as (a int, b int);
+--
+tag: CREATE TYPE
+
+=== #27 (line 31)
+create table ti_r.t(x int, a int[], p ti_r.p, d date, pa ti_r.p[], pi ti_r.pi, ta text[], fa float8[], da date[], j json, jb jsonb, r int4range);
+--
+tag: CREATE TABLE
+
+=== #28 (line 32)
+create index on ti_r.t((row(x)::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #29 (line 33)
+create index on ti_r.t((row(x,x)::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #30 (line 34)
+create index on ti_r.t((p::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #31 (line 35)
+create index on ti_r.t((pi::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #32 (line 36)
+create index on ti_r.t((a::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #33 (line 37)
+create index on ti_r.t((ta::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #34 (line 38)
+create index on ti_r.t((fa::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #35 (line 39)
+create index on ti_r.t((pa::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #36 (line 40)
+create index on ti_r.t((d::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #37 (line 41)
+create index on ti_r.t((jb::text));
+--
+tag: CREATE INDEX
+
+=== #38 (line 42)
+create index on ti_r.t((r::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #39 (line 43)
+create index on ti_r.t((row(x)::text::varchar));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #40 (line 44)
+create index on ti_r.t((x::text));
+--
+tag: CREATE INDEX
+
+=== #41 (line 45)
+create index on ti_r.t((row(x) = row(1)));
+--
+tag: CREATE INDEX
+
+=== #42 (line 46)
+create index on ti_r.t((pi = row(1,2)::ti_r.pi));
+--
+tag: CREATE INDEX
+
+=== #43 (line 47)
+create index on ti_r.t((p = '(1,2)'::ti_r.p));
+--
+tag: CREATE INDEX
+
+=== #44 (line 48)
+create index on ti_r.t(('{1,2}'::text::int[]));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #45 (line 49)
+create table ti_r.g(x int, y text generated always as (row(x)::text) stored);
+--
+ERROR 42P17 generation expression is not immutable
+
+=== #46 (line 50)
+create table ti_r.g2(x ti_r.p, y text generated always as (x::text) stored);
+--
+ERROR 42P17 generation expression is not immutable
+
+=== #47 (line 51)
+create table ti_r.g3(x int, primary key (x)) partition by range ((row(x)::text));
+--
+ERROR 42P17 functions in partition key expression must be marked IMMUTABLE
+
+=== #48 (line 52)
+create index on ti_r.t((concat(x, 'a')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #49 (line 53)
+create index on ti_r.t((x || 'a'));
+--
+tag: CREATE INDEX
+
+=== #50 (line 54)
+create index on ti_r.t((row(x) || 'a'));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #51 (line 55)
+create index on ti_r.t((a || 'a'::text));
+--
+ERROR 42883 operator does not exist: integer[] || text [position 27]
+
+=== #52 (line 56)
+create index on ti_r.t((p || 'a'::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #53 (line 57)
+create index on ti_r.t((format('%s', x)));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #54 (line 58)
+drop schema ti_r cascade;
+--
+notice: NOTICE 00000 drop cascades to 3 other objects
+tag: DROP SCHEMA

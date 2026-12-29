@@ -31,7 +31,7 @@ Unreadable files, invalid records and duplicate usernames stop startup. After an
 
 Use one record per line. A TCP record has five fields, `host DATABASE USER ADDRESS METHOD`. A `local DATABASE USER METHOD` record omits the address.
 
-- `host` matches either transport. `hostssl` requires TLS and `hostnossl` requires plaintext. `local` never matches. Client certificates and `clientcert` are unsupported.
+- `host` matches either transport. `hostssl` requires TLS and `hostnossl` requires plaintext. `local` is for connections over the [Unix socket](operations.md#unix-socket) and matches nothing else, and no other type matches those. Client certificates and `clientcert` are unsupported.
 - Database and user fields accept literal case-sensitive names, `all` and comma lists. Database also accepts `sameuser`, meaning the requested database equals the startup username. An omitted or empty database defaults to that username.
 - Address accepts `all` or an IPv4 or IPv6 CIDR, including the prefix length. Families match separately. rattleDB uses the TCP peer unless [trusted PROXY v2](tls-proxy.md#proxy-protocol-v2) supplies the address and TLS status.
 - Use double quotes around individual names with spaces, commas or `#`. Double a quote inside a quoted name. Quoted keywords such as `"all"` match literally. Outside quotes, `#` starts a comment. A final backslash joins the following physical line before comment processing.
@@ -43,6 +43,7 @@ Use one record per line. A TCP record has five fields, `host DATABASE USER ADDRE
 | `reject` | Deny with `FATAL 28000`. No matching rule also gives `28000` with a separate diagnostic. |
 | `scram-sha-256` | Require a SCRAM verifier. Preferred method. |
 | `md5` | Challenge an MD5 verifier with a random four-byte salt. Automatically use SCRAM for a SCRAM verifier. |
+| `peer` | Only for `local`: the login name has to be that of the system user who runs the client, or it is `28000`. No password is asked for. `ident` means the same in a `local` record. |
 | `password` | Send a cleartext password request and check against either verifier type. Anyone observing the connection can read the password. |
 
 Failed authentication never falls through to another rule. Wrong passwords, unknown users and incompatible verifiers give `FATAL 28P01` for a completed exchange. Absent or unusable SCRAM credentials get a mock exchange with a per-user salt stable until restart. Missing users under `md5` also negotiate SCRAM. Mixed verifier types and nondefault iteration counts can therefore be visible during negotiation. Use consistent SCRAM settings for all users.

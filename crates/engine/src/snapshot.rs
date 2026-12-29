@@ -7,6 +7,14 @@ use store::{SnapshotGuard, Budget, Csn};
 /// How many edits are worth another thread when they are installed.
 const HELPED: usize = 5000;
 
+/// Threads that help with so many edits. Most commits have a few and need
+/// none, so they don't look the parameters up either.
+fn helpers(settings: &Settings, edits: usize) -> Option<Crew> {
+    let wanted = edits / HELPED;
+    if wanted == 0 { return None; }
+    Some(Crew::hired(wanted.min(settings.whole("max_parallel_workers_per_gather")),settings.whole("max_parallel_workers")))
+}
+
 impl Engine {
     pub fn pin(&mut self, root: SnapshotGuard) -> Result<(),SqlError> {
         if let Some(tx) = self.batch.get_mut().as_mut() {
@@ -14,7 +22,8 @@ impl Engine {
         } else {
             self.tx_start = micros()?;
             let mut tx = Txn::reader(root);
-            tx.attach_sequencer(self.store().ok().map(|s| s.sequencer()));
+            let kept = self.sequencer.take();
+            tx.attach_sequencer(self.store().ok().map(|s| match kept { Some(q) if q.serves(s) => q, _ => s.sequencer() }));
             *self.batch.get_mut() = Some(tx);
         }
         Ok(())
@@ -35,13 +44,12 @@ impl Engine {
             if !old.read_view() { return Err(no_transaction()); }
             let mut marks: Vec<_> = self.savepoints.iter().map(|(_,m,_,_,_)|*m).collect();
             // Others wait for a large load to be over.
-            let crew = Crew::hired((old.edit_count() / HELPED).min(self.settings.whole("max_parallel_workers_per_gather")),
-                self.settings.whole("max_parallel_workers"));
-            writer.helpers = crew.size();
+            let crew = helpers(&self.settings,old.edit_count());
+            writer.helpers = crew.as_ref().map_or(0,Crew::size);
             writer.take_prebuilt(old);
-            if let Err(e) = old.replay(&mut writer,&mut marks) {
-                writer.abort()?;
-                return Err(e);
+            match old.replay(&mut writer,&mut marks) {
+                Ok(moved) => self.temporary.cursors.moved(moved,self.savepoints.len()),
+                Err(e) => { writer.abort()?; return Err(e); }
             }
             writer.temp = std::mem::take(&mut old.temp);
             writer.attach_ssi(old.ssi_session());
@@ -52,15 +60,46 @@ impl Engine {
         Ok(None)
     }
 
+    /// Whether this transaction has the store to itself without having changed
+    /// anything or having anything open that reads on.
+    pub fn untouched(&self) -> bool {
+        self.tx().map_or(false,|t| t.untouched()) && !self.wrote() && !self.deferred_events() && !self.own_definitions()
+            && !self.temporary.large.any()
+    }
+
+    /// The inverse of `install` for such a transaction: it gives the store back
+    /// and goes on with a snapshot without content (`store::hollow`).
+    pub fn step_aside(&mut self, budget: &Budget, csn: Csn, schema: u64) -> Result<(),SqlError> {
+        let sequencer = self.sequencer.take().filter(|q| self.store().map_or(false,|s| q.serves(s)));
+        let sequencer = match sequencer { Some(q) => Some(q), None => Some(self.store()?.sequencer()) };
+        let mut marks: Vec<_> = self.savepoints.iter().map(|(_,m,_,_,_)| *m).collect();
+        let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
+        tx.step_aside(budget,csn,schema,&mut marks)?;
+        tx.attach_sequencer(sequencer);
+        for ((_,mark,_,_,_),new) in self.savepoints.iter_mut().zip(marks) { *mark = new; }
+        Ok(())
+    }
+
+    /// Whether it reads such a snapshot.
+    pub fn is_hollow(&self) -> bool { self.tx().map_or(false,|t| t.is_hollow()) }
+
+    /// Others have committed since this transaction had the store.
+    pub fn displaced(&self) { self.temporary.cursors.displaced(); }
+
     /// Bring what COMMIT will change to memory and make the pages of a load,
     /// before others wait for it.
     pub fn warm(&mut self) {
         let Ok(store) = self.store().cloned() else { return; };
-        let (few,limit) = (self.settings.whole("max_parallel_workers_per_gather"),self.settings.whole("max_parallel_workers"));
         let Some(tx) = self.batch.get_mut().as_mut() else { return; };
+        let crew = helpers(&self.settings,tx.edit_count());
+        tx.prebuild(&store,crew.as_ref().map_or(0,Crew::size));
         store.warm(tx);
-        let crew = Crew::hired((tx.edit_count() / HELPED).min(few),limit);
-        tx.prebuild(&store,crew.size());
+    }
+
+    /// Whether what `warm` made fits the newest commit, `root`. The caller has
+    /// the installer lease.
+    pub fn meets(&mut self, root: Option<&SnapshotGuard>) -> bool {
+        self.batch.get_mut().as_mut().map_or(true, |tx| tx.meet(root))
     }
 
     pub fn pending(&self) -> bool { self.tx().map_or(false, |t|t.pending()) }
@@ -104,6 +143,9 @@ impl Engine {
     pub fn ssi_write_set(&self, prior: Option<&SnapshotGuard>) -> store::ssi::WriteSet {
         self.tx().map_or_else(|_| store::ssi::WriteSet::everything(), |t| t.write_set(prior))
     }
+
+    /// The lock manager that the last transaction used, for the next one.
+    pub fn take_manager(&mut self) -> Option<std::sync::Arc<locks::Manager>> { self.manager.take() }
 
     pub fn clear_probe(&mut self) {
         if let Some(tx) = self.batch.get_mut() {

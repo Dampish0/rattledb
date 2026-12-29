@@ -1,0 +1,208 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP TABLE IF EXISTS lt_r;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+-- setup
+DROP FUNCTION IF EXISTS lt_nn(int);
+--
+(setup: output not checked)
+
+=== #3 (line 6)
+create table lt_r(id int primary key, k int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 7)
+insert into lt_r select g, g/3 from generate_series(1,12) g;
+--
+tag: INSERT 0 12
+
+=== #5 (line 8)
+select id from lt_r tablesample system (100) order by id limit 2 for update;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+tag: SELECT 2
+
+=== #6 (line 9)
+select id from lt_r tablesample bernoulli (0) for share;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #7 (line 10)
+select id from lt_r order by k fetch first 2 rows with ties for update;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+tag: SELECT 2
+
+=== #8 (line 11)
+select id, k from lt_r order by k fetch first 4 rows with ties for update skip locked;
+--
+ERROR 42601 SKIP LOCKED and WITH TIES options cannot be used together
+
+=== #9 (line 12)
+select id, k from lt_r order by k fetch first 4 rows with ties for share nowait;
+--
+columns: id (int4 23) | k (int4 23)
+row: 1 | 0
+row: 2 | 0
+row: 3 | 1
+row: 4 | 1
+row: 5 | 1
+tag: SELECT 5
+
+=== #10 (line 13)
+select id from lt_r order by k offset 1 fetch first 4 rows with ties for no key update;
+--
+columns: id (int4 23)
+row: 2
+row: 3
+row: 4
+row: 5
+tag: SELECT 4
+
+=== #11 (line 14)
+select x.id, l.z from (lt_r x cross join lateral (select x.id * 2 z) l) where x.id < 3 order by 1;
+--
+columns: id (int4 23) | z (int4 23)
+row: 1 | 2
+row: 2 | 4
+tag: SELECT 2
+
+=== #12 (line 15)
+select x.id, l.z from (lt_r x left join lateral (select y.k z from lt_r y where y.id = x.k) l on true) order by 1;
+--
+columns: id (int4 23) | z (int4 23)
+row: 1 | NULL
+row: 2 | NULL
+row: 3 | 0
+row: 4 | 0
+row: 5 | 0
+row: 6 | 0
+row: 7 | 0
+row: 8 | 0
+row: 9 | 1
+row: 10 | 1
+row: 11 | 1
+row: 12 | 1
+tag: SELECT 12
+
+=== #13 (line 16)
+select a.id, x.id, l.z from lt_r a, (lt_r x cross join lateral (select x.id + a.id z) l) where a.id < 3 and x.id < 3 order by 1,2;
+--
+columns: id (int4 23) | id (int4 23) | z (int4 23)
+row: 1 | 1 | 2
+row: 1 | 2 | 3
+row: 2 | 1 | 3
+row: 2 | 2 | 4
+tag: SELECT 4
+
+=== #14 (line 17)
+select a.id, l.z from lt_r a join (lt_r x cross join lateral (select x.id + 1 z) l) on a.id = x.id where a.id < 3 order by 1;
+--
+columns: id (int4 23) | z (int4 23)
+row: 1 | 2
+row: 2 | 3
+tag: SELECT 2
+
+=== #15 (line 18)
+select a.id, j.z from lt_r a join (lt_r x cross join lateral (select x.id + 1 z) l) j on a.id = j.id where a.id < 3 order by 1;
+--
+columns: id (int4 23) | z (int4 23)
+row: 1 | 2
+row: 2 | 3
+tag: SELECT 2
+
+=== #16 (line 19)
+select x.id, g from (lt_r x cross join generate_series(1, x.id) g) where x.id < 4 order by 1, 2;
+--
+columns: id (int4 23) | g (int4 23)
+row: 1 | 1
+row: 2 | 1
+row: 2 | 2
+row: 3 | 1
+row: 3 | 2
+row: 3 | 3
+tag: SELECT 6
+
+=== #17 (line 20)
+select a.id, x.id, l.z from lt_r a left join (lt_r x join lateral (select a.id + 1 z) l on true) on true where a.id < 3 and x.id < 3 order by 1,2;
+--
+columns: id (int4 23) | id (int4 23) | z (int4 23)
+row: 1 | 1 | 2
+row: 1 | 2 | 2
+row: 2 | 1 | 3
+row: 2 | 2 | 3
+tag: SELECT 4
+
+=== #18 (line 21)
+select a.id, x.id, l.z from lt_r a right join (lt_r x join lateral (select a.id + 1 z) l on true) on true;
+--
+ERROR 42P10 invalid reference to FROM-clause entry for table "a" [position 76]
+
+=== #19 (line 22)
+do $$ begin raise notice 'one'; raise exception 'two'; end $$;
+--
+notice: NOTICE 00000 one
+ERROR P0001 two
+
+=== #20 (line 23)
+create function lt_nn(int) returns int language plpgsql as $$ begin raise notice 'n %', $1; if $1 > 2 then raise exception 'bad'; end if; return $1; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #21 (line 24)
+select lt_nn(id) from lt_r order by id;
+--
+notice: NOTICE 00000 n 1
+notice: NOTICE 00000 n 2
+notice: NOTICE 00000 n 3
+ERROR P0001 bad
+
+=== #22 (line 25)
+do $$ begin raise notice 'one'; raise warning 'w'; perform 1/0; end $$;
+--
+notice: NOTICE 00000 one
+notice: WARNING 01000 w
+ERROR 22012 division by zero
+
+=== #23 (line 26)
+create table if not exists lt_r(id int);
+--
+notice: NOTICE 42P07 relation "lt_r" already exists, skipping
+tag: CREATE TABLE
+
+=== #24 (line 27)
+drop table if exists lt_none;
+--
+notice: NOTICE 00000 table "lt_none" does not exist, skipping
+tag: DROP TABLE
+
+=== #25 (line 29)
+-- multi
+drop table if exists lt_none; select 1/0;
+-- end
+--
+notice: NOTICE 00000 table "lt_none" does not exist, skipping
+tag: DROP TABLE
+ERROR 22012 division by zero
+
+=== #26 (line 31)
+drop table lt_r;
+--
+tag: DROP TABLE
+
+=== #27 (line 32)
+drop function lt_nn(int);
+--
+tag: DROP FUNCTION

@@ -254,7 +254,6 @@ pub fn apply(name: &str,a: &[Value],ty: Type,zone: types::Zone) -> Res<Value> {
         ("||/",[Float8(x)]) => Float8(x.cbrt()),
         ("uuid_extract_version",[Uuid(u)]) => u.extract_version().map_or(Null,Int2),
         ("uuid_extract_timestamp",[Uuid(u)]) => match u.extract_timestamp() { Some(t) => Temporal(types::from_unix_micros(t)?),None => Null },
-        ("gen_random_uuid",[]) => Uuid(builtins::uuid::gen_random_uuid()?),
         ("~",[x]) if integer(ty) => bits(name,x,&Null)?,
         ("&" | "|" | "#" | "<<" | ">>",[x,y]) if integer(ty) => bits(name,x,y)?,
         ("pi",[]) => Float8(math::PI),

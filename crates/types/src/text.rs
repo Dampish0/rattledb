@@ -323,13 +323,16 @@ fn parse_tid(input: &str) -> Option<Value> {
     let (_,rest) = input.split_once('(')?;
     let (block,rest) = rest.split_once(',')?;
     let (line,_) = rest.split_once(')')?;
-    Some(Value::Tid(block.trim_start().parse().ok()?,line.trim_start().parse().ok()?))
+    // A block number is read as C's strtoul does: -1 is the last one.
+    let block = block.trim_start().parse::<i64>().ok()?;
+    let block = u32::try_from(block).ok().or_else(|| i32::try_from(block).ok().map(|n| n as u32))?;
+    Some(Value::Tid(block,line.trim_start().parse().ok()?))
 }
 
 /// An interval literal of a type with fields or a precision: the fields say
 /// what a number without a unit counts, and the rest is cut off.
-pub fn parse_interval_of(input: &str, typmod: i32) -> Result<Value, SqlError> {
-    let value = datetime::parse_interval(input, &datetime::interval_fields(typmod))?;
+pub fn parse_interval_of(input: &str, typmod: i32, style: Intervals) -> Result<Value, SqlError> {
+    let value = datetime::parse_interval_as(input, &datetime::interval_fields(typmod), style)?;
     datetime::temporal_modify(&value, typmod).map(Value::Temporal)
 }
 

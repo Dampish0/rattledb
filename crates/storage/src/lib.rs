@@ -9,16 +9,16 @@ pub mod heap;
 mod free_space;
 mod copied;
 
-pub use heap::{Append, Heap, LoggedOp, Part, RunLog, Tid};
+pub use heap::{Append, EditLog, Heap, LoggedOp, Part, RunLog, Tid};
 
 pub use copied::Copied;
 
 pub use buffer::{BufferPool, ReadGuard, WalFlush, WriteGuard};
 
-pub use file::DataFiles;
+pub use file::{DataFiles, Lane};
 
 pub use page::{Page, PAGE_SIZE};
-pub use ops::{PageOp, apply};
+pub use ops::{IMAGE, PageOp, apply, is_image, redo};
 use types::SqlError;
 
 fn corrupt() -> SqlError {

@@ -15,6 +15,8 @@ impl array::Element for Value {
     fn compare(&self, rhs: &Self) -> Ordering {
         compare(self,rhs).ok().flatten().unwrap_or_else(|| self.output().cmp(&rhs.output()))
     }
+    // Shapes are equal within a tolerance, and a record holds any value.
+    fn sortable(&self) -> bool { !matches!(self, Value::Geo(_) | Value::Record(..)) }
     fn extra(&self) -> usize {
         match self {
             Value::Text(s) | Value::Bpchar(s) | Value::Citext(s) | Value::Xml(s) => s.len(),
@@ -36,7 +38,7 @@ pub fn item(v: Value) -> Option<Value> { if v.is_null() { None } else { Some(v) 
 pub fn vector(element: Type, items: Vec<Value>) -> array::Result<Value> {
     let n = i32::try_from(items.len()).map_err(|_| invalid())?;
     let a = Array::new(vec![(n,1)],items.into_iter().map(item).collect())?;
-    Ok(Value::Array(element,Box::new(a)))
+    Ok(Value::Array(element,std::sync::Arc::new(a)))
 }
 
 pub fn strings(items: Vec<Option<String>>) -> array::Result<Value> {
@@ -57,7 +59,7 @@ pub fn parse(ty: Type, s: &str, clock: Clock) -> array::Result<Value> {
     for x in raw {
         items.push(match x { Some(t) => Some(parse_in(element,&t,clock)?), None => None });
     }
-    Ok(Value::Array(element,Box::new(Array::new(shape,items)?)))
+    Ok(Value::Array(element,std::sync::Arc::new(Array::new(shape,items)?)))
 }
 
 pub fn map(a: &Array<Value>, target: Type, f: impl Fn(&Value) -> array::Result<Value>) -> array::Result<Value> {
@@ -65,7 +67,7 @@ pub fn map(a: &Array<Value>, target: Type, f: impl Fn(&Value) -> array::Result<V
     for x in a.unnest() {
         values.push(match x { Some(v) => item(f(v)?), None => None });
     }
-    Ok(Value::Array(target,Box::new(Array::new(a.shape().to_vec(),values)?)))
+    Ok(Value::Array(target,std::sync::Arc::new(Array::new(a.shape().to_vec(),values)?)))
 }
 
 pub fn output(element: Type, a: &Array<Value>, zone: Zone) -> String {

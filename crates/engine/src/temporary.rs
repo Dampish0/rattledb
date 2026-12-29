@@ -303,7 +303,7 @@ impl Engine {
         let mut t = self.tables.get(&key).cloned().ok_or_else(no_transaction)?;
         if let Some(a)=action { self.temporary.actions.insert(t.oid,a); }
         if let Some(plan) = plan {
-            t.columns = views::columns(&plan,cols)?;
+            t.columns = views::columns(self,&plan,cols)?;
             self.domain_sizes(&mut t.columns);
             for c in &t.columns { crate::system_columns::reserved(&c.name)?; self.type_usage(c.ty,c.domain)?; }
             t.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;

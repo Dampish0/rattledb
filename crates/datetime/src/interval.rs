@@ -57,6 +57,8 @@ struct Parts<'a> {
     seen: u32,
     /// There was a time of day such as `10:20`.
     clock: bool,
+    /// The minus of the first field is for all of them.
+    negative: bool,
 }
 
 fn unsigned(s: &str) -> &str {
@@ -65,6 +67,8 @@ fn unsigned(s: &str) -> &str {
 
 impl Parts<'_> {
     fn bad(&self) -> SqlError { syntax(Interval,self.src) }
+
+    fn sign(&self, word: &str) -> i128 { if self.negative || word.starts_with('-') { -1 } else { 1 } }
 
     /// Whether the time is more microseconds than an interval holds.
     fn long(&self) -> bool { self.time < i64::MIN as i128 || self.time > i64::MAX as i128 }
@@ -80,7 +84,7 @@ impl Parts<'_> {
         if (a.is_empty() && b.is_empty()) || !a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) {
             return Err(self.bad());
         }
-        let sign: i128 = if raw.starts_with('-') { -1 } else { 1 };
+        let sign = self.sign(raw);
         let n = if a.is_empty() { 0 } else {
             let v = a.parse::<u64>().map_err(|_| overflow(self.src))?;
             if v > (1u64 << 63) { return Err(overflow(self.src)); }
@@ -134,7 +138,7 @@ impl Parts<'_> {
         let mut words = s.split_whitespace().peekable();
         while let Some(word) = words.next() {
             let raw = unsigned(word);
-            let sign = if word.starts_with('-') { -1 } else { 1 };
+            let sign = self.sign(word);
             if raw.contains(':') {
                 self.clock = true;
                 let us = parse::clock(raw,None,q == "minute to second").ok_or_else(|| self.bad())?;
@@ -154,8 +158,8 @@ impl Parts<'_> {
                 } else {
                     let u = match words.peek() {
                         Some(next) if next.contains(':') => "day",
-                        // `1 2` DAY TO HOUR: the last number counts hours.
-                        Some(next) if q == "day to hour" && !next.starts_with(|c: char| c.is_ascii_alphabetic()) => "day",
+                        // `1 2` HOUR or DAY TO HOUR: the last number counts hours.
+                        Some(next) if matches!(q,"hour" | "day to hour") && !next.starts_with(|c: char| c.is_ascii_alphabetic()) => "day",
                         Some(_) => words.next().ok_or_else(|| self.bad())?,
                         None => q.split_whitespace().last().unwrap_or("second"),
                     };
@@ -215,13 +219,17 @@ fn apart(s: &str) -> String {
 
 /// Parse an interval with a SQL field qualifier such as "day" or "hour to second".
 /// An empty qualifier selects the full interval range.
-pub fn parse_interval(src: &str, qualifier: &str) -> Res<Temporal> {
+pub fn parse_interval(src: &str, qualifier: &str) -> Res<Temporal> { parse_interval_as(src,qualifier,Intervals::Postgres) }
+
+/// The same under an IntervalStyle. With the SQL standard's a leading minus is
+/// for every field, unless a later one has a sign too.
+pub fn parse_interval_as(src: &str, qualifier: &str, style: Intervals) -> Res<Temporal> {
     if src.len() > 128 || qualifier.len() > 32 { return Err(syntax(Interval,src)); }
     // Only the ISO 8601 form is read as it stands.
     let lower = src.trim().to_ascii_lowercase();
     let text = if lower.starts_with('p') { lower } else { apart(&parse::spaced(&lower)) };
     let q = qualifier.trim().to_ascii_lowercase();
-    let mut p = Parts { src,years:0,months:0,days:0,time:0,seen:0,clock:false };
+    let mut p = Parts { src,years:0,months:0,days:0,time:0,seen:0,clock:false,negative:false };
     let s = text.as_str();
     if matches!(s,"infinity" | "+infinity" | "-infinity") { return infinite(Interval,s.starts_with('-')); }
     if let Some(iso) = s.strip_prefix('p').filter(|_| src.trim_start().starts_with(['p','P'])) {
@@ -231,6 +239,9 @@ pub fn parse_interval(src: &str, qualifier: &str) -> Res<Temporal> {
         } else { p.iso(iso,false)?; }
     } else {
         let body = s.strip_prefix('@').unwrap_or(s).trim();
+        let mut words = body.split_whitespace();
+        p.negative = style == Intervals::Standard && words.next().map_or(false,|w| w.starts_with('-'))
+            && !words.any(|w| w.starts_with(['-','+']));
         if let Some(v) = body.strip_suffix("ago") {
             p.standard(v,&q)?;
             p.years = -p.years;

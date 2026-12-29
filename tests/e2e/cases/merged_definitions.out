@@ -1,0 +1,185 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP SCHEMA IF EXISTS merged_a, merged_b, merged_c, merged_d CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+-- setup
+DROP ROLE IF EXISTS merged_user;
+--
+(setup: output not checked)
+
+=== #3 (line 6)
+CREATE ROLE merged_user;
+--
+tag: CREATE ROLE
+
+=== #4 (line 7)
+DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO merged_user', current_database()); END $$;
+--
+tag: DO
+
+=== #5 (line 8)
+SET ROLE merged_user;
+--
+tag: SET
+
+=== #6 (line 9)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #7 (line 10)
+CREATE SCHEMA merged_a;
+--
+tag: CREATE SCHEMA
+transaction status: T
+
+=== #8 (line 11)
+DO $$ BEGIN CREATE TABLE merged_a.t (a int); PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END $$;
+--
+tag: DO
+transaction status: T
+
+=== #9 (line 12)
+CREATE SCHEMA merged_b;
+--
+tag: CREATE SCHEMA
+transaction status: T
+
+=== #10 (line 13)
+SAVEPOINT s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #11 (line 14)
+CREATE TABLE merged_b.t (a int);
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #12 (line 15)
+ROLLBACK TO s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #13 (line 16)
+CREATE SCHEMA merged_c;
+--
+tag: CREATE SCHEMA
+transaction status: T
+
+=== #14 (line 17)
+COMMIT;
+--
+tag: COMMIT
+
+=== #15 (line 18)
+CREATE SCHEMA merged_d;
+--
+tag: CREATE SCHEMA
+
+=== #16 (line 19)
+SELECT nspname, pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname LIKE 'merged%' ORDER BY 1;
+--
+columns: nspname (name 19) | pg_get_userbyid (name 19)
+row: merged_a | merged_user
+row: merged_b | merged_user
+row: merged_c | merged_user
+row: merged_d | merged_user
+tag: SELECT 4
+
+=== #17 (line 20)
+CREATE TYPE merged_a.e AS ENUM ('a');
+--
+tag: CREATE TYPE
+
+=== #18 (line 21)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #19 (line 22)
+ALTER TYPE merged_a.e RENAME TO f;
+--
+tag: ALTER TYPE
+transaction status: T
+
+=== #20 (line 23)
+SAVEPOINT s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #21 (line 24)
+CREATE FUNCTION merged_a.g() RETURNS int LANGUAGE sql AS 'SELECT 1';
+--
+tag: CREATE FUNCTION
+transaction status: T
+
+=== #22 (line 25)
+DROP FUNCTION merged_a.g();
+--
+tag: DROP FUNCTION
+transaction status: T
+
+=== #23 (line 26)
+SELECT 1 / 0;
+--
+ERROR 22012 division by zero
+transaction status: E
+
+=== #24 (line 27)
+ROLLBACK TO s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #25 (line 28)
+SELECT has_database_privilege(current_database(), 'CREATE');
+--
+columns: has_database_privilege (bool 16)
+row: t
+tag: SELECT 1
+transaction status: T
+
+=== #26 (line 29)
+COMMIT;
+--
+tag: COMMIT
+
+=== #27 (line 30)
+SELECT has_database_privilege(current_database(), 'CREATE'), ('a'::merged_a.f)::text;
+--
+columns: has_database_privilege (bool 16) | text (text 25)
+row: t | a
+tag: SELECT 1
+
+=== #28 (line 31)
+DROP SCHEMA merged_a, merged_b, merged_c, merged_d CASCADE;
+--
+notice: NOTICE 00000 drop cascades to type merged_a.f
+tag: DROP SCHEMA
+
+=== #29 (line 32)
+RESET ROLE;
+--
+tag: RESET
+
+=== #30 (line 33)
+DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM merged_user', current_database()); END $$;
+--
+tag: DO
+
+=== #31 (line 34)
+DROP ROLE merged_user;
+--
+tag: DROP ROLE

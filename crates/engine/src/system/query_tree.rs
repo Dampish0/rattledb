@@ -270,7 +270,8 @@ impl<'a> Reader<'a> {
         let user = self.db.objects.types.get(&ty).map(|t| matches!(t.kind,named::Data::Enum(_)));
         let shown = match (ty,user) {
             (TEXT | 1042 | 1043 | 19 | 18 | UNKNOWN,_) | (_,Some(true)) => text.to_string(),
-            (2205,_) => self.db.reg_name(2205,self.db.reg_oid("regclass",text)?),
+            (2202..=2206 | 24 | 4089 | 4096 | 4191,_) => self.db.reg_name(ty,self.db.reg_oid(builtin_domains::label(ty)?,text)?),
+            (3734,_) => self.db.configuration_shown(text)?,
             (_,None) if self.db.element_of(ty) < 16384 => {
                 let value = types::parse_in(resolve::plain(ty)?,text,self.db.clock().ok()?).ok()?;
                 match value { Value::Bool(b) => b.to_string(), v => types::format_text(&v)? }
@@ -878,7 +879,7 @@ impl<'a> Reader<'a> {
             "#collate" => {
                 let ExprKind::String(name) = &args.get(1)?.kind else { return None; };
                 let arg = self.expr(args.first()?)?;
-                let name = self.db.collation_label(self.db.collation_oid(name).ok()?);
+                let name = self.db.collation_label(self.db.collation_kept(name).ok()?);
                 let (ty,typmod) = (arg.ty,arg.typmod);
                 return Some(Node { kind: Form::Collate(Box::new(arg),name),ty,typmod });
             }

@@ -127,12 +127,15 @@ Space (details in [store](store.md#vacuum)):
 - `VACUUM` also frees B-tree pages that became empty, and later keys use them
   ([B+tree](btree.md)). Only `VACUUM FULL` and `REINDEX` make the files smaller.
 
-Differences from PostgreSQL: plain `VACUUM` waits for open writers and holds
-them off (PostgreSQL's `SHARE UPDATE EXCLUSIVE` does not); `VACUUM FULL` waits
-for every open transaction, like other changes of definitions, where
-PostgreSQL waits for those that have used the table. The tables of one `VACUUM
-FULL` command are one transaction, so a cancel leaves all of them as they
-were; `pg_relation_filenode` does not change.
+`VACUUM FULL` waits for the transactions that have used the table, as in
+PostgreSQL, and others go on with other tables. Only a table that doesn't fit in the
+[write-set allowance](locks.md#the-installer) keeps out all writers, and is
+rewritten once every open transaction of the database has ended.
+
+Differences from PostgreSQL: a transaction with a snapshot from before a `VACUUM
+FULL` can't change the table's rows after it (`40001`). Each table is a
+transaction of its own, as there, so a cancel leaves those that were finished;
+`pg_relation_filenode` does not change.
 
 ## On-disk format
 

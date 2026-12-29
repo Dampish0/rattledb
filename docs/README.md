@@ -2,7 +2,7 @@
 
 New here? Start with the [quick start](../README.md#quick-start), then [Running a server](operations.md).
 
-These guides describe `main`. For a release, open the same folder at its tag, for example [v0.5.1-alpha](https://github.com/Dampish0/rattledb/tree/v0.5.1-alpha/docs).
+These guides describe `main`. For a release, open the same folder at its tag, for example [v0.6.0-alpha](https://github.com/Dampish0/rattledb/tree/v0.6.0-alpha/docs).
 
 ## Operate
 
@@ -19,6 +19,7 @@ These guides describe `main`. For a release, open the same folder at its tag, fo
 | [Performance](performance.md) | Measurements beside PostgreSQL 17, with the method |
 | [Backup and recovery](backup.md) | Base backups, WAL archiving, point-in-time recovery |
 | [Replication and failover](replication.md) | Standbys, synchronous commit and promotion |
+| [Replication protocol](replication-protocol.md) | How the log travels, replay on a standby, the backup stream |
 | [Statistics and VACUUM](statistics.md) | `ANALYZE`, `pg_stat_*` views and `pg_stat_statements` |
 
 ## Use SQL

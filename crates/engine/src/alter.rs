@@ -2,6 +2,7 @@
 //! Preserve the heap OID so column origins stay stable across schema changes.
 
 use super::*;
+use remake::Remaking;
 use sql::{Action,Alter};
 use plpgsql::Spi;
 
@@ -286,17 +287,17 @@ impl Engine {
                 }
                 if *set {
                     let keep: Vec<bool> = (0..table.columns.len()).map(|n| n == i).collect();
-                    self.tx()?.visit_wanted(table.oid,&keep,|_,row| {
+                    if !self.all_filled(&table,i)? { self.tx()?.visit_wanted(table.oid,&keep,|_,row| {
                         params::check_cancel(self.cancel.as_deref())?;
                         table.complete(row);
                         if row.get(i).map_or(true,Value::is_null) { return Err(self.contains_null(&table,&id.name)); }
                         Ok(true)
-                    })?;
+                    })?; }
                 }
                 table.columns.get_mut(i).ok_or_else(no_transaction)?.not_null = *set;
             }
             Alter::Constraint(rule,invalid) => self.add_rule(&mut table,rule,*invalid)?,
-            Alter::Validate(id) => self.validate_rule(&mut table,&id.name)?,
+            Alter::Validate(id) => self.validate_rule(&mut table,&id.name,true)?,
             Alter::Persistence(unlogged) => self.set_persistence(&mut table,*unlogged)?,
             Alter::AccessMethod(method) => self.set_access_method(table.oid,method.as_deref())?,
             Alter::Set(_) | Alter::Reset(_) | Alter::Storage(..) | Alter::Compression(..) | Alter::ColumnSet(..) | Alter::ColumnReset(..) |
@@ -318,7 +319,10 @@ impl Engine {
                 } else {
                     self.key_dependents(&table,&id.name,*cascade,&mut result)?;
                     if *cascade { self.drop_referencing(&mut table,&id.name,&mut result)?; }
-                    self.guard_index(table.schema,&id.name)?;
+                    self.guard_index(table.schema,&id.name).map_err(|mut e| {
+                        e.message = format!("cannot drop constraint {} on table {} because other objects depend on it",id.name,table.name);
+                        e
+                    })?;
                     table.drop_constraint(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?, &id.name)?;
                 }
             }
@@ -486,17 +490,20 @@ impl Engine {
                     else if num > index.saturating_add(1) { table.comments.insert((oid,num.saturating_sub(1)),v); }
                 }
                 // Read with the columns that the rows were written for.
-                let mut rows = table.scan(&self.tx()?, self.cancel.as_deref())?;
-                table.settings.filled.clear();
+                let filled = std::mem::take(&mut table.settings.filled);
+                let old = Remaking { width: table.columns.len(), filled, slot: index, values: Vec::new(), required: false };
                 if index < table.columns.len() { table.columns.remove(index); }
                 for p in table.part.key.iter_mut().flat_map(|k| &mut k.parts) {
                     if p.slot != index::EXPR && p.slot > index { p.slot = p.slot.saturating_sub(1); }
                 }
                 table.rebind()?;
-                for (_, row) in &mut rows {
-                    if index < row.len() { row.remove(index); }
+                if !self.reshape(&table,&old,true)? {
+                    let mut rows = old.old_rows(self,table.oid)?;
+                    for (_, row) in &mut rows {
+                        if index < row.len() { row.remove(index); }
+                    }
+                    self.replace_rows(&table,rows)?;
                 }
-                self.replace_rows(&table,rows)?;
             }
         }
         table.rebind()?;
@@ -541,13 +548,10 @@ impl Engine {
         if !plain || column.default.is_some() || column.identity.is_some() { self.row_fixed(table)?; }
         let default = self.column_default(&column)?;
         let value = self.lasting(&column, &default)?.filter(|v| !required || !v.is_null());
-        let mut rows = match &value {
-            Some(_) => Vec::new(),
-            None => {
-                self.change_table(table, locks::EXCLUSIVE, true)?;
-                table.scan(&self.tx()?, self.cancel.as_deref())?
-            }
-        };
+        if value.is_none() { self.change_table(table, locks::EXCLUSIVE, true)?; }
+        // What the rows are that were written with the columns until now.
+        let (width, filled) = (table.columns.len(), table.settings.filled.clone());
+        let null = required || column.not_null;
         table.columns.push(column);
         let last = table.columns.len().saturating_sub(1);
         self.settle_generated(table,|n| n == last).and_then(|_| table.bind_generated()).map_err(|mut e| { e.position = None; e })?;
@@ -557,6 +561,10 @@ impl Engine {
             return Ok(());
         }
         table.settings.filled.clear();
+        let made = if plain { Some(&default) } else { table.generated.iter().find(|g| g.0 == last).map(|g| &g.1) };
+        let new = Remaking { width, filled, slot: last, values: vec![made.ok_or_else(no_transaction)?], required: null };
+        if self.reshape(table, &new, false)? { return Ok(()); }
+        let mut rows = new.old_rows(self, table.oid)?;
         for (_, row) in &mut rows {
             self.check_cancel()?;
             let value = eval(&Execution::new(self), &default, &[], &[])?;
@@ -769,28 +777,37 @@ impl Engine {
     /// and the constraints `rules` follow.
     fn recompute(&mut self,t:&mut Table,i:usize,value:Option<&Bound>,rules:&[String]) -> Result<(),SqlError> {
         let domain = t.columns.get(i).ok_or_else(no_transaction)?.domain;
-        let mut rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
-        for (_,row) in &mut rows {
-            self.check_cancel()?;
-            if let Some(b) = value {
-                let next = eval(&Execution::new(self),b,row,&[])?;
-                *row.get_mut(i).ok_or_else(no_transaction)? = next;
-            }
-            t.generate(self,row)?;
-            let c = t.columns.get(i).ok_or_else(no_transaction)?;
-            if c.not_null && row.get(i).map_or(true,|v| v.is_null()) { return Err(self.contains_null(t,&c.name)); }
-            if domain != 0 { self.check_domain(domain,row.get(i).ok_or_else(no_transaction)?)?; }
-            *row = check_row(t,std::mem::take(row),&self.visibility(t,&[]))?;
-        }
-        if !self.renew_heap(t,&rows)? {
-            for (tid,row) in &rows {
+        let c = t.columns.get(i).ok_or_else(no_transaction)?;
+        // A generated column is made of others, whatever was in it.
+        let made = t.generated.iter().find(|g| g.0 == i).map(|g| &g.1);
+        let new = Remaking { width: t.columns.len(), filled: t.settings.filled.clone(), slot: i, values: value.into_iter().chain(made).collect(),
+            required: c.not_null };
+        let kept: Vec<bool> = t.indexes.iter().map(|x| self.unmoved(t,x,i,false)).collect();
+        let remade = self.remake(t,&new,&|x| self.unmoved(t,x,i,false))?;
+        if !remade {
+            let mut rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
+            for (_,row) in &mut rows {
                 self.check_cancel()?;
-                self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.update(t.oid,*tid,row)?;
+                if let Some(b) = value {
+                    let next = eval(&Execution::new(self),b,row,&[])?;
+                    *row.get_mut(i).ok_or_else(no_transaction)? = next;
+                }
+                t.generate(self,row)?;
+                let c = t.columns.get(i).ok_or_else(no_transaction)?;
+                if c.not_null && row.get(i).map_or(true,|v| v.is_null()) { return Err(self.contains_null(t,&c.name)); }
+                if domain != 0 { self.check_domain(domain,row.get(i).ok_or_else(no_transaction)?)?; }
+                *row = check_row(t,std::mem::take(row),&self.visibility(t,&[]))?;
             }
+            if !self.renew_heap(t,&rows)? {
+                for (tid,row) in &rows {
+                    self.check_cancel()?;
+                    self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.update(t.oid,*tid,row)?;
+                }
+            }
+            drop(rows);
         }
-        drop(rows);
         t.settings.filled.clear();
-        for n in 0..t.indexes.len() { self.rebuild(t,n)?; }
+        for (n,kept) in kept.into_iter().enumerate() { if !(remade && kept) { self.rebuild(t,n)?; } }
         let col = t.columns.get(i).ok_or_else(no_transaction)?.name.clone();
         self.recheck_column(t,&col,rules)
     }

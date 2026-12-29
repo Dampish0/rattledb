@@ -1,15 +1,22 @@
 //! Physical replication. Only the server's exclusive transaction owner may
 //! install a prefix. A failed install leaves the store offline until restart.
 use super::*;
-use std::io::Read;
+use wal::{Body, Checked};
 
 pub(super) fn timestamp() -> Result<u64, SqlError> {
     let elapsed = std::time::UNIX_EPOCH.try_elapsed().map_err(io)?;
     u64::try_from(elapsed.as_micros()).ok().and_then(|n| n.checked_sub(946684800000000)).ok_or_else(offline)
 }
 
-/// How many pages a standby has in memory for replay, beside the pool: 8 MiB.
-const REPLAYED: usize = 1024;
+/// While a standby is behind, it brings its pages to disk only after so many
+/// times the usual amount of WAL.
+const PUT_OFF: u64 = 3;
+
+/// What a range has changed besides rows and pages.
+pub struct Installed {
+    /// Definitions or the list of relations may have changed.
+    pub defined: bool,
+}
 
 impl Store {
     pub fn writer_xid(&self) -> Option<u64> {
@@ -100,95 +107,172 @@ impl Store {
     /// Promotion holds the engine reservation. Preserve the full-image
     /// horizon at least through the last received record.
     pub fn promote(&self) -> Result<(), SqlError> {
-        let mut s = self.inner.lock()?;
+        let db = &self.inner;
+        let mut s = db.lock()?;
+        db.horizon(&mut s)?;
+        // What a heap knows of the room in its pages is from before.
+        let rels: Vec<u32> = s.heaps.keys().copied().collect();
+        for rel in rels { s.heaps.insert(rel, Arc::new(Heap::new(db.pool.clone(), rel))); }
+        s.eligible = None;
         s.replica = false;
-        self.inner.running.follow(false);
-        self.inner.running.forget(self.inner.running.next());
+        s.behind = false;
+        s.touched = None;
+        db.gate.keep(u64::MAX);
+        db.running.follow(false);
+        db.running.forget(db.running.next());
         Ok(())
     }
 
-    /// Validate record framing before appending. Only the single writer's
-    /// completed batches are sent, including any intervening aborts.
-    pub fn receive<R: Read>(&self, input: &mut R, end: u64) -> Result<(Option<u64>, bool), SqlError> {
-        let mut s = self.inner.lock()?;
-        if !s.replica || s.active.is_some() { return Err(offline()); }
-        s.failed = true;
-        let mut at = self.position()?;
-        let mut checkpoint = None;
-        let mut decision = false;
-        let mut active = None;
-        while at < end {
-            let mut prefix = [0; 4];
-            input.read_exact(&mut prefix).map_err(io)?;
-            let len = u32::from_le_bytes(prefix) as usize;
-            if len < 26 || len > wal::MAX_RECORD { return Err(corrupt()); }
-            let next = at.checked_add(len as u64).filter(|n| *n <= end).ok_or_else(corrupt)?;
-            let mut bytes = vec![0; len];
-            bytes.get_mut(..4).ok_or_else(corrupt)?.copy_from_slice(&prefix);
-            input.read_exact(bytes.get_mut(4..).ok_or_else(corrupt)?).map_err(io)?;
-            let rec = wal::Record::decode(&bytes)?;
-            if rec.xid != 0 {
-                self.inner.running.reach(rec.xid.checked_add(1).ok_or_else(corrupt)?);
-                if active.is_some() && active != Some(rec.xid) { return Err(corrupt()); }
-                active = Some(rec.xid);
-            }
-            match &rec.kind {
-                Kind::Commit | Kind::CommitAt(_) | Kind::Abort => { active = None; decision = true; }
-                Kind::Checkpoint { redo_lsn, next_xid, next_rel, active_xids, .. } => {
-                    // One taken while a transaction was open needs the log from
-                    // before it. The replica goes on from its last one then.
-                    if active_xids.is_empty() && *redo_lsn == at { checkpoint = Some(at); }
-                    self.inner.running.reach(*next_xid);
-                    s.next_rel = s.next_rel.max(*next_rel);
-                }
-                _ => {}
-            }
-            if self.inner.wal.append(&rec)? != next { return Err(corrupt()); }
-            at = next;
+    /// Log a whole range that the primary sent and repeat it. The caller holds
+    /// the installer lease. `promise` makes the end of the range the position
+    /// that a restart keeps; it is called once, when the range is on disk.
+    /// While the standby is `behind`, more follows at once, and `tend` puts
+    /// off its restart points.
+    ///
+    /// After an error the store is offline until it is opened again: that cuts
+    /// the log at the last promise, and the pages have nothing from behind it.
+    pub fn install(&self, range: &mut Range, behind: bool, promise: &(dyn Fn() -> Result<(), SqlError> + Sync))
+        -> Result<Installed, SqlError> {
+        let db = &self.inner;
+        let (present, touched) = {
+            let mut s = db.lock()?;
+            if !s.replica || s.active.is_some() || self.position()? != range.start() { return Err(offline()); }
+            s.behind = behind;
+            (s.heaps.keys().copied().collect(), s.touched.take())
+        };
+        let done = self.take_in(range, present, touched, behind, promise);
+        if done.is_err() {
+            if let Ok(mut s) = db.state.lock() { s.failed = true; }
+            db.available.notify_all();
         }
-        if active.is_some() || self.durable()? != end { return Err(corrupt()); }
-        // Keep the reservation offline until the durable receive pointer
-        // has been published and replay has completed.
-        Ok((checkpoint, decision))
+        done
     }
 
-    pub fn replay(&self, from: u64, checkpoint: Option<u64>, keep: u64) -> Result<(), SqlError> {
+    fn take_in(&self, range: &mut Range, mut present: BTreeSet<u32>, touched: Option<touched::Touched>, behind: bool,
+        promise: &(dyn Fn() -> Result<(), SqlError> + Sync))
+        -> Result<Installed, SqlError> {
         let db = &self.inner;
-        let mut s = db.state.lock().map_err(|_| offline())?;
-        if !s.failed || !s.replica || s.active.is_some() { return Err(offline()); }
-        let end = self.position()?;
-        s.trees.clear();
-        let mut present: BTreeSet<u32> = s.heaps.keys().copied().collect();
-        for &rel in &present { db.pool.discard_relation(rel)?; }
-        let mut handler = recovery::Restart::new(db.pool.files(), &mut present, REPLAYED);
-        handler.replica = true;
-        wal::replay_range(&db.dir, db.options.segment_size, from, from, &mut handler, end)?;
+        let (summary, end) = (range.summary(), range.end());
+        let mut handler = recovery::Restart::following(&db.pool, &mut present);
+        handler.touched = touched;
+        let long = end.saturating_sub(range.start()) > redo::SHORT as u64;
+        match range.pieces() {
+            // The disk and the pages are busy at the same time.
+            Some(pieces) if long => std::thread::scope(|scope| {
+                let write = move || {
+                    let logged = db.write_log(pieces, end, promise);
+                    if logged.is_err() { db.gate.fail(); }
+                    logged
+                };
+                let log = std::thread::Builder::new().spawn_scoped(scope, write).ok();
+                // Without a thread one comes after the other.
+                if log.is_none() { write()?; }
+                let mut again = wal::Repeat::new(&db.dir, db.options.segment_size);
+                let mut redone = Ok(());
+                for piece in pieces {
+                    redone = db.repeat(&mut again, piece, &mut handler);
+                    if redone.is_err() { break; }
+                }
+                if let Some(log) = log { log.join().unwrap_or_else(|_| Err(offline()))?; }
+                redone
+            }),
+            _ => {
+                range.each(&mut |piece| db.wal.append_checked(piece).map(|end| db.gate.logged(end)))?;
+                db.wal.flush_to(end)?;
+                promise()?;
+                db.gate.keep(end);
+                let mut again = wal::Repeat::new(&db.dir, db.options.segment_size);
+                range.each(&mut |piece| db.repeat(&mut again, piece, &mut handler))
+            }
+        }.map_err(|e| handler.failure(e))?;
         handler.flush()?;
-        let allocated = handler.next_rel > FIRST_REL;
-        s.next_rel = s.next_rel.max(handler.next_rel);
+        let (allocated, defined, next_rel) = (handler.next_rel > FIRST_REL, handler.defined, handler.next_rel.max(summary.next_rel));
+        let touched = handler.touched.take();
         drop(handler);
+        db.running.reach(summary.next_xid);
         // After promotion a primary restart expects registered files
         // to exist. Make new directory entries durable before that switch.
         if allocated { db.sync_base()?; }
-        let (heaps, names) = registry(&db.pool, &mut present, s.next_rel)?;
-        s.heaps = heaps;
-        s.names = names;
-        s.entries = None;
+        let mut s = db.lock()?;
+        s.next_rel = s.next_rel.max(next_rel);
         s.horizon = end;
+        s.touched = touched;
+        // The sequences may have moved on. Nobody advances them here.
+        s.counters.clear();
         db.pool.set_redo_lsn(end);
-        if let Some(at) = checkpoint {
-            db.pool.sync_files(&|rel| s.heaps.contains_key(&rel))?;
-            db.sync_base()?;
-            // The commit time covers the whole installed range, which
-            // recovery always rescans from this checkpoint.
-            let commit_time = db.wal.last_commit()?;
-            Control { checkpoint_lsn: at, redo_lsn: at, clean_shutdown: false, commit_time }.write(&db.dir)?;
-            db.redo.store(at, Ordering::Release);
-            s.base = at;
-            s.checkpoint = at;
-            db.wal.prune(at.min(keep))?;
+        if defined {
+            // The engine opens them again with their new definitions.
+            s.trees.clear();
+            let (heaps, names) = registry(&db.pool, &mut present, s.next_rel)?;
+            s.heaps = heaps;
+            s.names = names;
+            s.entries = None;
         }
-        s.failed = false;
+        // The commit time covers all that is installed, which recovery always
+        // repeats from this checkpoint.
+        if let Some(at) = summary.checkpoint { s.eligible = Some((at, db.wal.last_commit()?)); }
+        s.behind = behind;
+        Ok(Installed { defined })
+    }
+}
+
+impl Shared {
+    /// Bring a range to the log and the disk, and promise it.
+    fn write_log(&self, pieces: &[Checked], end: u64, promise: &(dyn Fn() -> Result<(), SqlError> + Sync)) -> Result<(), SqlError> {
+        for piece in pieces { self.gate.logged(self.wal.append_checked(piece)?); }
+        self.wal.flush_to(end)?;
+        promise()?;
+        self.gate.keep(end);
         Ok(())
     }
+
+    fn repeat(&self, again: &mut wal::Repeat, piece: &Checked, handler: &mut recovery::Restart<'_>) -> Result<(), SqlError> {
+        let mut records = piece.records();
+        while let Some((start, end, view)) = records.step()? {
+            if matches!(&view.body, Body::Other(Kind::Compensation { .. })) {
+                // It names a record before it, which is read from the log.
+                self.gate.await_logged(piece.end())?;
+                self.wal.write_out(piece.end())?;
+            }
+            again.step(start, end, &view, handler)?;
+        }
+        Ok(())
+    }
+
+    /// Bring all pages to disk, so that recovery can start at the primary's
+    /// last checkpoint, if there is a new one. This goes on beside the
+    /// installation of further log: a page that has changes from after the
+    /// checkpoint has its image after it too, and the gate holds it back until
+    /// a restart keeps those changes. False if there was nothing to do.
+    pub(crate) fn restart(&self) -> Result<bool, SqlError> {
+        let _serial = self.checkpointer.lock().map_err(|_| offline())?;
+        let (at, commit_time, rels) = {
+            let s = self.lock()?;
+            let Some((at, commit_time)) = s.eligible else { return Ok(false) };
+            let most = self.options.checkpoint_bytes.saturating_mul(PUT_OFF);
+            let log = self.wal.end_lsn()?.saturating_sub(self.redo.load(Ordering::Acquire));
+            if !s.replica || s.behind && log < most { return Ok(false); }
+            let rels: BTreeSet<u32> = s.heaps.keys().copied().collect();
+            (at, commit_time, rels)
+        };
+        let mut pages: Vec<(u32, u32)> = self.pool.dirty_pages().into_iter().map(|(key, _)| key).collect();
+        // In the order of the files.
+        pages.sort_unstable();
+        self.pool.flush_pages(&pages)?;
+        self.pool.sync_files(&|rel| rels.contains(&rel))?;
+        self.sync_base()?;
+        Control { checkpoint_lsn: at, redo_lsn: at, clean_shutdown: false, commit_time }.write(&self.dir)?;
+        self.redo.store(at, Ordering::Release);
+        let mut s = self.lock()?;
+        s.base = at;
+        s.checkpoint = at;
+        // Another one may have come meanwhile.
+        if s.eligible.map_or(false, |(newest, _)| newest == at) { s.eligible = None; }
+        Ok(true)
+    }
+}
+
+impl Store {
+    /// Where recovery would start now.
+    pub fn restarts_at(&self) -> u64 { self.inner.redo.load(Ordering::Acquire) }
 }

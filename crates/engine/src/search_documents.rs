@@ -116,6 +116,7 @@ pub(crate) fn vector(db: &Engine, config: Config, value: &Value, what: Wanted) -
     let texts: Vec<&str> = list.iter().map(String::as_str).collect();
     let vector = fts::config::to_tsvector(config, &texts, &mut notices);
     search::report(db, notices);
+    vector.check_size()?;
     Ok(vector)
 }
 

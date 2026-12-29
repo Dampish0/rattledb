@@ -115,6 +115,8 @@ impl<'a> Batch<'a> {
         if self.ssi_poisoned.load(Ordering::Relaxed) { return Err(store::ssi::rw_conflict()); }
         // A transaction that already holds the lease wrote physically.
         let physical = self.lease.is_some();
+        // It may have got that before all was published.
+        if physical { self.shared.drain()?; }
         if !physical {
             if db.pending() {
                 if let Err(e) = db.validate_private(client.clone()) {
@@ -238,8 +240,10 @@ impl<'a> Batch<'a> {
                 for (lock, mode) in &claim.record.locks {
                     if let (PreparedLock::Table(rel), locks::EXCLUSIVE) = (lock, *mode) { tables.insert(*rel); }
                 }
-                if let (false, Ok(Some(image))) = (tables.is_empty(), self.space.locks.latest()) {
-                    self.space.locks.alter(&tables, image.changes().csn);
+                if !tables.is_empty() {
+                    // What is published by now has the commit.
+                    let csn = self.space.lock().csn;
+                    self.space.locks.alter(&tables, csn);
                 }
                 self.release_prepared(&mut claim, true);
             }

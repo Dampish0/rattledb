@@ -145,7 +145,7 @@ fn render(scientific: String, cutoff: i32) -> String {
 
 pub fn real_out(x: f32, extra: i32) -> String {
     if !x.is_finite() { return double_out(x as f64); }
-    if extra > 0 { return render(format!("{:e}", x), 6); }
+    if extra > 0 { return render(sqlbase::shortest_float4(x), 6); }
     let n = (6 + extra).max(1);
     let s = match n {
         1 => format!("{:.0e}", x),
@@ -161,5 +161,5 @@ pub fn real_out(x: f32, extra: i32) -> String {
 pub fn double_out(x: f64) -> String {
     if x.is_nan() { return String::from("NaN"); }
     if x.is_infinite() { return String::from(if x < 0.0 { "-Infinity" } else { "Infinity" }); }
-    render(format!("{:e}", x), 15)
+    render(sqlbase::shortest_float8(x), 15)
 }

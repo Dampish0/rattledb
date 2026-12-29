@@ -45,7 +45,7 @@ rattleDB speaks the PostgreSQL wire protocol and SQL dialect, so existing driver
 Download the server and the client from the [latest release](https://github.com/Dampish0/rattledb/releases). Both are static binaries for x86-64 Linux and also run in WSL 2.
 
 ```sh
-base=https://github.com/Dampish0/rattledb/releases/download/v0.5.1-alpha
+base=https://github.com/Dampish0/rattledb/releases/download/v0.6.0-alpha
 curl -fLO "$base/rattled" -fLO "$base/rdb" -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS
 chmod +x rattled rdb
@@ -124,25 +124,29 @@ All four ran on a build of 0.5.0-alpha.
 | rattleDB's own suite, recorded from PostgreSQL | Result on `main` |
 |---|---:|
 | [Compatibility corpus](docs/compat.md) | 3,911 of 3,919 statements match |
-| [End-to-end SQL](tests/e2e), documented deviations included | 31,180 of 31,180 statements |
-| [Concurrent schedules](tests/isolation) | 1,413 of 1,413 |
-| Wire protocol transcripts | 632 of 632 |
+| [End-to-end SQL](tests/e2e), documented deviations included | 34,745 of 34,745 statements |
+| [Concurrent schedules](tests/isolation) | 1,746 of 1,746 |
+| Wire protocol transcripts | 1,483 of 1,483 |
 
 The corpus is the project's own selection, not PostgreSQL's full regression suite. Crash, replication, backup and index-fuzzing suites run alongside these before each merge. The [compatibility report](docs/compat.md) lists the known differences.
 
 ## Speed
 
-rattleDB 0.5.0-alpha beside PostgreSQL 17.12, one at a time on the same 8-core cloud machine. [Method and all figures](docs/performance.md)
+rattleDB 0.6.0-alpha beside PostgreSQL 17.12 and [pgrust](https://github.com/malisper/pgrust) 0.4-beta, one at a time on the same 8-core cloud machine. [Method and all figures](docs/performance.md)
 
-| | PostgreSQL | rattleDB |
-|---|---:|---:|
-| 15 analytic queries over 4,000,000 rows in memory | 1x | 9.5x as fast on average |
-| Reads by primary key per second, 64 clients | 53,800 | 71,300 |
-| The same with prepared statements | 91,700 | 71,900 |
-| `pgbench` transactions per second on disk, 64 clients | 6,060 | 3,260 |
-| New connections per second, 16 clients | 1,040 | 9,840 |
+| | PostgreSQL | pgrust | rattleDB |
+|---|---:|---:|---:|
+| Reads by primary key per second, 64 clients, prepared | 91,156 | 114,639 | **187,191** |
+| `pgbench` transactions per second on disk, 64 clients, prepared | 6,067 | 5,768 | **8,578** |
+| The same with 1 client | **256** | 181 | 194 |
+| 99 of 100 of those transactions take at most, 64 clients | 41 to 52 ms | 43 to 45 ms | **12 to 18 ms** |
+| New connections per second, 16 clients | 1,247 | 2,287 | **11,684** |
+| 15 analytic queries over 4,000,000 rows in memory, the middle one | 245 ms | 52 ms | **2.6 ms** |
+| `UPDATE` of all 1,000,000 rows to a constant | 8.6 s | 8.7 s | **1.4 s** |
+| `CREATE INDEX` on 5,000,000 integers | 1.4 s | 1.2 s | **0.5 s** |
+| Reads by primary key per second, table larger than memory | 506 | **569** | 535 |
 
-PostgreSQL is still ahead at transactions that write, which is what the [M4 milestone](#roadmap) works on next.
+PostgreSQL is still ahead with one client that writes to disk. With all files in memory, 16 and 64 clients that write get about the same from all three, and so do reads of tables larger than memory. The [M4 milestone](#roadmap) works on both next.
 
 ## Features
 
@@ -209,7 +213,7 @@ The proofs don't yet show that queries return correct results or that recovery n
 | **M3** Concurrent | MVCC, indexes, extended protocol, `pgbench` runs unmodified | ✅ Done |
 | **M5** Available | Replication, hot standby and [promotion](docs/milestones/M5.md) | ✅ Done |
 | **Stabilization** | ORM test suites, remaining compatibility gaps, long soak runs | 🚧 In progress |
-| **M4** Fast | Column-based and parallel queries, kept plans and group commit are in. Next: transactions with many clients | 🚧 In progress |
+| **M4** Fast | Column-based and parallel queries, kept plans, group commit and writes with many clients are in. Next: tables larger than memory and small writes | 🚧 In progress |
 | **M6** Proven core | Functional proofs of page formats, visibility and B+tree invariants | Planned |
 
 M5 was finished ahead of M4, because correctness and stability come before speed.

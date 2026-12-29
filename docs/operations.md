@@ -19,9 +19,12 @@ connections it prints `rattled: listening on ADDRESS:PORT`.
 
 | Topic | Flags | Guide |
 |---|---|---|
+| Clients on the same machine | `--socket-dir` | [below](#unix-socket) |
 | Who may connect | `--hba`, `--users`, `--authentication-timeout`, `--make-verifier` | [Authentication](auth.md) |
 | Encryption | `--tls-cert`, `--tls-key`, `--ssl`, `--ssl-ciphers`, `--proxy-protocol-from` | [TLS](tls.md), [TLS proxy](tls-proxy.md) |
 | Memory | `--buffers` | [below](#memory) |
+| Checkpoints | `--checkpoint-distance` | [below](#checkpoints) |
+| Many clients that read by key | `--shared-reads` | [below](#shared-reads) |
 | Archiving and recovery | `--wal-archive`, `--restore-from`, `--recovery-target` | [Backup](backup.md) |
 | Standbys | `--standby-of`, `--slot`, `--replication-user`, `--sync-standbys`, `--max-slot-wal-keep` | [Replication](replication.md) |
 | Two-phase commit | `--max-prepared-transactions` | [Settings](settings.md#prepared-transactions) |
@@ -31,6 +34,39 @@ There is no `postgresql.conf`. Flags set what belongs to the server. For
 defaults of sessions, use `ALTER DATABASE … SET` and `ALTER ROLE … SET`.
 
 Use a local disk whose fsync is reliable, and one directory per server.
+
+## Unix socket
+
+`--socket-dir DIR` also listens on a Unix socket in the directory `DIR`, an
+absolute path that has to exist. Without it there is none. Clients on the same
+machine that use the socket need no port, and one client's short statements take
+the server about a fifth less processor time.
+
+```sh
+rattled --data /var/lib/rattledb --listen 127.0.0.1:5432 --socket-dir /run/rattledb \
+    --hba /etc/rattledb/hba.conf --users /etc/rattledb/users.conf
+psql -h /run/rattledb -p 5432 -U alice shop
+rdb -h /run/rattledb -p 5432 -U alice -d shop -c 'SELECT 1'
+```
+
+The files are those of PostgreSQL: `.s.PGSQL.5432`, which everybody may open,
+and `.s.PGSQL.5432.lock` with the server's process. Both go when the server
+stops. What a killed server has left is replaced at the next start, and a socket
+whose server still runs is an error. To limit who can reach the server at all,
+limit who can open the directory.
+
+With `--hba`, only `local` records admit such connections, so without one
+nobody gets in:
+
+```text
+# TYPE  DATABASE  USER   METHOD
+local   shop      alice  scram-sha-256
+local   all       all    peer
+```
+
+`peer` admits a system user under the same name, without a password
+([methods](auth.md#access-rules)). The socket has no TLS, and needs none. In
+`pg_stat_activity` such a session has no `client_addr` and the `client_port` -1.
 
 ## Signals
 
@@ -48,12 +84,22 @@ Give the supervisor time for the checkpoint
 before it kills the process (`docker stop --time 60`). A kill loses no
 committed transaction, but the next start has more to recover.
 
+## Checkpoints
+
+The server makes a checkpoint for each 1 GB of its log. `--checkpoint-distance`
+sets another amount in MB, from 16 to 1048576. A longer distance makes small
+writing transactions faster. A shorter one makes the server ready sooner after
+a crash and takes less disk: `wal/` holds up to about twice the distance, and
+three times at most, besides what standbys and long transactions keep. After a
+crash under a full load of small transactions, the server was ready after 5 to 7.5 seconds with 1 GB.
+A clean stop leaves nothing to recover.
+
 ## Memory
 
 | Pool | Default | Set with |
 |---|---|---|
 | Snapshot images: tables that readers use without waiting for writers | An eighth of the machine's memory or of the container's limit, at least 256 MB | `RATTLEDB_SNAPSHOT_BYTES`, in bytes |
-| Scratch file for snapshot images that outgrow the first pool | Four times that pool, on disk | `RATTLEDB_SNAPSHOT_SCRATCH_BYTES`, in bytes |
+| Scratch file for snapshot images that outgrow the first pool | Four times that pool, on disk, and an eighth of that for packed columns | `RATTLEDB_SNAPSHOT_SCRATCH_BYTES`, in bytes |
 | Changes of open transactions | A second pool of the same size | the same variable |
 | Buffer pool: pages read from disk | up to 128 MB, taken as pages are read | `--buffers`, in pages of 8 kB |
 
@@ -62,9 +108,17 @@ snapshot pool and its scratch file together, readers and writers don't wait
 for each other.** It is fastest when the data in use fits in the pool; the
 rest is read back from the file, which is in the data directory and takes
 disk space only when it is needed. A database that has outgrown both is read
-through the buffer pool, its readers wait for writers, and a long REPEATABLE
-READ transaction, such as `pg_dump`, holds up every writer. Give the pool more
-than the size of the data in use, and the file room for the rest:
+through the buffer pool. There, statements that read or write rows [take
+turns](mvcc.md#without-an-image), a transaction that has written holds up all
+others until it ends (not for the sync of its log, which many commits share), and
+so does `pg_dump`. A REPEATABLE READ transaction that
+pauses for more than 100 ms beside writers fails with `40001`. Give the pool
+more than the size of the data in use, and the file room for the rest, but no
+more than the disk can spare: the tables and the log need room to grow. A row takes
+80 to 100 bytes beside its values, and about 45 for each index with a short
+key: a million rows of 100 bytes with an index on an `integer` take 240 MB.
+Leave room beside the pool: after a bulk load or many scattered updates the
+process can hold [much more than the pool counts](mvcc.md#budget-and-reclamation).
 
 ```sh
 RATTLEDB_SNAPSHOT_BYTES=8589934592 RATTLEDB_SNAPSHOT_SCRATCH_BYTES=68719476736 \
@@ -82,6 +136,30 @@ A connection that has been idle for 5 seconds gives back what its statements
 only left behind for the next one. `tests/bench/connections.py` measures what
 idle connections hold.
 
+## Shared reads
+
+`--shared-reads cpu` saves processor time when many clients do nothing but read
+one row by its key, again and again with the same prepared statement. A few
+threads then read for all of them ([how](protocol.md#shared-reads)). In return the
+usual read takes longer, and clients that wait for each answer before they send
+the next read get fewer of them. So it is off by default, and worth it where
+processor time costs more than that.
+
+With 64 to 400 clients that do nothing else on eight processors, pgbench beside
+the server and all data in memory, we measured these medians of nine rounds:
+
+| Clients | Processor time per read, `off` / `cpu` | Reads per second | Median read | 99.9 % of reads within |
+|---:|---:|---:|---:|---:|
+| 64 | 9.2 / 4.9 µs | 206,000 / 171,000 | 0.18 / 0.26 ms | 1.1 / 1.1 ms |
+| 96 | 8.4 / 4.7 µs | 219,000 / 183,000 | 0.23 / 0.33 ms | 1.4 / 1.5 ms |
+| 128 | 8.8 / 5.1 µs | 223,000 / 189,000 | 0.29 / 0.40 ms | 1.9 / 1.8 ms |
+| 200 | 9.4 / 7.1 µs | 221,000 / 200,000 | 0.45 / 0.55 ms | 3.1 / 2.8 ms |
+| 400 | 10.2 / 7.6 µs | 209,000 / 201,000 | 0.92 / 1.03 ms | 6.5 / 5.5 ms |
+
+It does nothing with fewer than about four busy clients for each processor. At
+20,000 to 40,000 reads per second it cost about a sixth more processor time
+instead of less.
+
 ## Maintenance
 
 - **ANALYZE** runs by itself about once a minute for
@@ -94,7 +172,8 @@ idle connections hold.
   after large deletes, and it never makes a file smaller. Writers wait until
   it has finished.
 - **VACUUM FULL** gives the space back to the operating system. It writes the
-  table and its indexes anew, and the database's other transactions wait.
+  table and its indexes anew. Transactions that use the table wait, others
+  only for the moment in which the new files are put in place.
 
 There is no automatic VACUUM yet.
 
@@ -151,6 +230,7 @@ uses against the [compatibility list](compat.md).
 | Reads have become slow while others write | The database has outgrown the [snapshot pool and its scratch file](#memory) |
 | Statements hang | `wait_event_type = 'Lock'` in `pg_stat_activity`, and sessions `idle in transaction` |
 | `40001` or `40P01` errors | Expected under REPEATABLE READ, SERIALIZABLE or with deadlocks: run the transaction again |
+| `XX001` with "The page was changed at … but the write-ahead log ended at …", and a line about a lost end in the server's log | The end of `wal/` is gone or damaged: a file was removed, or the disk lost what it had confirmed. Commits are missing, and the data files can contradict each other. Restore a backup, and look at the disk ([details](wal.md#a-log-that-lost-its-end)) |
 | The disk fills with WAL | `pg_stat_archiver`, replication slots |
 
 Report anything else in the [issue tracker](https://github.com/Dampish0/rattledb/issues),

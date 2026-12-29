@@ -100,7 +100,13 @@ fn xml_text(bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
 /// An xml value for a client whose encoding isn't UTF8.
 pub fn labelled_xml(text: &str, encoding: &str) -> String { xml::labelled(text,encoding) }
 
-pub fn receive(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> {
+pub fn receive(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> { read(ty,bytes,false) }
+
+/// A value from a stored row. Functions make a few values that input refuses:
+/// a circle with a negative radius, a very long `tsquery`.
+pub fn stored(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> { read(ty,bytes,true) }
+
+fn read(ty: Type, bytes: &[u8], stored: bool) -> Result<Value, SqlError> {
     match ty {
         Type::Xml => {
             let text = xml_text(bytes)?;
@@ -117,8 +123,8 @@ pub fn receive(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> {
         Type::Jsonb => Jsonb::recv(bytes).map(Value::jsonb),
         Type::JsonPath if bytes.first() == Some(&1) =>
             JsonPath::parse(utf8(bytes.get(1..).ok_or_else(invalid)?)?).map(Value::JsonPath),
-        Type::TsVector => fts::Vector::receive(bytes).map(|v| Value::TsVector(Box::new(v))),
-        Type::TsQuery => fts::Query::receive(bytes).map(|v| Value::TsQuery(Box::new(v))),
+        Type::TsVector => (if stored { fts::Vector::stored(bytes) } else { fts::Vector::receive(bytes) }).map(|v| Value::TsVector(Box::new(v))),
+        Type::TsQuery => (if stored { fts::Query::stored(bytes) } else { fts::Query::receive(bytes) }).map(|v| Value::TsQuery(Box::new(v))),
         Type::Regconfig | Type::Regdictionary => Ok(crate::search::reg_value(ty,
             u32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))),
         Type::Bool if bytes.len() == 1 => Ok(Value::Bool(bytes.first() != Some(&0))),
@@ -154,10 +160,13 @@ pub fn receive(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> {
         Type::Ltxtquery => crate::Ltxtquery::recv(bytes).map(|q| Value::Ltxtquery(Box::new(q))),
         Type::Array(oid) => {
             let t = Type::scalar(oid).ok_or_else(invalid)?;
-            let a = Array::recv_with(bytes,oid,|b| receive(t,b))?;
-            Ok(Value::Array(t,Box::new(a)))
+            let a = Array::recv_with(bytes,oid,|b| read(t,b,stored))?;
+            Ok(Value::Array(t,std::sync::Arc::new(a)))
         }
-        t if t.geo().is_some() => builtins::geo::receive(t.geo().ok_or_else(invalid)?,bytes).map(|g| Value::Geo(Box::new(g))),
+        t if t.geo().is_some() => {
+            let kind = t.geo().ok_or_else(invalid)?;
+            (if stored { builtins::geo::stored(kind,bytes) } else { builtins::geo::receive(kind,bytes) }).map(|g| Value::Geo(Box::new(g)))
+        }
         t if t.family().is_some() => spans::recv(t,bytes),
         _ => Temporal::recv(ty.temporal().ok_or_else(invalid)?, bytes).map(Value::Temporal),
     }

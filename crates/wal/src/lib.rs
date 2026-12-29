@@ -1,18 +1,21 @@
 //! Write-ahead log for a single cluster. All paths name the data directory.
 //! Append, transaction links and page LSNs use exclusive record ends.
 
+mod checked;
 mod control;
 mod pace;
 mod reader;
 mod record;
 mod recovery;
+mod scan;
 mod segment;
 mod writer;
 
+pub use checked::{Checked, Frames, Records, Summary};
 pub use control::Control;
 pub use reader::Reader;
-pub use record::{Kind, PageFrame, Record, MAX_RECORD};
-pub use recovery::{replay_range, begin_checkpoint, checkpoint, finish_checkpoint, Begun, recover, recover_with_segment_size, RecoveryHandler, RecoveryReport};
+pub use record::{Body, Kind, PageFrame, Record, View, MAX_RECORD};
+pub use recovery::{begin_checkpoint, checkpoint, finish_checkpoint, Begun, recover, recover_and_open, recover_with_segment_size, RecoveryHandler, RecoveryReport, Repeat};
 pub use segment::DEFAULT_SEGMENT_SIZE;
 pub use writer::Wal;
 

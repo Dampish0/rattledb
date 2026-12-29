@@ -22,6 +22,7 @@ statement. Bind replaces the unnamed portal. A portal retains its statement
 even after Close on the statement. A positive Execute row limit suspends
 a portal when that many rows have been delivered, including an exact
 multiple. A later Execute completes with the number delivered in that call.
+A finished portal without result columns can't run again (55000).
 
 The first Execute materializes the engine result. Suspension limits delivery,
 so a large query can still use memory proportional to its entire result.
@@ -40,14 +41,47 @@ value for one statement only, such as `now()` in a comparison, isn't kept.
 Access paths and the order of joins are chosen at each execution, with the
 parameter values, so there is no generic plan that suits some values badly.
 
+A prepared SELECT that reads one row of one table by the whole of a primary key
+or unique index, as `SELECT name FROM t WHERE id = $1` does, is answered from
+its second execution on without a transaction being set up for it
+(`crates/rattled/src/protocol/keyed.rs`): with one look into the newest committed
+snapshot. That is so in READ COMMITTED and outside a transaction block, when
+Bind, Describe if there is one, Execute without a row limit and Sync, or the
+Bind of the next execution, arrive together, as most drivers send them. The key has to be compared with parameters
+or constants, whole numbers, `text`, `varchar` or `uuid`, and the result has to
+consist of columns of the table. It isn't so for a view or a partitioned table,
+under a row-level security policy, with `pg_stat_statements` in use, in a
+session with temporary tables, with a `transaction_timeout`, for a parameter
+that is NULL or not valid, or while another session has or wants a lock that
+keeps readers out of the table: the statement then runs as usual, with the same
+result, error or wait. Such a read never waits, so it doesn't look at
+`statement_timeout`. It counts in `pg_stat_user_tables`, `pg_stat_activity` and
+`pg_prepared_statements` like every other. As long as a session does nothing
+but such reads, the counters of the tables get them once a second, and at the
+latest after it has been idle for five seconds.
+
+A client that sends many of these reads at a time, as `pgbench` does with
+`\startpipeline` and drivers do in pipeline or batch mode, gets their answers
+at a time as well: one system call takes up to 8 KB of messages, and one sends
+all the answers. Up to 64 reads of one statement also look for their rows
+together, step by step, so that the processor fetches the parts of the index
+and the table that they need at the same time (`Pages::spots` in
+`crates/store/src/leaves.rs`). It doesn't matter whether each read has its own
+Sync or all share one, and simple queries sent in one piece gain in the same
+way. What comes between them, or fails, is handled as usual, in order.
+
 A simple Query that a session has sent before with other constants runs the
 same way from its second time on (`crates/rattled/src/repeated.rs`): neither
 parsed nor planned, with its constants as parameters. That is so for a SELECT
 of one table or view, up to 960 bytes long, without a locking clause, whose
 constants are whole numbers without a sign, or strings, that `=`, `<>`, `<`,
-`<=`, `>` or `>=` compares with a column in WHERE. A string has to be a `text`,
-`varchar` or `uuid` there. Constants in other places are part of the text, and
-have to be the same. A query with a comment, an `E''` or `$$` string, a cast of
+`<=`, `>` or `>=` compares with a column in WHERE. It is also so for an `UPDATE`
+or `DELETE` that names no other table, and for an `INSERT` of one row of `VALUES`
+without `ON CONFLICT`. Their constants can also be what a column is set to, and
+whole numbers that are added to a column or taken from it (`SET n = n + 5`), and
+the whole numbers can have a sign. A string has to be a `text`, `varchar` or
+`uuid`. Constants in other places are part of the text, and have to be the
+same. A query with a comment, an `E''` or `$$` string, a cast of
 such a constant or a name that begins with `pg_` always runs as usual, and so
 does each one while the session has temporary tables. A session keeps up to
 128 of them, until it has been idle for five seconds. Views and messages show
@@ -136,7 +170,9 @@ itself when the log has grown.
 A simple Query or an extended series through Sync is one implicit batch.
 BEGIN extends the batch across Sync and Query boundaries. ReadyForQuery
 reports I outside a transaction, T in a transaction and E after a failure.
-COMMIT in E rolls back. Portals close at transaction end. On disconnect
+COMMIT in E rolls back. `VACUUM`, `CREATE DATABASE`, `CREATE INDEX CONCURRENTLY`
+and others that commit by themselves give 25001 after another Execute of the
+series. Portals close at transaction end. On disconnect
 the session rolls back any open batch. If a definition was given one of its
 temporary sequences, it then runs `DISCARD ALL` to drop that definition
 durably.
@@ -165,6 +201,10 @@ The engine lacks native int2, float4, name and oid columns. These wire
 parameters use wider values internally and retain their OIDs and binary
 widths for direct projection. Operations on them use the engine types.
 Numeric parameter binary input is outside the results-only numeric scope.
+Values of a database's own enums, composite types, domains and ranges, and
+arrays of them, are read in binary by their definition
+(`crates/engine/src/own_binary.rs`). As in PostgreSQL, the OID that is sent with
+an element or field is compared only between built-in types.
 
 COPY accepts table columns in both directions, or a query for COPY TO. All
 options of PostgreSQL 17 work, in parentheses and in the older syntax:
@@ -189,10 +229,13 @@ As in PostgreSQL, COPY FROM adds up to 1,000 rows or 64 kB of text at a time,
 so a bad value in a later row is reported before a duplicate key in an earlier
 one of the same batch. The threads that `max_parallel_workers_per_gather`
 allows split the next few batches into fields, parse the values and encode rows and
-keys ahead of the session (`engine/src/ahead.rs`), which checks and adds one batch
-after the other. If anything about a batch is out of the ordinary, such as a bad
-value or a key that exists, the session does all of that batch itself, row by
-row, so errors, their lines and the triggers' order stay the same.
+keys ahead of the session (`engine/src/ahead.rs`). After the first 1,000 rows, the
+session checks and adds batches with up to 4 MiB of text together, so that it
+writes full pages and reads each leaf of a unique index once for all of their
+keys. If anything about a batch is out of the ordinary, such as a bad value, the
+session adds those before it and does that batch itself, row by row. If a key
+exists, it does so for each batch that it took together. So errors, their lines
+and the triggers' order stay the same.
 A BEFORE ROW or INSTEAD OF trigger, a partitioned
 table, or a volatile default or WHERE makes it go row by row; `nextval` does
 not. A simple SQL function in the WHERE counts as what its body does.
@@ -285,5 +328,49 @@ sleeping thread is back (`Stream::glimpse` in `crates/tls`). At most a quarter
 of the processors do so at a time, other threads go first, and a session whose
 client takes longer soon tries it only once in a thousand statements. While
 more than about four clients for each processor keep sending, none does.
+
+## Shared reads
+
+To sleep until a client's next message and to wake up again takes the system
+several times as long as a read of one row by its key takes the server. With
+`--shared-reads cpu` a few threads therefore read for many clients. That saves
+processor time, but the usual read waits longer, so it is off by default
+([what it costs and saves](operations.md#shared-reads)).
+
+It begins when more than about four clients for each processor keep sending
+(`crowded` in `crates/tls`), and so fast that all of them together would send
+6 reads in a millisecond for each processor. Then a session whose client does
+nothing but execute one prepared read of one row by a whole number, one after
+the other, lends its connection to a reader
+(`crates/rattled/src/protocol/rounds.rs`). A reader is a thread that
+goes round the connections it has, takes what has arrived from eight of them
+without waiting, looks for the rows of these clients together, answers each, and
+goes on to the next eight. The session's own thread sleeps meanwhile.
+
+A reader does nothing but that. The session has its connection back, with every
+byte that it still has to answer, as soon as
+
+- anything else arrives than the next execution of that statement,
+- the client leaves, or doesn't take its answer at once,
+- a definition, a right or a setting has changed, or the table is locked,
+- someone ends or cancels the session,
+- the client is silent for 50 ms, or a second has passed, after which the session
+  counts its reads for the [statistics](statistics.md).
+
+It also has it back once fewer than two clients for each processor are left on
+readers for 0.2 s, or all of them send fewer than 3 reads in a millisecond for
+each processor, since then its own thread answers sooner for not much more.
+
+`--shared-reads eager` is for tests: with it, it doesn't matter how fast they send.
+
+A reader that finds nothing at all in a round sleeps for about 30 µs. To wake up
+in time it sets its own `timerslack_ns` in `/proc`; where it can't, it sleeps for
+about 70 µs.
+
+A session with TLS, an `idle_session_timeout`, a transaction, notifications or
+temporary tables keeps its thread. So does one that reads a table with row
+security, whose plan holds for its own role only. Reads are looked up together
+if they are of the same table and key in the same database. The statement was
+planned, and the right to read the table checked, by each session itself.
 
 See [client checks](../tests/clients/README.md) for reproduction commands.

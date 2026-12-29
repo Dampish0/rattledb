@@ -26,7 +26,8 @@ names. Routine bodies can use argument names or $1, $2 and so on.
 CALL takes placeholders for OUT arguments and returns a row of OUT and
 INOUT values. Use FROM for SETOF and TABLE results, including column
 aliases. Scalar and void functions can be called in expressions, and one with
-several OUT parameters gives a row there (`(f(x)).*`, `(f(x)).b`).
+several OUT parameters gives a row there (`(f(x)).*`, `(f(x)).b`), or one for
+each of its rows if it returns a set.
 
 Arrays are ordinary arguments and results in both languages, including
 SETOF and TABLE. A declaration such as `VARIADIC xs int[]` accepts
@@ -180,11 +181,14 @@ EXISTS`. None can be dropped. `COMMENT ON LANGUAGE` is kept.
 * Use `a[i] := value` or `NEW.a[1:2] := ARRAY[3,4]` to change elements
   or slices. Subscripts can span multiple dimensions. Assignment checks
   the element type and any modifier on the array variable or column.
+  `j['a'] := value` does the same for a `jsonb` variable. A loop that fills
+  an array by its index, or with `a := a || x`, changes it in place.
 * `FOREACH x IN ARRAY a LOOP ... END LOOP` visits elements in row-major
   order, including nulls. `FOREACH x SLICE 1 IN ARRAY a` visits rows of a
   matrix. A positive SLICE count keeps that many trailing dimensions,
-  including their original lower bounds. The loop evaluates a once and
-  sets FOUND on exit.
+  including their original lower bounds. The loop evaluates a once.
+* FOR and FOREACH set FOUND on exit, also when EXIT or RETURN leaves them.
+  LOOP and WHILE don't. A query FOR without rows sets its variables to NULL.
 * RETURN, RETURN NEXT, RETURN QUERY and RETURN QUERY EXECUTE.
 * PERFORM, SELECT INTO [STRICT], DML RETURNING INTO, EXECUTE with
   INTO and USING, FOUND and GET DIAGNOSTICS ROW_COUNT.
@@ -194,6 +198,12 @@ EXISTS`. None can be dropped. `COMMENT ON LANGUAGE` is kept.
 * Nested EXCEPTION blocks with OR, OTHERS, SQLSTATE, SQLERRM and
   GET STACKED DIAGNOSTICS for the state, message, detail, hint, context and constraint, table, schema, column and
   data type names.
+
+* A name in a query that may be a variable or a column gives 42702.
+  `#variable_conflict use_variable`, `use_column` or `error` before the block
+  decides it, or the setting `plpgsql.variable_conflict` of a superuser.
+  `#option dump` and `#print_strict_params` are accepted and do nothing.
+* `plpgsql.check_asserts = off` skips ASSERT.
 
 ## Cursors
 
@@ -291,6 +301,9 @@ engine: planning a query, running a plan and binding an expression each
 compare addresses first. A deeply nested query or view therefore reports
 54001 and never ends the server. The parser also limits nesting by count
 (see [compat.md](compat.md)), because it runs before any of these checks.
+A COMMIT or ROLLBACK in a procedure passes through every procedure above it,
+so it asks for 32 KiB of the budget for each: from about 700 calls deep it
+returns 54001.
 
 The initial address probe in rattled measured 27,584 bytes per recursive
 PL/pgSQL call and 16,304 per SQL call between levels 100 and 900. A
@@ -407,15 +420,18 @@ serialized path (0A000).
 
 ## Limits
 
-* LEAKPROOF, PARALLEL, COST and ROWS are recorded and have no effect on
-  plans. STRICT skips execution on null inputs.
+* LEAKPROOF, PARALLEL and ROWS are recorded and have no effect on plans. COST
+  decides [when a condition is tested](query.md#execution-order). STRICT skips execution on null inputs.
 * Not supported: the field names of a multi-OUT row or of a `record` result
   that has passed through a subquery (42809).
 * No `login` event triggers.
 * A record variable's pg_typeof is `record`. `VALUES (NEW.*)` expands, with
-  the fields' names where PostgreSQL has `column1`. No lateral table functions or full
-  set-returning target-list expansion.
-  A single scalar SETOF target expands its rows. Use FROM for tables.
+  the fields' names where PostgreSQL has `column1`.
+* `OPEN c FOR DELETE ... RETURNING` runs the statement at once, not at the
+  first FETCH. `ON CONFLICT (a)` means the column also where a variable `a`
+  makes it ambiguous in PostgreSQL. A function that returns a row type
+  converts the fields of its row, where PostgreSQL asks for the same types
+  (42804).
 * Validation of embedded SQL can be deferred until execution. Error
   positions, nested context stacks and diagnostics for unsupported
   constructs can differ. The condition table covers common rattleDB

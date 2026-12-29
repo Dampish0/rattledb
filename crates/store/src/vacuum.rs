@@ -112,7 +112,7 @@ impl Txn {
     /// The file behind `rel` as this transaction knows it.
     fn stored_as(&self, s: &State, rel: u32) -> Option<u32> {
         match &self.snapshot {
-            Some(view) => view.file(rel),
+            Some(_) => self.filled()?.file(rel),
             None => self.resolve(s, rel).ok(),
         }
     }
@@ -184,11 +184,16 @@ impl Txn {
     /// Give an OID an empty file in place of the one it has, which goes when
     /// the transaction commits. Returns the old and the new physical number.
     pub(crate) fn replace_file(&mut self, db: &Shared, s: &mut State, rel: u32) -> Result<(u32, u32), SqlError> {
-        let old = self.resolve(s, rel)?;
         let new = spaces::allocate(s)?;
+        Ok((self.replace_with(db, s, rel, new)?, new))
+    }
+
+    /// The same with a number that `allocate` gave before. Returns the old one.
+    pub(crate) fn replace_with(&mut self, db: &Shared, s: &mut State, rel: u32, new: u32) -> Result<u32, SqlError> {
+        let old = self.resolve(s, rel)?;
         self.unregister(db, s, old)?;
         self.register(db, s, new, self.space, rel)?;
-        Ok((old, new))
+        Ok(old)
     }
 
     /// Write a table's rows, packed and with their bytes unchanged (so with
@@ -200,6 +205,7 @@ impl Txn {
     where F: FnMut() -> Result<(), SqlError> {
         if self.temp.contains(rel) { return Ok(()); }
         if self.private.definitions || self.pending() {
+            self.deny();
             return Err(SqlError::new("XX000", "cannot rewrite a relation with private changes".to_string()));
         }
         let db = self.shared()?;
@@ -246,10 +252,20 @@ impl Txn {
 
     /// The physical file behind `rel` as this transaction reads it. It changes
     /// when the rows are rewritten, so an address is only good beside the file
-    /// it was read from. Asking does not take a snapshot reader off its path.
+    /// it was read from. A new file whose rows have kept their addresses counts
+    /// as the old one. Asking does not take a snapshot reader off its path.
     pub fn relation_file(&self, rel: u32) -> Option<u32> {
-        if let Some(view) = &self.snapshot { return view.file(rel); }
-        let s = self.owner.as_ref()?.lock().ok()?;
-        self.resolve(&s, rel).ok()
+        if self.snapshot.is_some() {
+            // The file of a table that is written anew comes with COMMIT.
+            if let Some(n) = self.private.remade.get(&rel) { return u32::MAX.checked_sub(u32::try_from(*n).ok()?); }
+            let file = self.filled()?.file(rel)?;
+            return Some(self.sequencer.as_ref().map_or(file, |q| q.shared().origin(file)));
+        }
+        let db = self.owner.as_ref()?;
+        let file = {
+            let s = db.lock().ok()?;
+            self.resolve(&s, rel).ok()?
+        };
+        Some(db.origin(file))
     }
 }

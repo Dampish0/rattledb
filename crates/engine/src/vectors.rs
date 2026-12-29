@@ -49,7 +49,7 @@ impl Engine {
         }
         let n = i32::try_from(items.len()).map_err(|_| SqlError::new("54000","array size exceeds the maximum allowed".to_string()))?;
         let array = types::Array::new(if n == 0 { Vec::new() } else { vec![(n,0)] },items)?;
-        Ok(Value::Array(element(wire),Box::new(array)))
+        Ok(Value::Array(element(wire),std::sync::Arc::new(array)))
     }
 }
 

@@ -1,17 +1,42 @@
 //! Durable, single-writer transactions over rattleDB heaps. One Store per
 //! cluster. A Txn owns its writer reservation and can live in an engine batch.
 mod batch;
-pub use batch::Batch;
+pub use batch::{Batch, Twigs};
+pub use leaves::{Hints, Whole};
 mod codec;
 mod index;
+mod leafing;
+mod pile;
+pub use pile::{arranged, Alone, Arranged, Pile};
+pub use leaves::Keys;
 mod recovery;
+mod redo;
 mod many;
+mod noted;
+mod slab;
+mod slab_pairs;
+mod held;
+pub use slab::{Flat, Layer, Slab};
+pub use slab_pairs::FlatKeys;
 mod renew;
+mod renewals;
+pub use renewals::{Packed, Renewal};
+mod renewing;
+mod remake;
+pub use remake::{Block, Patch, Raw, Rewritten};
 mod run;
+pub use run::Moved;
 mod prebuilt;
+mod relay;
 mod removals;
 mod checkpoint;
+mod gate;
+mod touched;
+pub use touched::Repeated;
+mod range;
 mod replication;
+pub use range::Range;
+pub use replication::Installed;
 mod txn;
 mod spaces;
 mod spill;
@@ -20,28 +45,42 @@ pub mod locks;
 pub mod machine;
 pub mod ssi;
 mod private;
+mod late;
+mod hollow;
+mod ahead;
 mod prepared;
 mod prepared_codec;
 pub use prepared::{export_locks, Claim, Info as PreparedInfo, Lock as PreparedLock, Log as PreparedLog, Record as PreparedRecord, Reservation};
 pub use private::Change;
+mod bytes;
 mod leaves;
 mod scratch;
+mod shelf;
 mod sequence;
 pub mod running;
 mod steps;
 pub use sequence::{Change as SequenceChange, Counter, Sequencer};
 pub use steps::Steps;
 mod snapshot;
-pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Made, Piece, Reader, RowId, SnapshotGuard, TransactionId};
+pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Found, Made, Piece, Reader, RowId, Seen, Sight, SnapshotGuard, TransactionId};
 mod temp;
+mod surveyor;
 mod vacuum;
 pub use vacuum::Emptied;
 pub use temp::{Temporary, TEMPORARY_OIDS};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod load_tests;
+#[cfg(test)]
+mod relay_tests;
+#[cfg(test)]
+mod renewals_tests;
+#[cfg(test)]
+mod remake_tests;
 
-pub use codec::{decode_row, encode_row, unstamped_row};
+pub use codec::{decode_row, encode_row, unstamped_row, Field};
 pub use storage::Tid;
 pub use txn::{Getter, Mark, Txn};
 use spaces::Names;
@@ -49,10 +88,11 @@ use codec::Input;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
-use storage::{BufferPool, DataFiles, Heap, WalFlush};
+use storage::{BufferPool, DataFiles, Heap};
+use gate::{Barrier, Gate};
 use types::SqlError;
 use wal::{Control, Kind, Wal};
 
@@ -78,8 +118,12 @@ fn io(e: std::io::Error) -> SqlError {
 /// How much log comes together before a checkpoint. The first change of a page
 /// after one logs the whole page, so with little log between them nearly every
 /// small commit to a large table logs several. With more, recovery takes
-/// longer: about a second for each 64 MiB of small commits.
-const DISTANCE: u64 = 256 * 1024 * 1024;
+/// longer: about a second for each 150 MiB of small commits.
+const DISTANCE: u64 = 1024 * 1024 * 1024;
+
+/// Recovery has at least this many pages in memory, 8 MiB, however small the
+/// pool is to be. No client uses any then.
+const RESTORED: usize = 1024;
 
 /// Segment size must remain fixed for the life of a cluster. A zero
 /// checkpoint threshold selects explicit checkpoints only.
@@ -98,14 +142,6 @@ impl Default for Options {
     }
 }
 
-struct Barrier(Arc<Wal>);
-
-impl WalFlush for Barrier {
-    fn flush_to(&self, lsn: u64) -> Result<(), SqlError> {
-        self.0.flush_to(lsn)
-    }
-}
-
 struct State {
     trees: BTreeMap<u32, Arc<btree::Btree>>,
     horizon: u64,
@@ -115,11 +151,20 @@ struct State {
     active: Option<(u64, u64)>,
     failed: bool,
     replica: bool,
+    /// The last checkpoint of the primary that a standby could restart from,
+    /// if its pages aren't on disk yet, and the time of the last commit then.
+    eligible: Option<(u64, Option<u64>)>,
+    /// A standby has more log to repeat than it has received.
+    behind: bool,
+    /// What it repeated and no image shows, if there is one.
+    touched: Option<touched::Touched>,
     checkpoint: u64,
     // At a quiescent writeback boundary there are no outstanding undo
     // references. Since then retain first dirties even across eviction.
     base: u64,
     dirty: BTreeMap<(u32, u32), u64>,
+    /// The checkpoint that is being written beside the writers.
+    written: Option<checkpoint::Written>,
     /// Live sequence counters (crate::sequence); never durable themselves.
     counters: BTreeMap<u32, sequence::Cell>,
     /// Set when the clean-shutdown checkpoint settles the counters: no
@@ -140,6 +185,8 @@ struct Shared {
     managed: bool,
     pool: Arc<BufferPool>,
     wal: Arc<Wal>,
+    /// How far a standby may bring its pages to disk.
+    gate: Arc<Gate>,
     state: Mutex<State>,
     available: Condvar,
     checkpointer: Mutex<()>,
@@ -154,6 +201,9 @@ struct Shared {
     created: bool,
     prepared: Mutex<prepared::Registry>,
     running: Arc<running::Running>,
+    /// By the files of tables that `relay` wrote: the one that first had the
+    /// addresses of their rows.
+    origins: Mutex<BTreeMap<u32, u32>>,
 }
 
 impl Shared {
@@ -248,26 +298,31 @@ impl Store {
             files.create(SYSTEM)?;
             present.insert(SYSTEM);
         }
-        let mut handler = recovery::Restart::new(&files, &mut present, options.frames);
+        let mut handler = recovery::Restart::new(&files, &mut present, options.frames.max(RESTORED));
         handler.replica = received.is_some();
-        let report = wal::recover_with_segment_size(dir, options.segment_size, &mut handler)?;
+        let (report, wal) = match wal::recover_and_open(dir, options.segment_size, &mut handler) {
+            Ok(done) => done,
+            Err(e) => return Err(handler.failure(e)),
+        };
         handler.flush()?;
         if let Some(end) = received {
             if report.end_lsn != end || report.in_flight != 0 { return Err(corrupt()); }
         }
         let next_rel = report.next_rel.max(handler.next_rel);
         let inverses = handler.inverses;
-        let wal = Arc::new(Wal::with_segment_size(dir, options.segment_size)?);
-        let pool = Arc::new(BufferPool::new(files.clone(), options.frames, Arc::new(Barrier(wal.clone())))?);
+        let wal = Arc::new(wal);
+        let gate = Arc::new(Gate::new(received));
+        let pool = Arc::new(BufferPool::new(files.clone(), options.frames, Arc::new(Barrier(wal.clone(), gate.clone())))?);
         pool.set_redo_lsn(report.end_lsn);
         let (heaps, names) = registry(&pool, &mut present, next_rel)?;
         let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, next_rel, active: None,
-            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
+            replica: received.is_some(), eligible: None, behind: false, touched: None, failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), written: None, counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
         let store = Store { inner: Arc::new(Shared {
-            dir: dir.to_string(), options, managed, pool, wal, state: Mutex::new(state),
+            dir: dir.to_string(), options, managed, pool, wal, gate, state: Mutex::new(state),
             available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), created: control.is_none(),
             prepared: Mutex::default(),
             running: Arc::default(),
+            origins: Mutex::default(),
         }), space: DEFAULT_SPACE };
         store.inner.running.reach(report.next_xid);
         store.inner.running.follow(received.is_some());
@@ -319,9 +374,8 @@ impl Store {
                 continue;
             }
             let reuse = early != 0 && early < self.inner.running.next();
-            let xid = if reuse { early } else { self.inner.running.draw()? };
+            let xid = if reuse { self.inner.running.install(early); early } else { self.inner.running.draw()? };
             s.active = Some((xid, 0));
-            self.inner.running.install(xid);
             let tx = Txn::new(self.inner.clone(), xid, self.space);
             // The ID stays visibly assigned (backend_xid) before any write.
             if reuse { tx.early.set(xid); }
@@ -376,6 +430,7 @@ fn registry(pool: &Arc<BufferPool>, present: &mut BTreeSet<u32>, next_rel: u32)
     })?;
     heaps.insert(SYSTEM, system);
     for &rel in present.iter() {
+        pool.discard_relation(rel)?;
         pool.files().drop_relation(rel)?;
     }
     Ok((heaps, names))

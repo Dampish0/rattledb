@@ -10,10 +10,10 @@ select run('select ' || repeat('(select ',4) || '1' || repeat(repeat('+1',900) |
 select run('select ' || repeat('(select ',15) || '1' || repeat(repeat('+1',950) || ')',15));
 select run('select 1 where ' || repeat('exists (select 1 where ',15) || '1' || repeat(repeat('+1',950) || ' > 0)::int',15) || ' > 0');
 -- Views nest their queries when they are read.
-do $$ begin for i in 1..15 loop execute 'create view v' || i || ' as select ' || case when i=1 then '1' else '(select x from v' || i-1 || ')' end || repeat('+1',950) || ' as x'; end loop; end $$;
+do $$ begin for i in 1..80 loop execute 'create view v' || i || ' as select ' || case when i=1 then '1' else '(select x from v' || i-1 || ')' end || repeat('+1',950) || ' as x'; end loop; end $$;
 select x from v3;
-select x from v15;
-select run('select x from v15');
+select x from v80;
+select run('select x from v80');
 select 'still here';
 set client_min_messages = warning;
 drop schema deep_queries cascade;

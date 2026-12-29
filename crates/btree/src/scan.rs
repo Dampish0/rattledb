@@ -22,6 +22,29 @@ impl Btree {
         self.matches(&self.meta()?, values)
     }
 
+    /// Rows whose keys begin with `key`, a few at most, for one who only wants
+    /// to have their pages in memory. Others may change the tree meanwhile, and
+    /// no page but the one that it reads is kept from them.
+    pub fn hint(&self, key: &[u8], most: usize) -> Result<Vec<Tid>, SqlError> {
+        let _lock = self.structure.read().map_err(|_| internal())?;
+        let meta = self.meta()?;
+        let mut found = Vec::new();
+        if meta.root == 0 { return Ok(found); }
+        let mut n = meta.root;
+        for level in (1..meta.height).rev() {
+            let next = self.beneath(&meta, n, level, key)?;
+            if next == 0 || next == n { return Err(corrupt()); }
+            n = next;
+        }
+        let guard = self.pool.pin_read(self.rel, n)?;
+        let leaf = self.leaf(&meta, n, guard.page()?)?;
+        drop(guard);
+        let from = leaf.below(key)?;
+        let to = match after(key.to_vec()) { Some(end) => leaf.below(&end)?, None => leaf.len() };
+        for i in (from..to).take(most) { found.push(key::unpack(leaf.key(i)?)?.1); }
+        Ok(found)
+    }
+
     pub(crate) fn matches(&self, meta: &Meta, values: &[Value]) -> Result<Vec<Tid>, SqlError> {
         let key = self.spec.key(values)?;
         let mut result = Vec::new();
@@ -46,6 +69,41 @@ impl Btree {
             Ok(false)
         })?;
         Ok(found)
+    }
+
+    /// Whether no pair has any of these encoded logical keys, which rise. Each
+    /// leaf is read once for all of the keys that belong there.
+    pub fn lacks<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<bool, SqlError> {
+        let _lock = self.structure.read().map_err(|_| internal())?;
+        let meta = self.meta()?;
+        if meta.root == 0 { return Ok(true); }
+        let mut left = keys;
+        while let Some(first) = left.first() {
+            let (n, guard) = self.descend(&meta, Some(first.as_ref()), false)?;
+            let mut leaf = self.leaf(&meta, n, guard.page()?)?;
+            drop(guard);
+            // The first pair behind the first key may be in a later leaf.
+            let limit = self.pool.files().num_pages(self.rel)?;
+            let mut steps = 0;
+            while leaf.below(first.as_ref())? == leaf.len() {
+                if leaf.right == 0 { return Ok(true); }
+                if steps >= limit { return Err(corrupt()); }
+                steps = steps.saturating_add(1);
+                let guard = self.pool.pin_read(self.rel, leaf.right)?;
+                leaf = self.leaf(&meta, leaf.right, guard.page()?)?;
+            }
+            let mut done = 0usize;
+            for key in left {
+                let key = key.as_ref();
+                let at = leaf.below(key)?;
+                // Those behind this leaf are looked up from the top.
+                if at == leaf.len() { break; }
+                if leaf.key(at)?.starts_with(key) { return Ok(false); }
+                done = done.saturating_add(1);
+            }
+            left = left.get(done.max(1)..).unwrap_or_default();
+        }
+        Ok(true)
     }
 
     /// Visit encoded logical keys and TIDs in index order. Return false to stop.

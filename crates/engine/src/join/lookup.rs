@@ -36,14 +36,17 @@ impl<'a> Keys<'a> {
     /// `on`, `pairs` and `hints` read `left` columns followed by `width` of
     /// the right side. The rows of that side wait, or those of the left one
     /// if the join is `turned`.
-    pub fn of(on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, turned: bool) -> Keys<'a> {
-        let all = if on.map_or(false,Bound::can_call) { Vec::new() } else { equal(on,pairs,hints,left,left.saturating_add(width)) };
+    pub fn of(e: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, turned: bool) -> Keys<'a> {
+        let all = hashed(e,on,pairs,hints,left,width);
         let fallible = all.iter().any(|(a,b)| !quiet(a) || !quiet(b));
         let whole = if let [(a,b)] = all.as_slice() { hashing::numbered(a.ty) && hashing::numbered(b.ty) } else { false };
         let (lefts,rights): (Vec<&Bound>,Vec<&Bound>) = all.into_iter().unzip();
         let (asks,waits,before,skip) = if turned { (rights,lefts,left,0) } else { (lefts,rights,0,left) };
         Keys { asks,waits,before,skip,fallible,whole,seed: Seed::draw() }
     }
+
+    /// The hash of the only value, if that is this whole number.
+    fn number(&self, n: i64) -> u64 { self.seed.number(n as u64).min(NOTHING - 1) }
 
     /// The hash of `parts`, which read `row` as if it followed `skip` other
     /// columns. `key` is only a buffer.
@@ -55,7 +58,7 @@ impl<'a> Keys<'a> {
                 if let Some(v) = i.checked_sub(skip).and_then(|i| row.get(i)) {
                     if v.is_null() { return Ok(NOTHING); }
                     if self.whole {
-                        if let Some(n) = hashing::whole(v) { return Ok(self.seed.number(n as u64).min(NOTHING - 1)); }
+                        if let Some(n) = hashing::whole(v) { return Ok(self.number(n)); }
                     }
                     catalog::encode_key_part(v,key);
                     continue;
@@ -68,7 +71,7 @@ impl<'a> Keys<'a> {
             let v = eval(engine,b,if skip == 0 { row } else { &shifted },&[])?;
             if v.is_null() { return Ok(NOTHING); }
             if self.whole {
-                if let Some(n) = hashing::whole(&v) { return Ok(self.seed.number(n as u64).min(NOTHING - 1)); }
+                if let Some(n) = hashing::whole(&v) { return Ok(self.number(n)); }
             }
             catalog::encode_key_part(&v,key);
         }
@@ -85,6 +88,14 @@ impl<'a> Keys<'a> {
         }
         Ok(())
     }
+}
+
+/// What a join looks rows up by: see [`equal`]. A condition that may do
+/// something is tested for every pair of rows, which a subquery alone is no
+/// reason for.
+pub(super) fn hashed<'a>(e: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize) -> Vec<(&'a Bound,&'a Bound)> {
+    let calls = on.map_or(false,|on| on.can_call() && !query::answers::lasting(e,on,&mut Vec::new()));
+    if calls { Vec::new() } else { equal(on,pairs,hints,left,left.saturating_add(width)) }
 }
 
 /// Values of the left and of the right side that must be equal.
@@ -127,6 +138,19 @@ impl<'a> Gate<'a> {
         Gate { keys,tests,columns: (columns.len() < wanted.len()).then_some(columns),width }
     }
 
+    /// How to take all rows of `table` from arrays, if they wait for one
+    /// whole number and nothing is tested before.
+    fn arrayed(&self, engine: &Execution, table: &Reading) -> Option<Arrayed> {
+        let [Bound { kind: Kind::Column(n) | Kind::WireColumn(n,_),.. }] = self.keys.waits.as_slice() else { return None; };
+        if !self.keys.whole || !self.tests.is_empty() || !table.terms.is_empty() || table.system != 0 || self.width != table.table.columns.len()
+            || !table.path.whole() || table.path.reads() != (None,None) || engine.budgeted() || !engine.missing.is_empty()
+            || counters::is_local(table.table.oid) || !by_column::worth(engine,table.table) { return None; }
+        let key = n.checked_sub(self.keys.skip)?;
+        let own = match &self.columns { Some(own) => own.clone(), None => (0..self.width).collect() };
+        let key = own.iter().position(|n| *n == key)?;
+        Some(Arrayed { arrays: by_column::Arrays::new(table.table,own.iter().copied().collect()),own,key })
+    }
+
     /// Whether other threads can do this.
     fn portable(&self, db: &Engine) -> bool { self.tests.iter().chain(&self.keys.waits).copied().all(|b| db.portable(b)) }
 
@@ -153,6 +177,14 @@ impl<'a> Gate<'a> {
 
 /// Gets the rows that wait, through a gate.
 pub(super) type Rows<'a> = &'a dyn Fn(&Gate) -> Result<Held,SqlError>;
+
+/// Rows that wait and can be taken from the arrays of their columns.
+struct Arrayed {
+    arrays: by_column::Arrays,
+    /// The columns that are kept, and which of these has the number to join by.
+    own: Vec<usize>,
+    key: usize,
+}
 
 /// Rows that wait: `count` of them, each with `wide` cells. They lie one
 /// after the other, so that a row is found without looking up where it is.
@@ -181,6 +213,47 @@ impl Held {
         Ok(held)
     }
 
+    /// Adds the rows that [`Reading::each`] would give, from the arrays of the
+    /// columns. False if there are none for some of them; what was added then
+    /// has to go. `over` says that nobody needs the rest.
+    fn load(&mut self, engine: &Execution, gate: &Gate, table: &Table, from: &Arrayed, over: &dyn Fn() -> bool) -> Result<bool,SqlError> {
+        let db = engine.engine;
+        let (mut sure,mut bytes) = (true,0usize);
+        let learned = std::cell::RefCell::default();
+        self.wide = from.own.len();
+        let read = db.tx()?.batches(table.oid,from.arrays.wanted(),|batch| {
+            db.check_cancel()?;
+            if over() { return Ok(false); }
+            let rows = from.arrays.load(batch,&learned)?;
+            let columns: Vec<_> = from.own.iter().filter_map(|n| rows.get(*n)).collect();
+            // A `character` isn't there as the row has it.
+            sure = columns.len() == from.own.len() && !columns.iter().any(|c| c.ty == Type::Bpchar);
+            let mut more = 0usize;
+            for n in 0..rows.rows {
+                if !sure { return Ok(false); }
+                let start = self.cells.len();
+                for c in &columns { match c.value_at(n) { Some(v) => self.cells.push(v), None => sure = false } }
+                let row = self.cells.get(start..).unwrap_or_default();
+                more = more.saturating_add(memory::row_bytes(row));
+                self.hashes.list.push(match row.get(from.key) {
+                    None | Some(Value::Null) => NOTHING,
+                    Some(v) => match hashing::whole(v) { Some(n) => gate.keys.number(n), None => { sure = false; NOTHING } }
+                });
+            }
+            self.count = self.count.saturating_add(rows.rows);
+            bytes = bytes.saturating_add(more);
+            db.memory.add(more)?;
+            Ok(sure)
+        })?;
+        if !read || !sure {
+            db.memory.sub(bytes);
+            return Ok(false);
+        }
+        db.counters.scan(table.oid,None,crate::settings::micros().unwrap_or(0));
+        db.counters.tuples(table.oid,None,i64::try_from(self.count).unwrap_or(i64::MAX),0);
+        Ok(true)
+    }
+
     /// The rows of a stored table.
     pub fn read(engine: &Execution, gate: &Gate, table: &Reading, policy: Option<&policies::Filter>) -> Result<Held,SqlError> {
         if !gate.portable(engine.engine) { return Held::all(engine,gate,table.rows(engine,policy)?); }
@@ -190,8 +263,17 @@ impl Held {
             }
             Ok(true)
         };
+        let light = if policy.is_none() { gate.arrayed(engine,table) } else { None };
         let mut held = Held::default();
         let shared = parallel::divided(engine,table.table,table.path.reads().0,table.helpers(engine,policy),&|e: &Execution,turn: &Turn| {
+            if let Some(from) = &light {
+                let mut own = Held::default();
+                match own.load(e,gate,table.table,from,&|| turn.over()) {
+                    Ok(true) => return (Ok(()),own),
+                    Ok(false) => {}
+                    Err(error) => return (Err(error),Held::default()),
+                }
+            }
             let (mut own,mut key) = (Held::default(),Vec::new());
             let result = table.each(e,None,&mut |row| if turn.over() { Ok(false) } else { fill(e,row,&mut key,&mut own) });
             (result,own)
@@ -200,6 +282,10 @@ impl Held {
             Ok(())
         })?;
         if !shared {
+            if let Some(from) = &light {
+                if held.load(engine,gate,table.table,from,&|| false)? { return Ok(held); }
+                held = Held::default();
+            }
             let mut key = Vec::new();
             table.each(engine,policy,&mut |row| fill(engine,row,&mut key,&mut held))?;
         }
@@ -238,7 +324,7 @@ pub(crate) struct Lookup<'a> {
 impl<'a> Lookup<'a> {
     /// For all `rows` of the right side. See [`Keys::of`].
     pub fn new(engine: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, rows: &[Row]) -> Result<Lookup<'a>,SqlError> {
-        let keys = Keys::of(on,pairs,hints,left,width,false);
+        let keys = Keys::of(engine,on,pairs,hints,left,width,false);
         let (mut hashes,mut key) = (Hashes::default(),Vec::new());
         if rows.len() > FEW {
             for row in rows {
@@ -373,14 +459,14 @@ impl Met {
 impl<'a> Pairing<'a> {
     /// For the rows of the right side, which `rows` gets. `wanted` is for [`Gate::of`].
     pub fn new(engine: &Execution, step: &'a Step, wanted: &[bool], rows: Rows) -> Result<Pairing<'a>,SqlError> {
-        let (gate,own) = Self::gate(step,wanted);
+        let (gate,own) = Self::gate(engine,step,wanted);
         let held = rows(&gate)?;
         Self::over(engine,step,gate,own,held,false)
     }
 
     /// For `rows` of the right side, which are counted already.
     pub fn with(engine: &Execution, step: &'a Step, rows: Vec<Row>) -> Result<Pairing<'a>,SqlError> {
-        let (gate,own) = Self::gate(step,&[]);
+        let (gate,own) = Self::gate(engine,step,&[]);
         let held = Held::all(engine,&gate,rows)?;
         Self::over(engine,step,gate,own,held,false)
     }
@@ -388,17 +474,17 @@ impl<'a> Pairing<'a> {
     /// For an inner join, with `rows` of the left side.
     pub fn turned(engine: &Execution, step: &'a Step, rows: Vec<Row>) -> Result<Pairing<'a>,SqlError> {
         let (tests,own) = step.one_sided();
-        let keys = Keys::of(step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,true);
+        let keys = Keys::of(engine,step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,true);
         let gate = Gate::of(keys,tests,&[],step.left_width);
         let held = Held::all(engine,&gate,rows)?;
         Self::over(engine,step,gate,own,held,true)
     }
 
-    fn gate(step: &'a Step, wanted: &[bool]) -> (Gate<'a>,Vec<&'a Bound>) {
+    fn gate(engine: &Execution, step: &'a Step, wanted: &[bool]) -> (Gate<'a>,Vec<&'a Bound>) {
         let (own,others) = step.one_sided();
         // The other joins give back the rows of the right side without a match.
         let tests = if matches!(step.kind,JoinKind::Left | JoinKind::Inner) { others } else { Vec::new() };
-        let keys = Keys::of(step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,false);
+        let keys = Keys::of(engine,step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,false);
         (Gate::of(keys,tests,wanted,step.right_width),own)
     }
 
@@ -409,6 +495,15 @@ impl<'a> Pairing<'a> {
         let exact = Self::exact(step,gate.columns.as_deref(),turned);
         Ok(Pairing { step,own,rows: held,columns: gate.columns,width: gate.width,lookup,exact,turned })
     }
+
+    /// Where the rows that wait have this column of theirs, if it is kept.
+    pub fn place(&self, column: usize) -> Option<usize> {
+        match &self.columns { Some(own) => own.iter().position(|&n| n == column), None => Some(column) }
+    }
+
+    /// The value at such a place of row `n`.
+    #[inline]
+    pub fn cell(&self, n: usize, place: usize) -> Option<&Value> { self.rows.row(n)?.get(place) }
 
     /// See [`Exact`]. None if the join has to test more than that.
     pub fn exact(step: &Step, columns: Option<&[usize]>, turned: bool) -> Option<Exact> {

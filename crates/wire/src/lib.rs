@@ -5,6 +5,8 @@
 pub mod auth;
 mod extended;
 pub use extended::*;
+mod single;
+pub use single::*;
 pub mod binary;
 
 /// The protocol version that a `StartupMessage` asks for, 3.0.
@@ -124,7 +126,7 @@ fn split_cstring(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 /// The bytes as a `String`, or `22021` if they aren't valid UTF-8.
 fn utf8(bytes: &[u8]) -> Result<String, WireError> {
     match types::utf8(bytes) {
-        Ok(text) => Ok(text.to_string()),
+        Ok(text) => Ok(String::from(text)),
         Err(e) => Err(WireError::new(e.code, &e.message)),
     }
 }

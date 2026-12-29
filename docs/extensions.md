@@ -155,6 +155,10 @@ A GIN index with `gin_trgm_ops` serves `LIKE`, `ILIKE`, `=`, `%`, `<%` and
 `<<%` against a constant. A pattern that fixes no trigram (`'%ab%'`) is read
 sequentially.
 
+`DROP EXTENSION pg_trgm` counts a use of `%` or `<->` only where its operands
+are texts; the remainder of numbers and the distance of geometric values and
+text searches are not the extension's.
+
 ## tablefunc
 
 `normal_rand`, `crosstab(text)`, `crosstab(text, int)`,

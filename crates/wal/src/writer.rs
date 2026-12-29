@@ -8,7 +8,7 @@
 //!
 //! Syncs may end in any order, but `flushed` moves over them in the order of
 //! the log. So nobody relies on a record while one before it can still be lost.
-use crate::{advance, corrupt, invalid, io_error, no_memory, Control, Kind, Lsn, PageFrame, Reader, Record, MAX_RECORD};
+use crate::{advance, corrupt, invalid, io_error, no_memory, Checked, Control, Kind, Lsn, PageFrame, Reader, Record, MAX_RECORD};
 use crate::pace::{Pace, Step};
 use crate::segment::{Segments, DEFAULT_SEGMENT_SIZE};
 use std::collections::VecDeque;
@@ -21,6 +21,12 @@ use types::SqlError;
 /// themselves. A load writes far more than one batch before its commit, and a
 /// sync for each would only make it wait.
 const UNSYNCED: u64 = 16 * 1024 * 1024;
+
+/// So much is worth a sync by the thread that `follow`s the log, and so much
+/// may be on its way to the disk before a load waits for it. A commit of
+/// somebody else can have to wait for all of that.
+const WORTH: u64 = 4 * 1024 * 1024;
+const FAR: u64 = 48 * 1024 * 1024;
 
 /// On a disk that is quick, a commit that is alone waits this long for others.
 const GATHER_US: u64 = 75;
@@ -72,6 +78,9 @@ struct Waiter {
     bell: Arc<Bell>,
 }
 
+/// Memory of the log's buffer up to this size is used again.
+const SPARE: usize = 1024 * 1024;
+
 /// A commit decision of either version, recognised by kind, not size.
 fn decision(kind: &Kind) -> bool {
     matches!(kind, Kind::Commit | Kind::CommitAt(_) | Kind::Abort)
@@ -90,6 +99,9 @@ struct Flight {
 struct State {
     // The records from `written` to `end`.
     pending: Vec<u8>,
+    // Empty, with the memory of what was written last. Otherwise `pending`
+    // would grow from nothing after each write, and copy itself each time.
+    spare: Vec<u8>,
     end: Lsn,
     // Up to here the log is on disk for good.
     flushed: Lsn,
@@ -116,6 +128,8 @@ struct State {
     // Timestamp of the last commit record through end (None: unknown or
     // a legacy commit). Archive recovery bounds time targets with it.
     last_commit: Option<u64>,
+    // Whether a thread `follow`s the log.
+    followed: bool,
     // Whoever writes takes it along and brings it back.
     open: Option<(Lsn, Arc<File>)>,
 }
@@ -147,6 +161,12 @@ impl State {
 
     /// Whether the end is so far ahead of the last sync that it is time for one.
     fn heavy(&self) -> bool { self.end.saturating_sub(self.covered()) > UNSYNCED }
+
+    /// Whether there is enough in the files for a sync that nobody waits for.
+    fn behind(&self) -> bool { self.written.saturating_sub(self.covered()) > WORTH }
+
+    /// Whether whoever makes room has to sync the log itself.
+    fn due(&self) -> bool { self.heavy() && !(self.followed && self.end.saturating_sub(self.flushed) <= FAR) }
 
     /// What to tell whom, now that something was written or synced. With `free`
     /// the writer is done, and the next one is told first, so that the disk is
@@ -210,6 +230,8 @@ fn ring_all(told: Vec<(Arc<Bell>, News)>) {
 pub struct Wal {
     pub(crate) segments: Segments,
     state: Mutex<State>,
+    // There may be enough for whoever `follow`s the log.
+    more: Condvar,
 }
 
 impl Wal {
@@ -240,10 +262,11 @@ impl Wal {
         Ok(Wal {
             segments,
             state: Mutex::new(State {
-                pending: Vec::new(), end, flushed: end, written: end, writing: false, waiting: Vec::new(), failed: None, calls: 0,
+                pending: Vec::new(), spare: Vec::new(), end, flushed: end, written: end, writing: false, waiting: Vec::new(), failed: None, calls: 0,
                 flights: VecDeque::new(), begun: None, number: 0, idle: Vec::new(), pace: Pace::default(), ready: None, lone: false,
-                last_commit, open: None,
+                last_commit, open: None, followed: false,
             }),
+            more: Condvar::new(),
         })
     }
 
@@ -261,6 +284,14 @@ impl Wal {
     /// Caller holds the replication registry lock across the retention decision.
     pub fn prune(&self, before: Lsn) -> Result<(), SqlError> {
         self.segments.prune(before)
+    }
+
+    /// One step towards the next segment, and whether there was one to do. For
+    /// a thread of its own, which calls it again and again. An error harms
+    /// nothing: commits then take the disk space themselves.
+    pub fn reserve(&self) -> Result<bool, SqlError> {
+        let end = self.end_lsn()?;
+        self.segments.reserve(end)
     }
 
     pub fn flushed_lsn(&self) -> Result<Lsn, SqlError> {
@@ -299,6 +330,18 @@ impl Wal {
         Ok((start, end))
     }
 
+    /// Append two records in one step, so that no other comes between them:
+    /// how to undo a change, and the change. Neither ends a transaction.
+    /// Returns where the first one starts and ends, and where the second ends.
+    pub fn append_two(&self, first: &Record, second: &Record) -> Result<(Lsn, Lsn, Lsn), SqlError> {
+        if decision(&first.kind) || decision(&second.kind) { return Err(invalid("a commit is logged alone")); }
+        let mut bytes = Vec::new();
+        let len = first.encode_onto(&mut bytes)?;
+        second.encode_onto(&mut bytes)?;
+        let (start, end, _) = self.add(&bytes, None, None)?;
+        Ok((start, advance(start, len)?, end))
+    }
+
     /// The record's start and end, and the last commit time through it,
     /// sampled atomically with the append (for the checkpoint's control file).
     pub(crate) fn append_noting(&self, rec: &Record, expected: Option<Lsn>) -> Result<(Lsn, Lsn, Option<u64>), SqlError> {
@@ -309,6 +352,20 @@ impl Wal {
     pub fn append_page(&self, frame: &PageFrame) -> Result<Lsn, SqlError> {
         Ok(self.add(frame.bytes(), None, None)?.1)
     }
+
+    /// Append records as another server has logged them, at the place that they
+    /// had there. Returns where they end.
+    pub fn append_checked(&self, piece: &Checked) -> Result<Lsn, SqlError> {
+        let end = self.add(piece.bytes(), None, Some(piece.start())).map_err(|e| {
+            if e.code == "40001" { corrupt("received WAL does not follow") } else { e }
+        })?.1;
+        if let Some(time) = piece.committed() { self.lock()?.last_commit = time; }
+        Ok(end)
+    }
+
+    /// Bring the log to the files up to `lsn`, so that it can be read there.
+    /// It may still be lost.
+    pub fn write_out(&self, lsn: Lsn) -> Result<(), SqlError> { self.write_to(lsn, false) }
 
     /// Append an encoded record. `kind` may be left out if it doesn't end
     /// a transaction.
@@ -413,7 +470,7 @@ impl Wal {
         }
         // A checkpoint can have failed since the last write.
         if state.failed.is_none() { state = self.pour(state)?; }
-        let base = if durable || state.heavy() { state.open.as_ref().map(|(base, _)| *base) } else { None };
+        let base = if durable || state.due() { state.open.as_ref().map(|(base, _)| *base) } else { None };
         let mut flight = None;
         if let Some(base) = base {
             if state.failed.is_none() {
@@ -431,10 +488,40 @@ impl Wal {
         // Where syncs don't overlap, the next one would only wake up to wait.
         let last = flight.is_some() && !state.pace.overlaps();
         let told = if last { Vec::new() } else { state.hand_on(true) };
+        if state.followed && state.behind() { self.more.notify_one(); }
         let checked = state.check();
         drop(state);
         ring_all(told);
-        let Some((base, file, number)) = flight else { return checked; };
+        let Some(flight) = flight else { return checked; };
+        self.sync(flight, last)
+    }
+
+    /// Wait until much is in the files that no sync covers, and sync it. For a
+    /// thread of its own, which calls it again and again: a load then goes on
+    /// while the disk is busy. An error before the sync harms nothing, as
+    /// whoever writes much then syncs it.
+    pub fn follow(&self) -> Result<(), SqlError> {
+        let mut state = self.lock()?;
+        state.followed = true;
+        // Full segments are on disk already, and only the last one isn't full.
+        let size = self.segments.size.max(1);
+        while state.failed.is_none() && (!state.behind() || state.written % size == 0) {
+            state = self.more.wait(state).map_err(|_| lock_error())?;
+        }
+        state.check()?;
+        let base = state.written.saturating_sub(state.written % size);
+        let file = match self.handle(&mut state, base) {
+            Ok(file) => file,
+            Err(e) => { state.followed = false; return Err(e); }
+        };
+        state.calls = state.calls.saturating_add(1);
+        let number = state.launch();
+        drop(state);
+        self.sync((base, file, number), false)
+    }
+
+    /// Do a sync that was launched. With `last`, the caller is the writer still.
+    fn sync(&self, (base, file, number): (Lsn, File, u64), last: bool) -> Result<(), SqlError> {
         let start = Instant::now();
         let synced = file.sync_data();
         let took = start.elapsed();
@@ -466,7 +553,8 @@ impl Wal {
         if state.pending.is_empty() { return Ok(state); }
         let start = state.written;
         let target = state.end;
-        let batch = std::mem::take(&mut state.pending);
+        let spare = std::mem::take(&mut state.spare);
+        let mut batch = std::mem::replace(&mut state.pending, spare);
         state.lone = false;
         let mut open = state.open.take();
         drop(state);
@@ -475,6 +563,10 @@ impl Wal {
         let mut state = self.state.lock().map_err(|_| lock_error())?;
         state.calls = state.calls.saturating_add(calls);
         state.open = open;
+        if batch.capacity() <= SPARE {
+            batch.clear();
+            state.spare = batch;
+        }
         match result {
             Ok(()) => state.written = target,
             Err(e) => if state.failed.is_none() { state.failed = Some(e); },
@@ -500,9 +592,9 @@ mod tests {
     fn waiter(lsn: Lsn, durable: bool) -> Waiter { Waiter { lsn, durable, bell: Arc::new(Bell::default()) } }
 
     fn state(flushed: Lsn, written: Lsn, waiting: Vec<Waiter>) -> State {
-        State { pending: Vec::new(), end: 100, flushed, written, writing: true, waiting, failed: None, calls: 0,
+        State { pending: Vec::new(), spare: Vec::new(), end: 100, flushed, written, writing: true, waiting, failed: None, calls: 0,
             flights: VecDeque::new(), begun: None, number: 0, idle: Vec::new(), pace: Pace::default(), ready: None, lone: false,
-            last_commit: None, open: None }
+            last_commit: None, open: None, followed: false }
     }
 
     /// `Done` as D, `Lead` as L, `Look` as K and `Failed` as F.

@@ -38,11 +38,11 @@ pub(crate) struct Matches {
 }
 
 /// What a subquery's WHERE asks of the row around it.
-struct Sides {
+pub(super) struct Sides {
     /// Conditions that read outer columns only.
-    gates: Vec<Bound>,
+    pub(super) gates: Vec<Bound>,
     /// The outer sides of the equalities.
-    keys: Vec<Bound>,
+    pub(super) keys: Vec<Bound>,
 }
 
 /// For which outer rows an `EXISTS` holds.
@@ -53,15 +53,15 @@ pub(crate) struct Known {
 }
 
 /// The parts of a subquery's WHERE.
-struct Split {
+pub(super) struct Split {
     /// Conditions on its own rows.
-    own: Option<Bound>,
+    pub(super) own: Option<Bound>,
     /// Its own sides of the equalities.
-    inner: Vec<Bound>,
-    sides: Sides,
+    pub(super) inner: Vec<Bound>,
+    pub(super) sides: Sides,
     /// Whether these are all that it asks for, and equal keys say that the
     /// values are equal.
-    exact: bool,
+    pub(super) exact: bool,
 }
 
 /// What a statement knows about one of its subqueries.
@@ -124,7 +124,7 @@ fn outside(b: &Bound, width: usize) -> Option<Bound> {
 
 impl Split {
     /// `None` if the condition has no part that equates the two sides.
-    fn of(plan: &Plan) -> Option<Split> {
+    pub(super) fn of(plan: &Plan) -> Option<Split> {
         let width = plan.width;
         let (mut own, mut gates, mut keys, mut inner, mut exact) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), true);
         for term in access::terms(plan.filter.as_ref()) {
@@ -159,6 +159,61 @@ impl Split {
         if keys.is_empty() { return None; }
         let own = own.into_iter().reduce(|a, b| Bound::new(Kind::And(Box::new(a), Box::new(b)), Type::Bool, 0));
         Some(Split { own, inner, sides: Sides { gates, keys }, exact })
+    }
+}
+
+/// Takes out of the sub-queries in the WHERE `b` what they ask of the row
+/// around them alone. In `a NOT IN (SELECT v FROM t WHERE x > 1 AND k = 2)`
+/// with an outer `x`, the sub-query is then the same for every row, and `x > 1`
+/// decides whether it counts: PostgreSQL's one-time filter. Rows have `width`
+/// columns, those further out included.
+pub(super) fn part(db: &Engine, b: &mut Bound, width: usize) {
+    let (gate, all) = match &mut b.kind {
+        Kind::And(x, y) | Kind::Or(x, y) => {
+            part(db, x, width);
+            return part(db, y, width);
+        }
+        Kind::Not(x) => return part(db, x, width),
+        Kind::Exists(plan) => (plan.gate(db, width), false),
+        Kind::Quantified { left, ty, all, plan, .. } if query::repeatable(left)
+            && matches!(plan.targets.as_slice(), [t] if t.bound.ty == *ty) => (plan.gate(db, width), *all),
+        _ => return,
+    };
+    let Some(gate) = gate else { return; };
+    let pos = b.pos;
+    // Of no rows, anything is true of all and nothing of any.
+    let gate = Bound::new(Kind::IsBool { operand: Box::new(gate), value: Some(true), negated: all }, Type::Bool, pos);
+    let rest = std::mem::replace(b, Bound::new(Kind::Const(Value::Null), Type::Bool, pos));
+    let (gate, rest) = (Box::new(gate), Box::new(rest));
+    *b = Bound::new(if all { Kind::Or(gate, rest) } else { Kind::And(gate, rest) }, Type::Bool, pos);
+}
+
+impl Plan {
+    /// The conditions on the row around it, of `outer` columns, if without
+    /// them it has the same rows for each. It then no longer has them. All
+    /// that can fail or change stays where it is.
+    fn gate(&mut self, db: &Engine, outer: usize) -> Option<Bound> {
+        if self.alone() || self.id.0.is_none() || !self.one_block() || !self.leaves_one() { return None; }
+        let (mut gates, mut own) = (Vec::new(), Vec::new());
+        for term in access::terms(self.filter.as_ref()) {
+            if !join::quiet(term) { return None; }
+            match reads(term, self.width)? {
+                (true, true) => return None,
+                (false, true) => gates.push(outside(term, self.width)?),
+                (_, false) => own.push(term.clone()),
+            }
+        }
+        if gates.is_empty() || !self.targets.iter().map(|t| &t.bound).chain(self.sort.iter().map(|k| &k.bound)).all(join::quiet)
+            || !self.steady(&query::Execution::new(db)) { return None; }
+        let and = |a: Bound, b: Bound| Bound::new(Kind::And(Box::new(a), Box::new(b)), Type::Bool, 0);
+        let before = std::mem::replace(&mut self.filter, own.into_iter().reduce(and));
+        let mut read = vec![false; outer];
+        if !self.reads_around(&mut read) || read.contains(&true) {
+            self.filter = before;
+            return None;
+        }
+        self.fixed.0 = self.id.0;
+        gates.into_iter().reduce(and)
     }
 }
 
@@ -219,6 +274,12 @@ impl Known {
     }
 }
 
+impl Known {
+    /// Whether an outer row with this number in its column is one of them,
+    /// where [`numbered`] says that this is all there is to ask.
+    pub fn meets(&self, n: i64) -> bool { self.found.has_number(n) }
+}
+
 /// The subquery of an `EXISTS` or `NOT EXISTS`.
 fn asked(b: &Bound) -> Option<&Plan> {
     match &b.kind {
@@ -226,6 +287,64 @@ fn asked(b: &Bound) -> Option<&Plan> {
         Kind::Exists(plan) => Some(&**plan),
         _ => None,
     }
+}
+
+/// Whether `b` is an `EXISTS` or the opposite of one.
+pub(super) fn asks(b: &Bound) -> bool { asked(b).is_some() }
+
+/// For an `EXISTS` that the statement knows the answers to by one whole
+/// number of the row: the column that has it, one of the first `width`, the
+/// answers, and whether the condition is the opposite.
+pub(super) fn numbered(e: &Execution, b: &Bound, width: usize) -> Option<(usize, query::Mine<Known>, bool)> {
+    if e.planning || !e.missing.is_empty() { return None; }
+    let (mut b, mut not) = (b, false);
+    while let Kind::Not(x) = &b.kind { b = x; not = !not; }
+    let Kind::Exists(plan) = &b.kind else { return None; };
+    if plan.alone() { return None; }
+    let Some(Seen::Known(known)) = e.memo().ok()?.matches.get(&plan.id.0?).cloned() else { return None; };
+    let [k] = known.sides.keys.as_slice() else { return None; };
+    if !known.sides.gates.is_empty() || !known.found.numbers_only() || !hashing::numbered(k.ty) { return None; }
+    Some((by_column::slot(k, width)?, known, not))
+}
+
+/// Finds out for which rows of a table with `width` columns the `EXISTS`
+/// in `filter` holds, so that arrays can tell. The columns that
+/// the filter reads are marked then. False if that can't be, or the rest of
+/// the filter asks for more than columns.
+///
+/// `rows` is how many the table has. The other conditions come before the
+/// `EXISTS` and may leave few of them, so then its table may have no more.
+///
+/// The subquery is read as a whole, which [`Plan::known`] would do as well
+/// when the second row asks or, if an index finds its rows, after
+/// [`LOOKUPS`]. So this is for a table with more rows, all of which ask.
+pub(super) fn foretold(e: &Execution, filter: &Bound, outer: &[Value], width: usize, rows: usize, read: &mut [bool]) -> Result<bool, SqlError> {
+    let terms = access::terms(Some(filter));
+    let Some(term) = terms.iter().find(|t| asked(t).is_some()) else { return Ok(false); };
+    let Some(plan) = asked(term) else { return Ok(false); };
+    let Some(id) = plan.id.0 else { return Ok(false); };
+    if e.planning || plan.alone() || !e.missing.is_empty() || !plan.only_asks() || !plan.steady(e) { return Ok(false); }
+    for t in &terms {
+        if std::ptr::from_ref(*t).addr() == std::ptr::from_ref(*term).addr() { continue; }
+        if !query::repeatable(t) || t.can_call() || !query::mark_columns(t, read) { return Ok(false); }
+    }
+    if terms.len() > 1 && !small(e, plan, rows)? { return Ok(false); }
+    if !matches!(e.memo()?.matches.get(&id), Some(Seen::Known(_))) {
+        match plan.learn(e, id, false) {
+            Err(error) if final_error(&error) => return Err(error),
+            Ok(Some(_)) => {}
+            _ => return Ok(false),
+        }
+    }
+    let Some((slot, ..)) = numbered(e, term, width) else { return Ok(false); };
+    if let Some(r) = read.get_mut(slot) { *r = true; }
+    Ok(true)
+}
+
+/// Whether the subquery's table has at most `rows` rows.
+fn small(e: &Execution, plan: &query::Plan, rows: usize) -> Result<bool, SqlError> {
+    let Some((table, _)) = plan.base(e.engine)? else { return Ok(false); };
+    Ok(table.oid >= join::FIRST_USER && e.engine.tx()?.about(table.oid).map_or(false, |n| n <= rows))
 }
 
 /// The value of a subquery that the statement knows already.
@@ -258,12 +377,13 @@ pub(super) fn settled(e: &Execution, b: &Bound) -> Result<bool,SqlError> {
     Ok(true)
 }
 
-/// Says that a condition will be tested for many rows. If the first thing in
-/// it is an `EXISTS`, that doesn't wait for a second row to ask before it
-/// reads its table for all of them.
-pub(super) fn expected(e: &Execution, filter: Option<&Bound>) -> Result<(), SqlError> {
+/// Says that a condition will be tested for many rows, `rows` in all. An
+/// `EXISTS` in it then doesn't wait for a second row to ask before it reads its
+/// table for all of them, unless other conditions may leave few.
+pub(super) fn expected(e: &Execution, filter: Option<&Bound>, rows: usize) -> Result<(), SqlError> {
     let terms = access::terms(filter);
-    let Some(plan) = terms.first().and_then(|t| asked(t)) else { return Ok(()); };
+    let Some(plan) = terms.iter().find_map(|t| asked(t)) else { return Ok(()); };
+    if terms.len() > 1 && !small(e, plan, rows)? { return Ok(()); }
     let Some(id) = plan.id.0 else { return Ok(()); };
     if e.planning || plan.alone() || !e.missing.is_empty() || !plan.only_asks() || !plan.steady(e) { return Ok(()); }
     e.memo()?.matches.entry(id).or_insert(Seen::Ran(1));
@@ -286,6 +406,9 @@ pub(super) fn answerable(db: &Engine, term: &Bound) -> bool {
 /// which is left to the row that needs it.
 pub(super) fn answered(e: &Execution, term: &Bound, rows: usize) -> Result<bool, SqlError> {
     let Some(plan) = term.plan().or_else(|| asked(term)) else { return Ok(false); };
+    if let (Some(plan), Some(id)) = (asked(term), plan.id.0) {
+        if matches!(e.memo()?.matches.get(&id), Some(Seen::Known(_))) { return plan.foresee(e); }
+    }
     let Some((table, _)) = plan.base(e.engine)? else { return Ok(false); };
     if table.oid < join::FIRST_USER || e.engine.tx()?.about(table.oid).map_or(true, |n| n > rows) { return Ok(false); }
     let done = match &term.kind {
@@ -435,7 +558,7 @@ impl Plan {
 
     /// Whether an index finds the rows for one outer row by what they are
     /// compared with.
-    fn looks_up(&self, e: &Execution, outer: &[Value]) -> Result<bool, SqlError> {
+    pub(super) fn looks_up(&self, e: &Execution, outer: &[Value]) -> Result<bool, SqlError> {
         let Some((table, only)) = self.base(e.engine)? else { return Ok(false); };
         if table.oid < join::FIRST_USER { return Ok(false); }
         let terms = access::terms(self.filter.as_ref());

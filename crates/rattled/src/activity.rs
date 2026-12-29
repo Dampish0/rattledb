@@ -2,6 +2,7 @@
 //! over a socket operation, engine admission or a termination wait.
 use super::*;
 use repl::{Activity, Sessions};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 /// Whether a SELECT keeps out of the way of DDL statements: `monitor` or `advisory`.
@@ -77,11 +78,16 @@ struct Backend {
     cancel: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     socket: std::net::TcpStream,
+    /// When the session last ran `row.query` again, if that was later than what
+    /// `row` says. Then it needs neither the lock nor the entry.
+    pulse: Arc<AtomicU64>,
 }
 
 impl Backend {
     fn shown(&self) -> Activity {
         let mut row = self.row.clone();
+        let pulse = self.pulse.load(Ordering::Relaxed);
+        if pulse != 0 { (row.changed, row.query_start) = (pulse, pulse); }
         row.state = self.state.to_string();
         if self.reading { row.wait = Some(("Client".to_string(), "ClientRead".to_string())); }
         row
@@ -101,6 +107,8 @@ struct Part {
 }
 
 pub struct Registry {
+    /// Who does reads by key for many sessions.
+    pub rounds: protocol::Rounds,
     parts: Vec<Part>,
     /// Held while a session is let in, so that the limits are exact.
     door: Mutex<()>,
@@ -112,7 +120,7 @@ pub struct Registry {
 
 impl Default for Registry {
     fn default() -> Registry {
-        Registry { parts: (0..PARTS).map(|_| Part::default()).collect(), door: Mutex::default(), tables: Mutex::default(),
+        Registry { rounds: Default::default(), parts: (0..PARTS).map(|_| Part::default()).collect(), door: Mutex::default(), tables: Mutex::default(),
             config: std::sync::OnceLock::new() }
     }
 }
@@ -160,7 +168,7 @@ impl Registry {
         row.start = now();
         row.changed = row.start;
         let mut live = self.live(row.pid).ok_or("role")?;
-        live.insert(row.pid, Backend { row, state: "idle", reading: true, secret, admin: role.admin, cancel, stopped, socket });
+        live.insert(row.pid, Backend { row, state: "idle", reading: true, secret, admin: role.admin, cancel, stopped, socket, pulse: Arc::default() });
         Ok(())
     }
 
@@ -169,7 +177,17 @@ impl Registry {
     pub fn remove(&self, pid: u32) { if let Some(mut live) = self.live(pid) { live.remove(&pid); } }
 
     pub fn cancel(&self, pid: u32, key: u32) {
-        self.entry(pid, |b| if b.secret == key { b.cancel.store(true, Ordering::Relaxed); });
+        let mut known = false;
+        self.entry(pid, |b| if b.secret == key {
+            b.cancel.store(true, Ordering::Relaxed);
+            known = true;
+        });
+        if known { self.rouse(pid); }
+    }
+
+    /// A session that waits for a lock looks at once whether it has to stop.
+    fn rouse(&self, pid: u32) {
+        for (_, locks) in self.lock_tables() { locks.rouse(pid); }
     }
 
     /// The lock manager can report a wait without exposing lock objects.
@@ -180,8 +198,34 @@ impl Registry {
         });
     }
 
+    /// From now on `pid` tells by `pulse` that it ran the same once more.
+    pub fn follow(&self, pid: u32, pulse: &Arc<AtomicU64>) { self.entry(pid, |b| b.pulse = pulse.clone()); }
+
+    /// The session ran `text` at `now`, or several statements of which that was
+    /// the last. With `ends` it is idle again, as `running` and `idle` say it.
+    pub fn looked(&self, pid: u32, text: &str, application: &str, ends: bool, now: i64) {
+        self.entry(pid, |b| {
+            b.pulse.store(0, Ordering::Relaxed);
+            b.state = if ends { "idle" } else { "active" };
+            b.reading = ends;
+            let r = &mut b.row;
+            if text.len() > 1023 { r.query = text.chars().take(1023).collect(); }
+            else if r.query != text {
+                r.query.clear();
+                r.query.push_str(text);
+            }
+            if r.application != application { r.application = application.to_string(); }
+            r.changed = now.max(0) as u64;
+            r.query_start = r.changed;
+            r.transaction = if ends { 0 } else { r.changed };
+            r.xid = None;
+            r.wait = None;
+        });
+    }
+
     pub fn idle(&self, pid: u32, status: u8, xid: Option<u64>, application: &str) {
         self.entry(pid, |b| {
+            b.pulse.store(0, Ordering::Relaxed);
             b.state = match status {
                 b'T' => "idle in transaction",
                 b'E' => "idle in transaction (aborted)",
@@ -230,11 +274,16 @@ impl Sessions for Registry {
 
     fn running(&self, pid: u32, text: &str) {
         self.entry(pid, |b| {
+            b.pulse.store(0, Ordering::Relaxed);
             b.state = "active";
             b.reading = false;
             let r = &mut b.row;
             if text.len() > 1023 { r.query = text.chars().take(1023).collect(); }
-            else if r.query != text { r.query = text.to_string(); }
+            else if r.query != text {
+                // In the memory of the one before it.
+                r.query.clear();
+                r.query.push_str(text);
+            }
             r.changed = now();
             r.query_start = r.changed;
             if r.transaction == 0 && r.backend == "client backend" { r.transaction = r.changed; }
@@ -252,9 +301,12 @@ impl Sessions for Registry {
         }
         if terminate { b.stopped.store(true, Ordering::Release); }
         b.cancel.store(true, Ordering::Relaxed);
-        if !terminate { return Ok(true); }
-        let socket = b.socket.try_clone().map_err(|_| SqlError::new("58030", "cannot signal backend".to_string()))?;
+        let socket = if terminate {
+            Some(b.socket.try_clone().map_err(|_| SqlError::new("58030", "cannot signal backend".to_string()))?)
+        } else { None };
         drop(live);
+        self.rouse(pid);
+        let Some(socket) = socket else { return Ok(true); };
         // Wake an idle reader, retaining the write side for FATAL 57P01.
         let _ = socket.shutdown(std::net::Shutdown::Read);
         if timeout == 0 { return Ok(true); }

@@ -45,9 +45,23 @@ pub(super) struct Published {
     /// The first image is being made beside others (`first`). Until it is
     /// published, each commit leaves its changes here.
     pub(super) making: Option<crate::first::Making>,
+    /// On a standby: it waits for that to begin.
+    pub(super) queued: bool,
 }
 
 impl Published {
+    /// Whether there is no image, neither a published one nor one that waits
+    /// for its sync. Then whoever reads rows has the lease.
+    pub(super) fn is_vacant(&self) -> bool { self.image.is_none() && self.tail.iter().all(|next| next.image.is_none()) }
+
+    /// Whether commit `csn` is to try for an image again, though there is none
+    /// to go on from.
+    pub(super) fn is_due(&self, csn: Csn, budget: &Budget) -> bool {
+        let limit = budget.limit();
+        limit != 0 && self.making.is_none() && csn >= self.retry
+            && (budget.spills() || budget.live().saturating_add(self.want) <= limit)
+    }
+
     /// Record the outcome of an attempt to build an image at `csn`.
     pub(super) fn attempted(&mut self, image: &Option<SnapshotGuard>, csn: Csn, fresh: bool, limit: usize) {
         match image {
@@ -76,8 +90,11 @@ pub struct Space {
     /// released. What a session read there holds until this moves, so it
     /// needn't queue for the lock to find that out.
     turn: AtomicU64,
-    /// Copies for queries, which then don't take the lock.
+    /// Copies for statements, which then don't take the lock.
     pub(super) views: crate::views::Views,
+    /// Whether the first image is being made (`Published::making`), for those
+    /// who don't take the lock.
+    unready: AtomicBool,
     /// Sessions whose commits are installed together.
     pub(super) line: crate::group::Line,
     /// Set once DROP DATABASE committed; the space is never reused.
@@ -89,12 +106,26 @@ pub(super) struct Root<'a> {
     published: MutexGuard<'a, Published>,
     turn: &'a AtomicU64,
     views: &'a crate::views::Views,
+    unready: &'a AtomicBool,
+    locks: &'a locks::Manager,
     changed: bool,
+    /// What went out of use, to be freed once others have the lock.
+    old: Vec<crate::views::View>,
 }
 
 impl Root<'_> {
     /// The turn that what is read here belongs to.
     pub(super) fn turn(&self) -> u64 { self.turn.load(Ordering::Acquire) }
+
+    /// Tell those who don't take the lock of what has changed. The turn comes
+    /// first: who finds that a commit is settled has to find its image too.
+    pub(super) fn show(&mut self) {
+        self.changed = false;
+        let turn = self.turn.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.unready.store(self.published.making.is_some(), Ordering::Release);
+        self.old.append(&mut self.views.show(&self.published, turn));
+        self.locks.settle(self.published.csn);
+    }
 }
 
 impl Deref for Root<'_> {
@@ -111,30 +142,33 @@ impl DerefMut for Root<'_> {
 
 impl Drop for Root<'_> {
     fn drop(&mut self) {
-        if self.changed {
-            self.turn.fetch_add(1, Ordering::AcqRel);
-            self.views.clear();
-        }
+        if self.changed { self.show(); }
     }
 }
 
 impl Space {
     pub(super) fn lock(&self) -> Root<'_> {
-        Root { published: self.published.lock().unwrap_or_else(|e| e.into_inner()), turn: &self.turn, views: &self.views, changed: false }
+        Root { published: self.published.lock().unwrap_or_else(|e| e.into_inner()), turn: &self.turn, views: &self.views,
+            unready: &self.unready, locks: &self.locks, changed: false, old: Vec::new() }
     }
 
     /// The present turn of what is published.
     pub(super) fn now(&self) -> u64 { self.turn.load(Ordering::Acquire) }
+
+    /// Whether the first image is still being made.
+    pub(super) fn is_unready(&self) -> bool { self.unready.load(Ordering::Acquire) }
 
     /// The database as `db` has read its definitions, without an image.
     pub(super) fn new(db: &Engine, store: store::Store, budget: Budget) -> Arc<Space> {
         let schema = db.schema();
         let effects = Arc::new(schema.effects());
         let root = Published { schema, effects, version: 1, breaks: 1, revised: 0, cluster: 1, image: None, csn: 1,
-            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None };
+            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None, queued: false };
         let locks = Arc::new(locks::Manager::with(store.running()));
+        locks.settle(root.csn);
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,
-            published: Mutex::new(root), turn: AtomicU64::new(1), views: crate::views::Views::new(), line: Default::default(), dropped: AtomicBool::new(false) })
+            published: Mutex::new(root), turn: AtomicU64::new(1), views: crate::views::Views::new(),
+            unready: AtomicBool::new(false), line: Default::default(), dropped: AtomicBool::new(false) })
     }
 }
 
@@ -143,6 +177,9 @@ pub struct Shared {
     pub replication_user: Option<String>,
     /// The cluster's store handle, for WAL and backup operations.
     pub(super) store: store::Store,
+    /// Holds a sync back, or fails it.
+    #[cfg(test)]
+    pub(super) hold: crate::early_tests::Hold,
     pub(super) gate: Gate,
     pub(super) budget: Budget,
     /// The snapshots of open transactions that others may start on.
@@ -156,6 +193,8 @@ pub struct Shared {
     pub(super) autovacuum: crate::autovacuum::Control,
     /// The databases that get their first image in the background.
     pub(super) making: crate::first::Queue,
+    /// On a standby, log that was repeated and isn't shown yet.
+    pub(super) hidden: crate::following::Hidden,
 }
 
 pub(super) fn advance(n: u64) -> Result<u64, SqlError> {
@@ -193,8 +232,12 @@ impl Shared {
         let root = Space::new(&engine, store.clone(), budget.space());
         registry.track_locks(root.oid, &root.locks);
         let running = store.running();
-        let shared = Shared { node, replication_user, store, gate: Gate::new(running), budget, exports: Default::default(), root: root.clone(),
-            spaces: Mutex::new(BTreeMap::new()), registry, autovacuum: Default::default(), making: Default::default() };
+        let shared = Shared { node, replication_user, store,
+            #[cfg(test)]
+            hold: Default::default(),
+            gate: Gate::new(running), budget, exports: Default::default(), root: root.clone(),
+            spaces: Mutex::new(BTreeMap::new()), registry, autovacuum: Default::default(), making: Default::default(),
+            hidden: Default::default() };
         engine.end_batch(true)?;
         let list = root.lock().schema.databases();
         // The definitions of every database are loaded at start, so a login
@@ -236,6 +279,18 @@ impl Shared {
     /// shares converge and a database that never commits cannot keep
     /// more than its share. Runs under the installer lease.
     pub(super) fn divide(&self, space: &Space) {
+        // While the others have at most half, this one may use the rest: as
+        // soon as one of them holds an image, an equal share is no more than
+        // that. Each commit asks, so this neither lists nor locks them.
+        let whole = space.budget.total();
+        let mut held = if self.root.oid == space.oid { 0 } else { self.root.budget.live() };
+        for (oid, other) in self.spaces().iter() {
+            if *oid != space.oid && *oid != self.root.oid { held = held.saturating_add(other.budget.live()); }
+        }
+        if held <= whole / 2 {
+            space.budget.set_share(whole.saturating_sub(held));
+            return;
+        }
         let others: Vec<Arc<Space>> = self.all().into_iter().filter(|s| s.oid != space.oid).collect();
         let holding = others.iter().filter(|s| s.lock().image.is_some()).count();
         let mut used = others.iter().fold(0usize, |n, s| n.saturating_add(s.budget.live()));
@@ -283,7 +338,7 @@ impl Shared {
             db.end_batch(true)?;
         }
         let budget = self.budget.space();
-        let attempt = !self.node.standby() && budget.total() != 0;
+        let attempt = budget.total() != 0;
         let space = Space::new(&db, store, budget);
         self.registry.track_locks(space.oid, &space.locks);
         if attempt { self.first_image(&space)?; }
@@ -324,13 +379,14 @@ impl Shared {
                 space.locks.publish(None);
             }
         }
+        self.take_notes()?;
         failed.map_or(Ok(()), Err)
     }
 
     /// The image of `postgres`, built once at start in place.
     pub(super) fn reload_root(&self) -> Result<Arc<Space>,SqlError> {
         let space = self.root.clone();
-        if !self.node.standby() && self.budget.total() != 0 { self.first_image(&space)?; }
+        if self.budget.total() != 0 { self.first_image(&space)?; }
         Ok(space)
     }
 
@@ -363,46 +419,9 @@ impl Shared {
     pub fn promote(&self) -> Result<(), SqlError> {
         let _lease = self.enter(|| Ok(()))?;
         self.node.promote(&self.store)?;
-        self.rebuild()
-    }
-
-    /// Replay and promotion run under the lease, so every execution
-    /// waits for them; Parse and Describe keep the previous definitions
-    /// meanwhile. Never let a failed reload expose old handles on a new
-    /// timeline: that fences the server.
-    pub(super) fn rebuild(&self) -> Result<(),SqlError> {
-        for space in self.all() {
-            self.rebuild_space(&space)?;
-        }
-        let list = self.root.lock().schema.databases();
-        self.sync(&list, false)?;
-        self.restore_prepared()
-    }
-
-    pub(super) fn rebuild_space(&self, space: &Space) -> Result<(),SqlError> {
-        let (version,csn,mut db) = {
-            let root = space.lock();
-            (advance(root.version)?,advance(root.csn)?,root.schema.session(space.store.clone(),self.node.clone()))
-        };
-        let attempt = !self.node.standby() && space.budget.total() != 0;
-        if let Err(e) = db.reload() { space.lock().offline = true; return Err(e); }
-        let schema = db.schema();
-        let effects = Arc::new(schema.effects());
-        let mut root = space.lock();
-        root.version = version;
-        root.breaks = version;
-        root.csn = csn;
-        root.schema = schema;
-        root.effects = effects;
-        root.making = None;
-        root.image = None;
-        space.locks.publish(None);
-        root.offline = false;
-        drop(root);
-        // The lease keeps everyone out until this is decided.
-        let image = if attempt { self.first_image(space) } else { Ok(()) };
-        if image.is_err() { space.lock().offline = true; }
-        image
+        // The definitions are those of a primary now, and nobody who began
+        // on the standby may write by them. The images go on.
+        self.follow_all(true)
     }
 
     /// Close under the installer lease, as the single writer did before:
@@ -448,11 +467,11 @@ impl repl::Host for Shared {
         Ok((stop, self.store.consistent()?.0))
     }
 
-    fn install(&self, history: &repl::History, input: &mut std::fs::File, start: u64, end: u64)
-        -> Result<(), SqlError> {
-        let _lease = self.enter(|| Ok(()))?;
-        self.node.install(&self.store, history, input, start, end)?;
-        if start != end { self.rebuild()?; }
-        Ok(())
+    fn install(&self, history: &repl::History, range: &mut ::store::Range, behind: bool) -> Result<(), SqlError> {
+        // Not `enter`: what isn't shown yet may wait for this range.
+        let _lease = self.gate.enter(|| Ok(()))?;
+        let empty = range.start() == range.end();
+        let installed = self.node.install(&self.store, history, range, behind)?;
+        if empty { Ok(()) } else { self.repeated(installed.defined, behind) }
     }
 }

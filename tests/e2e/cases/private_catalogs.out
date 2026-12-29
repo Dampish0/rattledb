@@ -1,0 +1,146 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP ROLE IF EXISTS sr_private;
+--
+(setup: output not checked)
+
+=== #2 (line 4)
+create role sr_private;
+--
+tag: CREATE ROLE
+
+=== #3 (line 5)
+set role sr_private;
+--
+tag: SET
+
+=== #4 (line 6)
+select count(*) >= 0 from pg_statistic;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #5 (line 7)
+select count(*) >= 0 from pg_statistic_ext_data;
+--
+ERROR 42501 permission denied for table pg_statistic_ext_data
+
+=== #6 (line 8)
+select count(*) >= 0 from pg_user_mapping;
+--
+ERROR 42501 permission denied for table pg_user_mapping
+
+=== #7 (line 9)
+select count(*) >= 0 from pg_config;
+--
+ERROR 42501 permission denied for view pg_config
+
+=== #8 (line 10)
+select count(*) >= 0 from pg_file_settings;
+--
+ERROR 42501 permission denied for view pg_file_settings
+
+=== #9 (line 11)
+select count(*) >= 0 from pg_hba_file_rules;
+--
+ERROR 42501 permission denied for view pg_hba_file_rules
+
+=== #10 (line 12)
+select count(*) >= 0 from pg_ident_file_mappings;
+--
+ERROR 42501 permission denied for view pg_ident_file_mappings
+
+=== #11 (line 13)
+select count(*) >= 0 from pg_replication_origin_status;
+--
+ERROR 42501 permission denied for view pg_replication_origin_status
+
+=== #12 (line 14)
+select count(*) >= 0 from information_schema.transforms;
+--
+ERROR 42501 permission denied for view transforms
+
+=== #13 (line 15)
+select count(*) >= 0 from information_schema._pg_foreign_servers;
+--
+ERROR 42501 permission denied for view _pg_foreign_servers
+
+=== #14 (line 16)
+select count(*) >= 0 from pg_stats;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #15 (line 17)
+select count(*) >= 0 from pg_stats_ext;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #16 (line 18)
+select count(*) >= 0 from pg_user_mappings;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #17 (line 19)
+select count(*) >= 0 from pg_subscription;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #18 (line 20)
+select count(subname) >= 0 from pg_subscription;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #19 (line 21)
+select count(subconninfo) >= 0 from pg_subscription;
+--
+ERROR 42501 permission denied for table pg_subscription
+
+=== #20 (line 22)
+select count(*) >= 0 from information_schema.foreign_servers;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #21 (line 24)
+-- multi
+reset role; grant pg_read_all_data to sr_private; set role sr_private;
+-- end
+--
+tag: RESET
+tag: GRANT ROLE
+tag: SET
+
+=== #22 (line 26)
+select count(*) >= 0 from pg_statistic;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #23 (line 27)
+select count(*) >= 0 from pg_authid;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #24 (line 29)
+-- multi
+reset role; drop role sr_private;
+-- end
+--
+tag: RESET
+tag: DROP ROLE

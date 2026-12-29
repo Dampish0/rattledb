@@ -9,7 +9,7 @@ use super::*;
 use crate::prepared_codec::{decode, encode, put_word};
 use crate::private::Change;
 use crate::spaces::{entry, Entry};
-use crate::txn::heap;
+use crate::txn::{heap, KeyValues};
 use locks::Resource;
 use types::Value;
 
@@ -325,18 +325,35 @@ impl Txn {
         Ok(self.private.edits.iter().zip(&self.private.log).map(|(e, c)| (e.0, c.clone())).collect())
     }
 
+    /// Whether `log` changes the pairs of a relation that isn't `known`.
+    pub fn log_strays(log: &Log, known: &dyn Fn(u32) -> bool) -> bool {
+        log.iter().any(|(_, change)| matches!(change, Change::Pair(rel, ..) if !known(*rel)))
+    }
+
+    /// Whether `log`, which `journal_log` made, gives a row another version.
+    pub fn log_updates(log: &Log) -> bool {
+        log.iter().any(|(_, change)| matches!(change, Change::Row(_, _, false, Some(_))))
+    }
+
     /// The journal of a physical writer as the same log. Addresses that the
     /// writer chose are replaced, since its rollback frees them: a replay
     /// follows each row from the address it had before the transaction.
     /// `heap_of` names the relation of an index. None if the journal was
-    /// not kept.
+    /// not kept, or has an index that nobody knows.
+    ///
+    /// The log says nothing of index entries that an update kept because the
+    /// row stayed in its place. A replay may have to move that row, and then
+    /// they dangle: see `log_updates`.
     pub fn journal_log(&self, heap_of: &dyn Fn(u32) -> Option<u32>) -> Result<Option<Log>, SqlError> {
         if self.journal.limit == 0 || self.journal.overflowed() { return Ok(None); }
         let mut pairs = self.pair_steps();
         let mut names: BTreeMap<(u32, Tid), Tid> = BTreeMap::new();
+        // The pairs of a load come after its rows and before other edits.
+        let mut rows: BTreeMap<(u32, Tid), Arc<Vec<u8>>> = BTreeMap::new();
         let mut inserted = 0u32;
         let mut log = Vec::new();
-        for (command, edit) in &self.journal.edits {
+        for (command, edit) in self.single_edits() {
+            let (command, edit) = (&command, &edit);
             let change = match edit {
                 Edit::Row(rel, old, new) => {
                     let name = match old {
@@ -349,6 +366,7 @@ impl Txn {
                     let row = match new {
                         Some((tid, bytes)) => {
                             names.insert((*rel, *tid), name);
+                            rows.insert((*rel, *tid), bytes.clone());
                             Some(bytes.clone())
                         }
                         None => None,
@@ -356,26 +374,56 @@ impl Txn {
                     Change::Row(*rel, name, old.is_none(), row)
                 }
                 Edit::Pair(index, bytes, tid, add) => {
-                    let heap = heap_of(*index).ok_or_else(corrupt)?;
+                    let Some(heap) = heap_of(*index) else { return Ok(None); };
                     let db = self.shared()?;
                     let s = db.lock()?;
                     let phys = self.resolve(&s, *index)?;
                     let spec = s.trees.get(&phys).ok_or_else(corrupt)?.specification();
                     // Steps also hold the edits that changed nothing.
                     let key = loop {
-                        let (p, t, a, key) = pairs.next().ok_or_else(corrupt)??;
+                        let (p, t, a, key) = match pairs.next().ok_or_else(corrupt)?? {
+                            KeyValues::Known(edit) => edit,
+                            // It may be a pair of a row that is gone again.
+                            KeyValues::InRow(p, t, _) if p != phys || t != *tid => continue,
+                            KeyValues::InRow(p, t, columns) => {
+                                let row = decode_row(rows.get(&(heap, t)).ok_or_else(corrupt)?)?;
+                                let mut key = Vec::with_capacity(columns.len());
+                                for column in columns.iter() { key.push(row.get(*column).ok_or_else(corrupt)?.clone()); }
+                                (p, t, true, key)
+                            }
+                        };
                         if p == phys && t == *tid && a == *add && spec.key(&key)? == *bytes { break key; }
                     };
                     let name = names.get(&(heap, *tid)).copied().unwrap_or(*tid);
                     Change::Pair(heap, *index, name, Arc::new(key), *add)
                 }
                 // Only a private set holds these.
-                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
-                    | Edit::Load(..) | Edit::Define(..) => return Err(corrupt()),
+                Edit::Renew(..) | Edit::Block(..) | Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
+                    | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => return Err(corrupt()),
             };
             log.push((*command, change));
         }
         Ok(Some(log))
+    }
+
+    /// The journal with each row and pair of its loads by itself.
+    fn single_edits(&self) -> Vec<(CommandId, Edit)> {
+        let mut all = Vec::with_capacity(self.journal.edits.len());
+        for (command, edit) in &self.journal.edits {
+            let Edit::Load(rel, fresh) = edit else {
+                all.push((*command, edit.clone()));
+                continue;
+            };
+            for row in fresh.rows.iter().flat_map(|p| p.items.iter()) {
+                all.push((*command, Edit::Row(*rel, None, Some((row.0, Arc::new(row.1.2.as_slice().to_vec()))))));
+            }
+            for (index, parts) in &fresh.pairs {
+                for pair in parts.iter().flat_map(|p| p.items.iter()) {
+                    all.push((*command, Edit::Pair(*index, pair.0.0.as_slice().to_vec(), pair.0.1, true)));
+                }
+            }
+        }
+        all
     }
 
     /// Apply a prepared transaction's log to this physical writer.

@@ -43,15 +43,35 @@ fn too_large() -> SqlError {
 }
 
 /// Fill in the checksum of a record that is complete but for it.
-fn seal(mut out: Vec<u8>) -> Result<Vec<u8>, SqlError> {
-    let crc = crc32c::crc32c(&out);
-    out.get_mut(4..8).ok_or_else(bad_record)?.copy_from_slice(&crc.to_le_bytes());
-    Ok(out)
+fn seal(record: &mut [u8]) -> Result<(), SqlError> {
+    let crc = crc32c::crc32c(record);
+    record.get_mut(4..8).ok_or_else(bad_record)?.copy_from_slice(&crc.to_le_bytes());
+    Ok(())
 }
 
 /// The encoded redo record of a page, for no transaction. It doesn't say
 /// where in the log it stands, so any thread can make it beforehand.
 pub struct PageFrame(Vec<u8>);
+
+/// Where the number of the page is.
+const NUMBER: std::ops::Range<usize> = 30..34;
+
+/// The length of the frames that have been renumbered, all page images, and
+/// what each bit of the number changes in their checksum.
+static SHIFTS: std::sync::OnceLock<(usize, [u32; 32])> = std::sync::OnceLock::new();
+
+/// A CRC is linear: two records of one length whose bytes differ by `d` have
+/// checksums that differ by those of `d` and of zeros.
+fn shifts(len: usize) -> [u32; 32] {
+    let mut record = vec![0u8; len];
+    let none = crc32c::crc32c(&record);
+    let mut out = [0u32; 32];
+    for (bit, shift) in (0u32..).zip(out.iter_mut()) {
+        if let Some(to) = record.get_mut(NUMBER) { to.copy_from_slice(&1u32.wrapping_shl(bit).to_le_bytes()); }
+        *shift = crc32c::crc32c(&record) ^ none;
+    }
+    out
+}
 
 impl PageFrame {
     /// The same bytes as `Record::new(0, 0, Kind::PageRedo { .. })` has, with
@@ -68,10 +88,54 @@ impl PageFrame {
         out.extend_from_slice(&page_no.to_le_bytes());
         out.extend_from_slice(head);
         out.extend_from_slice(body);
-        Ok(PageFrame(seal(out)?))
+        seal(&mut out)?;
+        Ok(PageFrame(out))
     }
 
+    /// The same page under another number. Nothing but the number and the
+    /// checksum is touched.
+    pub fn renumber(&mut self, page_no: u32) -> Result<(), SqlError> {
+        let len = self.0.len();
+        let number = self.0.get_mut(NUMBER).and_then(|b| b.first_chunk_mut::<4>()).ok_or_else(bad_record)?;
+        let changed = u32::from_le_bytes(*number) ^ page_no;
+        *number = page_no.to_le_bytes();
+        let (of, shifts) = SHIFTS.get_or_init(|| (len, shifts(len)));
+        let sum = self.0.get_mut(4..8).and_then(|b| b.first_chunk_mut::<4>()).ok_or_else(bad_record)?;
+        if *of != len {
+            *sum = [0; 4];
+            return seal(&mut self.0);
+        }
+        let mut crc = u32::from_le_bytes(*sum);
+        for (bit, shift) in (0u32..).zip(shifts) {
+            if changed.wrapping_shr(bit) & 1 == 1 { crc ^= *shift; }
+        }
+        *sum = crc.to_le_bytes();
+        Ok(())
+    }
+
+    /// The last `size` bytes: a page that is the end of the body.
+    pub fn tail(&self, size: usize) -> Option<&[u8]> { self.0.len().checked_sub(size).and_then(|at| self.0.get(at..)) }
+
     pub(crate) fn bytes(&self) -> &[u8] { &self.0 }
+}
+
+/// What a record says, while its bytes stay where they are. Replay looks at
+/// millions of them, so it copies none.
+#[derive(Debug)]
+pub enum Body<'a> {
+    PageRedo { rel: u32, page_no: u32, payload: &'a [u8] },
+    Logical { payload: &'a [u8] },
+    /// Never one of the kinds above.
+    Other(Kind),
+}
+
+/// A record in somebody else's memory.
+#[derive(Debug)]
+pub struct View<'a> {
+    pub xid: u64,
+    pub prev_lsn: Lsn,
+    pub flags: u8,
+    pub body: Body<'a>,
 }
 
 impl Record {
@@ -105,8 +169,16 @@ impl Record {
 
     /// Encodes exactly one record, with no alignment padding between records.
     pub fn encode(&self) -> Result<Vec<u8>, SqlError> {
-        let (tag, len) = self.layout()?;
         let mut out = Vec::new();
+        self.encode_onto(&mut out)?;
+        Ok(out)
+    }
+
+    /// The same behind the records that `out` has. After an error `out` is of
+    /// no use any more. Returns how long the record is.
+    pub(crate) fn encode_onto(&self, out: &mut Vec<u8>) -> Result<usize, SqlError> {
+        let (tag, len) = self.layout()?;
+        let from = out.len();
         out.try_reserve(len).map_err(|_| no_memory())?;
         out.extend_from_slice(&(len as u32).to_le_bytes());
         out.extend_from_slice(&[0, 0, 0, 0, tag, self.flags]);
@@ -141,34 +213,70 @@ impl Record {
             }
             Kind::CommitAt(t) => out.extend_from_slice(&t.to_le_bytes()),
             Kind::RestorePoint(name) => out.extend_from_slice(name.as_bytes()),
-            Kind::Padding(_) => out.resize(len, 0),
+            Kind::Padding(_) => out.resize(from.saturating_add(len), 0),
             Kind::Commit | Kind::Abort => {}
         }
-        seal(out)
+        seal(out.get_mut(from..).ok_or_else(bad_record)?)?;
+        Ok(len)
     }
 
     /// Requires an exact length and a valid checksum before copying any payload.
-    pub fn decode(bytes: &[u8]) -> Result<Record, SqlError> {
+    pub fn decode(bytes: &[u8]) -> Result<Record, SqlError> { View::decode(bytes)?.record() }
+}
+
+/// Whether a frame is as long as it says and has a valid checksum.
+pub(crate) fn sealed(bytes: &[u8]) -> bool {
+    let mut input = Input(bytes);
+    let (Ok(len), Ok(expected)) = (input.word(), input.word()) else { return false };
+    if len as usize != bytes.len() || bytes.len() < HEADER || bytes.len() > MAX_RECORD { return false; }
+    let crc = crc32c::extend(crc32c::crc32c(&len.to_le_bytes()), &[0; 4]);
+    crc32c::extend(crc, input.0) == expected
+}
+
+fn owned(bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
+    let mut out = Vec::new();
+    out.try_reserve(bytes.len()).map_err(|_| no_memory())?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+impl<'a> View<'a> {
+    /// The same with memory of its own.
+    pub fn record(self) -> Result<Record, SqlError> {
+        let kind = match self.body {
+            Body::PageRedo { rel, page_no, payload } => Kind::PageRedo { rel, page_no, payload: owned(payload)? },
+            Body::Logical { payload } => Kind::Logical { payload: owned(payload)? },
+            Body::Other(kind) => kind,
+        };
+        Ok(Record { xid: self.xid, prev_lsn: self.prev_lsn, flags: self.flags, kind })
+    }
+
+    /// Requires an exact length and a valid checksum.
+    pub fn decode(bytes: &'a [u8]) -> Result<View<'a>, SqlError> {
+        if !sealed(bytes) { return Err(bad_record()); }
+        View::read(bytes)
+    }
+
+    /// The same for a frame that `sealed` has accepted.
+    pub(crate) fn read(bytes: &'a [u8]) -> Result<View<'a>, SqlError> {
         let mut input = Input(bytes);
-        let len = input.word()? as usize;
-        if len != bytes.len() || len < HEADER || len > MAX_RECORD {
-            return Err(bad_record());
-        }
-        let expected = input.word()?;
-        let crc = crc32c::extend(crc32c::crc32c(&(len as u32).to_le_bytes()), &[0; 4]);
-        if crc32c::extend(crc, input.0) != expected {
-            return Err(bad_record());
-        }
+        input.take(8)?;
         let tag = input.byte()?;
         let flags = input.byte()?;
         let xid = input.long()?;
         let prev_lsn = input.long()?;
         let kind = match tag {
-            1 => Kind::PageRedo { rel: input.word()?, page_no: input.word()?, payload: input.rest()? },
+            1 => {
+                let (rel, page_no) = (input.word()?, input.word()?);
+                return Ok(View { xid, prev_lsn, flags, body: Body::PageRedo { rel, page_no, payload: input.0 } });
+            }
+            5 => return Ok(View { xid, prev_lsn, flags, body: Body::Logical { payload: input.0 } }),
             2 => Kind::Commit,
             7 if xid != 0 => Kind::CommitAt(input.long()?),
             8 if xid == 0 && !input.0.is_empty() && input.0.len() <= 63 => {
-                Kind::RestorePoint(String::from_utf8(input.rest()?).map_err(|_| bad_record())?)
+                let name = owned(input.0)?;
+                input.0 = &[];
+                Kind::RestorePoint(String::from_utf8(name).map_err(|_| bad_record())?)
             }
             9 if xid == 0 && input.0.iter().all(|b| *b == 0) => {
                 let n = input.0.len();
@@ -178,14 +286,13 @@ impl Record {
             7..=9 => return Err(bad_record()),
             3 => Kind::Abort,
             4 => input.checkpoint()?,
-            5 => Kind::Logical { payload: input.rest()? },
             6 => Kind::Compensation { original_start: input.long()?, undo_next_lsn: input.long()? },
             _ => return Err(SqlError::new("0A000", format!("unknown WAL record type {}", tag))),
         };
         if !input.0.is_empty() {
             return Err(bad_record());
         }
-        Ok(Record { xid, prev_lsn, flags, kind })
+        Ok(View { xid, prev_lsn, flags, body: Body::Other(kind) })
     }
 }
 
@@ -217,14 +324,6 @@ impl<'a> Input<'a> {
         let mut bytes = [0; 8];
         bytes.copy_from_slice(self.take(8)?);
         Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn rest(&mut self) -> Result<Vec<u8>, SqlError> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve(self.0.len()).map_err(|_| no_memory())?;
-        bytes.extend_from_slice(self.0);
-        self.0 = &[];
-        Ok(bytes)
     }
 
     fn checkpoint(&mut self) -> Result<Kind, SqlError> {

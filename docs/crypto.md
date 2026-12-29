@@ -116,6 +116,16 @@ signature has the same DER shape as the fixed key's. That removes the effect
 clean. The signature is public output, so this is not a leak of the key or
 nonce.
 
+Repeated December 28 with the build of 0.6.0, on the same machine beside other
+work (1M samples, 2M for the matched target). Nine of the ten targets stayed
+as above: at most 2.49 for the others, ECDSA sign 7.17 and 2.04 with matched
+shapes. `equal` was flagged once, with |t| 27.65. Five more runs of 1M samples
+gave 1.44 to 2.70, and of 120 runs of 200,000 three were just over the limit
+(at most 5.0, under 0.4 ns per 64 calls). The probe's machine code has no
+branch on the data: the loop always takes all 32 bytes, and the only jump
+is on the count. We take the one flagged run as a disturbance of the machine.
+The comparison with OpenSSL (`compare.py`) passed too.
+
 These results are evidence, not proof. They cover one CPU, one compiler build
 (proved, whole-program O3) and these input classes. They do not cover cache
 attacks from co-resident processes beyond what the timing shows, or other

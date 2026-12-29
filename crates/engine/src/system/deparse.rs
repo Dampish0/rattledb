@@ -220,7 +220,7 @@ pub(crate) fn expression(db: &Engine,e: &sql::Expr) -> Option<String> {
     Some(match &e.kind {
         Function {name,args,..} if name == "#collate" => {
             let collation = match args.get(1).map(|a| &a.kind) { Some(String(s)) => s.as_str(),_ => "" };
-            let oid = db.collation_oid(collation).ok()?;
+            let oid = db.collation_kept(collation).ok()?;
             format!("({} COLLATE {})",expression(db,args.first()?)?,db.collation_label(oid))
         }
         Null => "NULL".to_string(), Bool(b) => b.to_string(), Number(n) => n.clone(),
@@ -249,6 +249,10 @@ pub(crate) fn expression(db: &Engine,e: &sql::Expr) -> Option<String> {
             // A bit literal keeps its prefix until here; PostgreSQL prints its bits.
             let text = match &operand.kind {
                 String(raw) if name == "\"bit\"" => format!("'{}'",types::Bits::parse(raw).ok()?.format()),
+                String(raw) if name == "regconfig" => match db.configuration_shown(raw) {
+                    Some(shown) => format!("'{}'",shown.replace('\'',"''")),
+                    None => expression(db,operand)?,
+                },
                 _ => expression(db,operand)?,
             };
             format!("{}::{}",text,name)

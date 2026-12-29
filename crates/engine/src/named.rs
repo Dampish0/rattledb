@@ -382,6 +382,17 @@ impl Engine {
         None
     }
 
+    /// The composite type that a relation's name finds if no table has it.
+    pub(super) fn composite_named(&self,n: &QualifiedName) -> Option<u32> {
+        let path = match &n.schema { Some(schema) => vec![self.space_id(schema)?], None => self.path_ids(true) };
+        for schema in path {
+            let found = self.objects.types.iter()
+                .find(|(_,t)| t.schema == schema && t.name == n.name && matches!(t.kind,Data::Composite(_)));
+            if let Some((&id,_)) = found { return Some(id); }
+        }
+        None
+    }
+
     pub(super) fn enum_function(&self,name: &str,ty: Type,args: &[Value]) -> Result<Value,SqlError> {
         let id = ty.element().unwrap_or(ty).oid();
         let n = self.objects.types.get(&id).ok_or_else(invalid)?;
@@ -412,6 +423,11 @@ impl Engine {
         }
         chain.reverse();
         chain
+    }
+
+    /// Whether the column has a default, or its domain does.
+    pub(super) fn has_default(&self,c: &ColumnDef) -> bool {
+        c.default.is_some() || c.domain != 0 && self.domain_chain(c.domain).iter().any(|(_,_,d)| d.default.is_some())
     }
 
     pub(super) fn column_default(&self,c: &ColumnDef) -> Result<Bound,SqlError> {
@@ -1016,7 +1032,7 @@ impl Engine {
     }
 
     /// A record converted field by field to the composite type `id`.
-    fn record_as(&self,id: u32,fields: &[rows::Field],parts: &[(Type,Value)],explicit: bool,depth: u32) -> Result<Value,SqlError> {
+    pub(super) fn record_as(&self,id: u32,fields: &[rows::Field],parts: &[(Type,Value)],explicit: bool,depth: u32) -> Result<Value,SqlError> {
         if parts.len() != fields.len() {
             let detail = if parts.len() < fields.len() { "Input has too few columns." } else { "Input has too many columns." };
             return Err(SqlError::new("42846",format!("cannot cast type record to {}",self.type_name(Type::Named(id)))).with_detail(detail.to_string()));
@@ -1048,7 +1064,7 @@ impl Engine {
     pub(super) fn rewrite_holders(&mut self,id: u32,a: Option<&TypeAction>,shape: Option<Vec<Option<usize>>>) -> Result<(),SqlError> {
         let after = self.row_fields(id).unwrap_or_default();
         let tables: Vec<_> = self.tables.values().filter(|t| t.kind() != "view" && (t.columns.iter().any(|c| self.holds(c.ty,c.domain,id,0)) || shape.is_some() && stored_fields::uses(t,id))).cloned().collect();
-        if !tables.is_empty() && self.tx()?.defining() { return Err(private_ddl::not_private(&self.tx()?)); }
+        if !tables.is_empty() && self.tx()?.defining() && !self.solitary() { return Err(private_ddl::not_private(&self.tx()?)); }
         let constrains = matches!(a,Some(TypeAction::AlterDomain(DomainAction::Check(..) | DomainAction::NotNull(true,_))));
         if constrains {
             for t in &tables {

@@ -5,7 +5,7 @@
 use crate::{codec::Input, corrupt, decode_row, encode_row, Shared, State, Tid};
 use crate::run::{build, Built};
 use btree::{Btree, BtreeOp, Column, Leaf, NewPages, Spec, LEAF};
-use storage::Page;
+use storage::{BufferPool, Page};
 use std::sync::Arc;
 use types::{SqlError, Type, Value};
 use wal::{Kind, PageFrame, Record};
@@ -41,6 +41,15 @@ pub(crate) fn leaf(rel: u32, leaf: &Leaf<'_>) -> Built {
     Ok((image, frame))
 }
 
+impl Building<'_> {
+    /// Log a page. Returns where its record ends.
+    pub(crate) fn log(&mut self, rel: u32, block: u32, frame: &PageFrame) -> Result<u64, SqlError> {
+        let end = self.db.wal.append_page(frame)?;
+        self.state.dirty.entry((rel, block)).or_insert(end);
+        Ok(end)
+    }
+}
+
 impl NewPages for Building<'_> {
     fn append(&mut self, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> {
         (self.check)()?;
@@ -63,8 +72,7 @@ impl NewPages for Building<'_> {
         all.extend(build(self.helpers, rel, leaves.get(all.len()..).unwrap_or_default(), leaf));
         for (new, made) in leaves.iter().zip(all) {
             let (image, frame) = made?;
-            let end = self.db.wal.append_page(&frame)?;
-            self.state.dirty.entry((rel, new.block())).or_insert(end);
+            let end = self.log(rel, new.block(), &frame)?;
             pages.push((image, end));
         }
         Ok(pages)
@@ -158,6 +166,57 @@ pub(super) fn relation(bytes: &[u8]) -> Result<u32, SqlError> {
     Ok(rel)
 }
 
+/// The index of a run of new pairs, and the addresses in it.
+pub(super) fn addresses(bytes: &[u8]) -> Result<(u32, Vec<Tid>), SqlError> {
+    let mut input = Input(bytes);
+    if input.byte()? != 6 { return Err(corrupt()); }
+    let rel = input.word()?;
+    get_spec(&mut input, rel)?;
+    let mut tids = Vec::new();
+    while !input.0.is_empty() {
+        let n = usize::from(input.short()?);
+        let key = input.take(n)?;
+        let mut address = Input(key.get(n.saturating_sub(6)..).ok_or_else(corrupt)?);
+        tids.push((address.word()?.swap_bytes(), address.short()?.swap_bytes()));
+    }
+    Ok((rel, tids))
+}
+
+/// The entries, each with its address, that an undo payload is about, and
+/// whether the edit added them.
+pub(super) fn entries(bytes: &[u8]) -> Result<(Vec<(Vec<u8>, Tid)>, bool), SqlError> {
+    let mut input = Input(bytes);
+    let tag = input.byte()?;
+    let rel = input.word()?;
+    if tag != 6 {
+        let added = match tag { 3 => true, 4 => false, _ => return Err(corrupt()) };
+        let tid = (input.word()?, input.short()?);
+        let spec = get_spec(&mut input, rel)?;
+        return Ok((vec![(spec.key(&decode_row(input.0)?)?, tid)], added));
+    }
+    get_spec(&mut input, rel)?;
+    let mut entries = Vec::new();
+    while !input.0.is_empty() {
+        let n = usize::from(input.short()?);
+        let (key, address) = input.take(n)?.split_at_checked(n.saturating_sub(6)).ok_or_else(corrupt)?;
+        let mut address = Input(address);
+        entries.push((key.to_vec(), (address.word()?.swap_bytes(), address.short()?.swap_bytes())));
+    }
+    Ok((entries, true))
+}
+
+/// The order of the index that an undo payload is about.
+fn specification(bytes: &[u8], rel: u32) -> Result<Spec, SqlError> {
+    let mut input = Input(bytes);
+    let tag = input.byte()?;
+    input.word()?;
+    if tag != 6 {
+        input.word()?;
+        input.short()?;
+    }
+    get_spec(&mut input, rel)
+}
+
 pub(super) fn inverse(db: &Shared, s: &mut State, bytes: &[u8]) -> Result<(), SqlError> {
     let mut input = Input(bytes);
     let tag = input.byte()?;
@@ -189,13 +248,30 @@ pub(super) fn inverse(db: &Shared, s: &mut State, bytes: &[u8]) -> Result<(), Sq
 /// The WAL handler allows one redo record per CLR. Finish these logical
 /// records with the regular writer so even split completion is WAL logged.
 /// Repeating the entire inverse sequence sets each pair to the same state.
+///
+/// A page that leaves a pool needs the log on disk up to its last change. In a
+/// small pool that is one of the changes just made, so nearly every one would
+/// wait for a sync. With enough frames a sync covers many.
 pub(super) fn restore(db: &Shared, inverses: Vec<Vec<u8>>) -> Result<(), SqlError> {
     let mut s = db.lock()?;
+    let pool = if db.pool.frames() >= crate::RESTORED { db.pool.clone() } else {
+        // The store's own pool has no page of an index yet.
+        let files = db.pool.files().clone();
+        let own = BufferPool::new(files, crate::RESTORED, Arc::new(crate::Barrier(db.wal.clone(), db.gate.clone())))?;
+        own.set_redo_lsn(s.horizon);
+        Arc::new(own)
+    };
     for bytes in inverses {
-        if s.heaps.contains_key(&relation(&bytes)?) {
-            inverse(db, &mut s, &bytes)?;
+        let rel = relation(&bytes)?;
+        if !s.heaps.contains_key(&rel) { continue; }
+        if !s.trees.contains_key(&rel) {
+            let tree = Btree::open(pool.clone(), rel, specification(&bytes, rel)?)?;
+            tree.set_redo_lsn(s.horizon)?;
+            s.trees.insert(rel, Arc::new(tree));
         }
+        inverse(db, &mut s, &bytes)?;
     }
+    pool.flush_all()?;
     // Reopen with catalog names for diagnostics.
     s.trees.clear();
     Ok(())

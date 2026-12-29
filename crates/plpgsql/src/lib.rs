@@ -33,6 +33,17 @@ fn err(code: &'static str, message: &str) -> SqlError {
     SqlError::new(code, message.to_string())
 }
 
+/// What a name in a statement means that is a variable and a column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clash {
+    /// What `plpgsql.variable_conflict` says.
+    #[default]
+    Unsaid,
+    Error,
+    Variable,
+    Column,
+}
+
 /// A variable. One of a composite type or of `record` has `fields`; its
 /// `value` is then NULL while the whole row is, and anything else otherwise.
 #[derive(Clone, Debug)]
@@ -113,6 +124,11 @@ pub trait Spi {
     /// Run `CALL` or `DO`. Besides the row of output parameters, it returns
     /// the variable that each of them goes to.
     fn call(&mut self, sql: &str, vars: &[Var]) -> Result<(Rows, Vec<String>)>;
+    /// Code begins whose names follow `rule`. Gives the rule so far, which is
+    /// to be set again at its end.
+    fn clash(&mut self, _rule: Clash) -> Clash { Clash::Unsaid }
+    /// Whether `ASSERT` tests its condition.
+    fn asserts(&self) -> bool { true }
     /// Code enters or leaves `what`. Every entry is left, also on errors.
     fn nest(&mut self, _what: Nest, _enter: bool) {}
     /// A loop over the cursor `name` starts or ends. Until it ends, the
@@ -129,6 +145,10 @@ pub trait Spi {
     /// The value of the expression `sql` and its type: the first column of the
     /// first row of `SELECT sql`, or else NULL.
     fn value(&mut self, sql: &str, vars: &[Var]) -> Result<(Type, Value)>;
+    /// Do `a := a || x` for the variable number `at` without a copy of the
+    /// array, and answer true, if `sql` is such an expression. The variable
+    /// holds an array.
+    fn append(&mut self, _sql: &str, _vars: &mut [Var], _at: usize) -> Result<bool> { Ok(false) }
     /// The value of the variable `base` once `path`, the text of its fields and
     /// subscripts, is assigned the expression `value`.
     fn place(&mut self, base: &str, path: &str, value: &str, vars: &[Var]) -> Result<Rows>;

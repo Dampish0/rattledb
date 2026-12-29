@@ -52,7 +52,8 @@ const RESERVED: &[&str] = &[
     "unique", "user", "using", "variadic", "when", "where", "window", "with",
 ];
 
-fn is_reserved(w: &str) -> bool { RESERVED.binary_search_by(|r| (*r).cmp(w)).is_ok() }
+/// Whether PostgreSQL reserves a word, so that it can only be a name in quotes.
+pub fn is_reserved(w: &str) -> bool { RESERVED.binary_search_by(|r| (*r).cmp(w)).is_ok() }
 
 /// Keywords that can name functions and types but not columns or tables.
 fn is_type_func_keyword(w: &str) -> bool {
@@ -975,7 +976,64 @@ pub fn parse_located(src: &str) -> Result<Vec<(usize, Statement)>, SqlError> {
 fn located<'a>(src: &'a str, catalog: Option<&'a str>) -> Result<Vec<(usize, Statement)>, SqlError> {
     let tokens = tokenize(src)?;
     check_reserved(&tokens)?;
+    if let Some(local) = catalog.and_then(|database| within(src, &tokens, database)) {
+        let tokens = tokenize(&local)?;
+        return statements(&local, tokens, catalog);
+    }
     statements(src, tokens, catalog)
+}
+
+/// `src` with blanks for the current database's name where it stands before
+/// `schema.name` in a definition, or `None` if it doesn't. A definition keeps
+/// its text, which is read again without a database; other statements only
+/// need it for types. Blanks keep every position.
+fn within(src: &str, tokens: &[Token], database: &str) -> Option<String> {
+    let word = |i: usize| match tokens.get(i).map(|t| &t.kind) { Some(TokenKind::Word { text, .. }) => Some(text.as_str()), _ => None };
+    let dot = |i: usize| tokens.get(i).map_or(false, |t| t.kind == TokenKind::Dot);
+    let mut out: Option<String> = None;
+    let mut done = 0usize;
+    // Whether this statement is a definition, and whether this is inside
+    // `BEGIN ATOMIC ... END`, where a semicolon doesn't end it.
+    let (mut kept, mut atomic) = (false, false);
+    // Between the name of a new function and its body, where only types and
+    // calls have three parts.
+    let mut signature = false;
+    for (i, t) in tokens.iter().enumerate() {
+        let last = i.checked_sub(1).and_then(|p| tokens.get(p)).map(|t| &t.kind);
+        if last.map_or(true, |k| *k == TokenKind::Semicolon) {
+            if atomic && word(i) == Some("end") { atomic = false; }
+            else if !atomic { kept = matches!(word(i), Some("create" | "alter" | "drop" | "grant" | "revoke" | "comment")); }
+        }
+        if word(i) == Some("atomic") && i.checked_sub(1).and_then(word) == Some("begin") { atomic = true; }
+        if !kept || matches!(word(i), Some("as" | "begin" | "return")) { signature = false; }
+        else if matches!(word(i), Some("function" | "procedure")) { signature = true; }
+        let next = i.saturating_add(1);
+        if !dot(next) || word(i) != Some(database) || i.checked_sub(1).map_or(false, dot) { continue; }
+        let mut parts = 1usize;
+        let mut at = next;
+        while dot(at) { parts = parts.saturating_add(1); at = at.saturating_add(2); }
+        let before = match last {
+            Some(TokenKind::Word { text, quoted: false }) => text.as_str(),
+            Some(TokenKind::DoubleColon) => "::",
+            _ => "",
+        };
+        // Three parts may also be `schema.table.column`, of a schema that is
+        // called like the database, so only these places are certain.
+        let relation = matches!(before, "from" | "join" | "into" | "update" | "only" | "table" | "view" | "using" | "references" | "like"
+            | "function" | "procedure" | "routine" | "aggregate" | "type" | "domain" | "sequence" | "index" | "exists" | "on" | "returns"
+            | "setof" | "as" | "::");
+        let call = tokens.get(at).map_or(false, |t| t.kind == TokenKind::LParen);
+        if !kept && !(before == "::" && parts == 3) { continue; }
+        if !(parts == 3 && (relation || call || signature) || parts == 4 && !call && (!relation || before == "as")) { continue; }
+        let end = tokens.get(next).map_or(t.end, |d| d.end);
+        let text = out.get_or_insert_with(String::new);
+        text.push_str(src.get(done..t.start)?);
+        for _ in t.start..end { text.push(' '); }
+        done = end;
+    }
+    let mut out = out?;
+    out.push_str(src.get(done..)?);
+    Some(out)
 }
 
 fn statements<'a>(src: &'a str, tokens: Vec<Token>, catalog: Option<&'a str>) -> Result<Vec<(usize, Statement)>, SqlError> {

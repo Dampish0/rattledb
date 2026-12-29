@@ -112,7 +112,7 @@ pub(super) fn bind(binder: &mut Binder, name: &str, args: Vec<Bound>, at: usize)
             } else { Float8 };
             (Power, vec![ty, ty], ty)
         }
-        _ => return Err(not_exist_function(label, &args, at)),
+        _ => return Err(binder.no_function(label, &args, at)),
     };
     for (a, &ty) in args.iter().zip(params.iter()) {
         if a.ty != Unknown && a.ty != ty && !implicit_cast(a.ty, ty) {

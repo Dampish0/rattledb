@@ -104,6 +104,9 @@ fn head(label: &str, relation: Option<&str>) -> (Fields, bool) {
             } else if let Some(kind) = what.strip_prefix("Nested Loop") {
                 fields.push(text("Node Type", "Nested Loop"));
                 join = Some(kind.trim_start_matches(' ').strip_suffix(" Join").unwrap_or("Inner"));
+            } else if let Some(kind) = what.strip_prefix("Hash ") {
+                fields.push(text("Node Type", "Hash Join"));
+                join = Some(kind.strip_suffix(" Join").unwrap_or("Inner"));
             } else { fields.push(text("Node Type", what)); }
         }
     }
@@ -114,7 +117,14 @@ fn head(label: &str, relation: Option<&str>) -> (Fields, bool) {
     match target {
         Some(index) if what == "Bitmap Index Scan" => fields.push(text("Index Name", index)),
         Some(target) if what == "Values Scan" => fields.push(text("Alias", target.trim_matches('"'))),
-        Some(target) => fields.extend(named(target)),
+        Some(target) if what == "Subquery Scan" => fields.push(text("Alias", target)),
+        Some(target) => fields.extend(named(match what {
+            "Function Scan" => "Function Name",
+            "Table Function Scan" => "Table Function Name",
+            "CTE Scan" => "CTE Name",
+            "Named Tuplestore Scan" => "Tuplestore Name",
+            _ => "Relation Name",
+        }, target)),
         None => {}
     }
     if let Some(kind) = join {
@@ -124,17 +134,17 @@ fn head(label: &str, relation: Option<&str>) -> (Fields, bool) {
     (fields, join.is_some())
 }
 
-/// `t` or `t alias`.
-fn named(target: &str) -> Fields {
+/// `t` or `t alias`, whose name is called `what`.
+fn named(what: &str, target: &str) -> Fields {
     let (name, alias) = target.split_once(' ').unwrap_or((target, target));
-    vec![text("Relation Name", name), text("Alias", alias)]
+    vec![text(what, name.trim_matches('"')), text("Alias", alias)]
 }
 
 /// A line under a node: `Filter: ...`, or a further table that a change writes.
 fn detail(line: &str) -> Fields {
     let Some((name, value)) = line.split_once(": ") else {
         return match line.split_once(" on ") {
-            Some((_, target)) => vec![("Target Tables".to_string(), Item::Groups("Target-Table", vec![named(target)]))],
+            Some((_, target)) => vec![("Target Tables".to_string(), Item::Groups("Target-Table", vec![named("Relation Name", target)]))],
             None => Vec::new(),
         };
     };

@@ -69,7 +69,7 @@ impl Engine {
     pub(crate) fn portable(&self, b: &Bound) -> bool { join::repeatable(b) && self.self_contained(b) }
 
     /// The same if helpers get the values of the parts that `given` names.
-    fn portable_with(&self, b: &Bound, given: &dyn Fn(&Bound) -> bool) -> bool { join::repeatable_with(b,given) && self.self_contained(b) }
+    pub(crate) fn portable_with(&self, b: &Bound, given: &dyn Fn(&Bound) -> bool) -> bool { join::repeatable_with(b,given) && self.self_contained(b) }
 
     fn self_contained(&self, b: &Bound) -> bool {
         plain(b.ty) && match &b.kind {
@@ -82,14 +82,17 @@ impl Engine {
     /// An engine that can evaluate portable expressions in another thread,
     /// over part `part` of `of` of what `view` has.
     fn helper(&self, view: store::SnapshotGuard, part: usize, of: usize, memory: memory::Meter) -> Engine {
+        // Random numbers of its own, so that none waits for another.
+        let mut settings = self.settings.clone();
+        settings.prng = Default::default();
         Engine { temporary: Temporary::default(),returned: RefCell::default(),frames: Default::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),
             view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
             defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals: RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),
-            settings: self.settings.clone(),tx_start: self.tx_start,stmt_start: self.stmt_start,
+            settings,tx_start: self.tx_start,stmt_start: self.stmt_start,
             patterns: Mutex::new(regex::Cache::new(32)),zone_memo: Mutex::new(None),
             spaces: Default::default(),virtuals: self.virtuals.clone(),started: self.started,
             tables: Default::default(),objects: Default::default(),store: None,replication: None,reserved: BTreeSet::new(),admin: false,changed_catalog: false,
-            counters: counters::Counters::default(),batch: RefCell::new(Some(Txn::part_reader(view,part,of))),changes: RefCell::new(changes::Changes::default()),
+            counters: counters::Counters::default(),sequencer: None, manager: None, batch: RefCell::new(Some(Txn::part_reader(view,part,of))),changes: RefCell::new(changes::Changes::default()),
             images: RefCell::default(),journal: Default::default(),transitions: Default::default(),event: None,timing: constraints::Timing::default(),savepoints: Vec::new(),
             explicit: false,implicit_block: false,runtime: functions_user::Runtime::default(),stack: functions_user::CallStack::default(),
             locals: functions_user::Locals::default(),sql_arguments: false,plans: Plans::default(),stale: false,dirty: false,
@@ -185,6 +188,11 @@ pub(crate) fn maintained<T: Send>(engine: &Execution, table: &Table, work: &Work
     dealt(engine,table,allowed(engine,table,None,"max_parallel_maintenance_workers"),work,merge,|| (),&mut None)
 }
 
+/// The threads that may help to write a table anew.
+pub(crate) fn maintainers(engine: &Execution, table: &Table) -> Crew {
+    Crew::hired(allowed(engine,table,None,"max_parallel_maintenance_workers"),engine.engine.settings.whole("max_parallel_workers"))
+}
+
 /// Does what `divided` says between `begin` and setting `read`, the number
 /// of rows that were read.
 fn dealt<T: Send>(engine: &Execution, table: &Table, extra: usize, work: &Work<T>, mut merge: impl FnMut(T) -> Result<(),SqlError>,
@@ -196,7 +204,7 @@ fn dealt<T: Send>(engine: &Execution, table: &Table, extra: usize, work: &Work<T
     let view = {
         let tx = db.tx()?;
         tx.read_relation(table.oid)?;
-        tx.seen_from()
+        tx.seen_from()?
     };
     let Some(view) = view else { return Ok(false); };
     begin();
@@ -286,7 +294,8 @@ fn by_columns<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Val
 /// it can't, and then nothing has happened.
 pub(super) fn met<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Value], meeting: &join::Meeting, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
     let Some(v) = super::vector::Vector::met(engine,plan,shape,outer,meeting)? else { return Ok(false); };
-    if !by_columns(engine,plan,shape,outer,meeting.table,true,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? { return Ok(false); }
+    if !v.sweep(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?
+        && !by_columns(engine,plan,shape,outer,meeting.table,true,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? { return Ok(false); }
     v.settle(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
     Ok(true)
 }
@@ -305,7 +314,7 @@ impl<'p> Scan<'_,'p> {
             Some(t) => t.kept(engine,batch),
             None => Err(no_transaction()),
         };
-        let sieve = access::Sieve { reads: self.reads.to_vec(),passes: &passes,kept: tests.is_some().then_some(&kept) };
+        let sieve = access::Sieve { reads: self.reads.to_vec(),passes: &passes,kept: tests.as_ref().map(|t| (t.wanted(),&kept as &dyn Fn(&mut store::Batch) -> Result<(Vec<bool>,bool),SqlError>)) };
         self.path.sifted(engine.engine,self.table,calls,self.test.map(|_| &sieve),visit)
     }
 
@@ -332,7 +341,9 @@ impl<'p> Scan<'_,'p> {
     /// it is left to do because neither is possible.
     pub fn shared(&self, engine: &Execution, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
         if let Some(v) = super::vector::Vector::of(engine,self) {
-            if self.by_columns(engine,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? {
+            // What takes one thread less time than others take to begin.
+            let brief = v.brief() && helpers(engine,self.table,None) != 0 && v.glance(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
+            if brief || v.sweep(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)? || self.by_columns(engine,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? {
                 v.settle(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
                 return Ok(true);
             }

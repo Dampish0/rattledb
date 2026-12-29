@@ -1,7 +1,7 @@
 use super::*;
 use types::{Decimal, Value};
 
-fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+pub(crate) fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     match r {
         Ok(v) => v,
         Err(e) => panic!("test failed: {:?}", e),
@@ -12,7 +12,7 @@ pub(crate) fn scratch(name: &str) -> String {
     format!("{}/{}", ok(std::env::var("TEST_TMPDIR")), name)
 }
 
-fn open(path: &str) -> Store {
+pub(crate) fn open(path: &str) -> Store {
     ok(Store::open(path, Options { frames: 2, segment_size: 4096,
         checkpoint_bytes: 0, synchronous_commit: true }))
 }
@@ -72,6 +72,40 @@ fn cancel_and_undo_index_work() {
     ok(tx.rollback_to(start));
     assert!(tx.check_index(index).is_err());
     ok(tx.commit());
+}
+
+/// The pairs of an index are taken back after recovery, with a pool of two
+/// frames too, and without a sync for each page that has to leave memory.
+#[test]
+fn a_small_pool_undoes_many_pairs() {
+    let dir = scratch("small_undo");
+    let db = roomy(&dir);
+    let (rel, first) = setup(&db);
+    let spec = btree::Spec {
+        name: "idx".to_string(), unique: true,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }],
+    };
+    let mut tx = ok(db.begin());
+    let index = ok(tx.build_index(spec.clone(), &[(vec![Value::Int4(1)], first)]));
+    // In no order, so that neighbours in the log are on different pages.
+    let key = |n: i32| 2 + n * 1237 % 3000;
+    let rows: Vec<(i32, Tid)> = (0..3000).map(|n| (key(n), ok(tx.insert(rel, &row(key(n)))))).collect();
+    for (n, tid) in &rows { assert!(ok(tx.index_edit(index, &[Value::Int4(*n)], *tid, true))); }
+    ok(tx.commit());
+    ok(db.checkpoint());
+    let mut tx = ok(db.begin());
+    ok(tx.open_index(index, spec.clone()));
+    let before = pairs_of(&tx, index);
+    for (n, tid) in &rows { assert!(ok(tx.index_edit(index, &[Value::Int4(*n)], *tid, false))); }
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    drop(tx);
+    drop(db);
+    let small = Options { frames: 2, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true };
+    let db = ok(Store::open(&dir, small));
+    assert!(ok(db.inner.wal.sync_count()) < 60);
+    let mut tx = ok(db.begin());
+    ok(tx.open_index(index, spec));
+    assert!(before.len() == 3001 && pairs_of(&tx, index) == before);
 }
 
 /// Undo reads the key's types back from the log, a user's type too: at
@@ -314,7 +348,7 @@ fn replay_compensations_before_data_sync() {
     // Simulate another crash with forced CLR groups but all pages
     // still in the restart cache, before publishing any new checkpoint.
     {
-        let files = ok(DataFiles::open(&dir));
+        let files = Arc::new(ok(DataFiles::open(&dir)));
         let mut present = ok(inventory(&dir, &files));
         let mut handler = recovery::Restart::new(&files, &mut present, 128);
         let report = ok(wal::recover_with_segment_size(&dir, 4096, &mut handler));
@@ -327,8 +361,8 @@ fn replay_compensations_before_data_sync() {
 /// only in its memory. The next one has to end in the same state.
 #[test]
 fn restart_dies_between_two_pages() {
-    for most in [1, 2, 5, 1000] {
-        let dir = scratch(&format!("half_{}", most));
+    for (most, workers) in [(1, 0), (2, 0), (5, 0), (1000, 0), (1, 2), (5, 1), (1000, 8)] {
+        let dir = scratch(&format!("half_{}_{}", most, workers));
         let db = open(&dir);
         let (rel, tid) = setup(&db);
         ok(db.checkpoint());
@@ -354,9 +388,11 @@ fn restart_dies_between_two_pages() {
         drop(tx);
         drop(db);
         for _ in 0..2 {
-            let files = ok(DataFiles::open(&dir));
+            let files = Arc::new(ok(DataFiles::open(&dir)));
             let mut present = ok(inventory(&dir, &files));
             let mut handler = recovery::Restart::new(&files, &mut present, most);
+            handler.workers = workers;
+            handler.short = 0;
             ok(wal::recover_with_segment_size(&dir, 4096, &mut handler));
         }
         let db = open(&dir);
@@ -454,6 +490,51 @@ fn checkpoint_then_more_work_and_torn_page() {
     assert!(ok(tx.get(rel, tid)) == Some(row(8)));
 }
 
+/// The log is cut behind a commit, and pages that a later one filled are in
+/// their files. Whoever reads those is told, and the others are as they were.
+#[test]
+fn pages_newer_than_the_log_are_told() {
+    let dir = scratch("lost_end");
+    let db = open(&dir);
+    let (rel, tid) = setup(&db);
+    let fill = |from: i32| {
+        let mut tx = ok(db.begin());
+        for n in from..from + 300 { ok(tx.insert(rel, &[Value::Int4(n), Value::Text("x".repeat(400))])); }
+        ok(tx.commit());
+        ok(db.position())
+    };
+    let keep = fill(1000);
+    let end = fill(2000);
+    assert!(keep < end);
+    drop(db);
+    // The whole log explains every page, also after a second crash.
+    for _ in 0..2 {
+        let db = open(&dir);
+        let mut tx = ok(db.begin());
+        assert!(ok(tx.scan(rel)).len() == 601);
+        ok(tx.abort());
+    }
+    let db = open(&dir);
+    let fill = |from: i32| {
+        let mut tx = ok(db.begin());
+        for n in from..from + 300 { ok(tx.insert(rel, &[Value::Int4(n), Value::Text("x".repeat(400))])); }
+        ok(tx.commit());
+        ok(db.position())
+    };
+    let keep = fill(3000);
+    fill(4000);
+    drop(db);
+    ok(wal::discard_suffix(&dir, 4096, keep));
+    let db = open(&dir);
+    let mut tx = ok(db.begin());
+    assert!(ok(tx.get(rel, tid)) == Some(row(1)));
+    match tx.scan(rel) {
+        Err(e) => assert!(e.code == "XX001" && e.message.starts_with("invalid page in block ") && e.hint.is_some()),
+        Ok(rows) => panic!("{} rows", rows.len()),
+    }
+    ok(tx.abort());
+}
+
 #[test]
 fn checkpoints_beside_writers() {
     let dir = scratch("tended");
@@ -511,7 +592,7 @@ fn pin_move_reuse_and_rewind() {
     let budget = Budget::new(1 << 20);
     assert!(ok(tx.prepare_image(None,&Budget::new(1),1,1)).is_none());
     let Some(base) = ok(tx.prepare_image(None,&budget,1,1)) else { panic!("no base"); };
-    assert!(base.changes().iter().next().is_none());
+    assert!(base.changes().count() == 0);
     let id = ok(base.row_id(rel,tid));
     assert!(id.is_some());
     tx.statement(1,budget.limit());
@@ -522,7 +603,7 @@ fn pin_move_reuse_and_rewind() {
     let Some(mut next) = ok(tx.prepare_image(Some(&base),&budget,2,1)) else { panic!("no image"); };
     ok(tx.commit());
     ok(next.seal(ok(db.durable())));
-    assert!(next.changes().iter().count() == 1);
+    assert!(next.changes().count() == 1);
     assert!(ok(next.row_id(rel,moved)) == id);
     let mut tx = ok(db.begin());
     tx.statement(1,budget.limit());
@@ -925,20 +1006,91 @@ fn catalog_index_follows_undo() {
 }
 
 /// A private transaction that may change definitions, over `root`.
-fn definer(db: &Store, root: &SnapshotGuard) -> Txn {
+pub(crate) fn definer(db: &Store, root: &SnapshotGuard) -> Txn {
     let mut tx = Txn::reader(root.clone());
     tx.attach_sequencer(Some(db.sequencer()));
     let manager: Arc<locks::Manager> = Arc::default();
     manager.publish(Some(root.clone()));
     tx.participate(locks::Client { manager, pid: 1, timeout: 0, deadlock: 0,
-        repeatable: false, check: None }, true);
+        repeatable: false, check: None, floor: Arc::default() }, true);
     tx.statement(1, 1 << 20);
     tx.define_privately(true);
     tx
 }
 
+/// A row by its key, as the transaction that changes it sees it.
+#[test]
+fn own_rows_by_key() {
+    let db = open(&scratch("own_rows"));
+    let (rel, first) = setup(&db);
+    let spec = btree::Spec {
+        name: "own".to_string(), unique: true,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }],
+    };
+    let mut tx = ok(db.begin());
+    let second = ok(tx.insert(rel, &row(2)));
+    let index = ok(tx.build_index(spec.clone(), &[(vec![Value::Int4(1)], first), (vec![Value::Int4(2)], second)]));
+    ok(tx.commit());
+    let budget = Budget::new(1 << 22);
+    let mut tx = ok(db.begin());
+    ok(tx.open_index(index, spec.clone()));
+    let Some(base) = ok(tx.prepare_image(None,&budget,1,1)) else { panic!("no base"); };
+    ok(tx.commit());
+    // Where the row is, what is in it, and whether its version is the snapshot's.
+    let look = |tx: &Txn, n: i32| match ok(tx.seen_by_key(rel, index, &[Value::Int4(n)])) {
+        Some(Some(seen)) => Some((seen.tid, ok(seen.row()), seen.mark.is_some())),
+        Some(None) => None,
+        None => panic!("no image"),
+    };
+    let lock = |tx: &Txn, n: i32| match ok(tx.seen_by_key(rel, index, &[Value::Int4(n)])) {
+        Some(Some(seen)) => ok(tx.lock_seen(rel, &seen, locks::NO_KEY, locks::WAIT, "t")),
+        _ => panic!("no row"),
+    };
+    let mut tx = definer(&db, &base);
+    assert!(look(&tx,1) == Some((first,row(1),true)) && look(&tx,3).is_none());
+    // Its own versions, the last one first, without an image of them.
+    assert!(lock(&tx,1) == Some((first,None)));
+    for n in [5,6] {
+        assert!(ok(tx.rewrite(rel, first, &row(n), vec![(index, vec![Value::Int4(1)])])) == first);
+        assert!(look(&tx,1) == Some((first,row(n),true)) && look(&tx,2) == Some((second,row(2),true)) && look(&tx,3).is_none());
+        assert!(tx.is_late() && lock(&tx,1) == Some((first,None)));
+    }
+    let mark = tx.mark();
+    ok(tx.rewrite(rel, first, &row(7), Vec::new()));
+    ok(tx.rollback_to(mark));
+    assert!(look(&tx,1) == Some((first,row(6),true)));
+    // A new row and one that is gone are only in the image with all edits.
+    let new = ok(tx.insert(rel, &row(3)));
+    assert!(ok(tx.membership(rel, index, &[Value::Int4(3)], new, true)));
+    assert!(look(&tx,3) == Some((new,row(3),false)) && look(&tx,1).map(|r| r.1) == Some(row(6)));
+    assert!(lock(&tx,3) == Some((new,None)) && lock(&tx,1) == Some((first,None)));
+    assert!(ok(tx.membership(rel, index, &[Value::Int4(2)], second, false)));
+    ok(tx.delete(rel, second));
+    assert!(look(&tx,2).is_none() && look(&tx,3).map(|r| r.1) == Some(row(3)));
+    drop(tx);
+    // Someone else changes one row and takes the other away.
+    let mut them = ok(db.begin());
+    ok(them.open_index(index, spec.clone()));
+    them.statement(1, budget.limit());
+    let moved = ok(them.update(rel, first, &row(9)));
+    if moved != first {
+        ok(them.index_edit(index, &[Value::Int4(1)], first, false));
+        ok(them.index_edit(index, &[Value::Int4(1)], moved, true));
+    }
+    ok(them.index_edit(index, &[Value::Int4(2)], second, false));
+    ok(them.delete(rel, second));
+    let Some(root) = ok(them.prepare_image(Some(&base),&budget,2,1)) else { panic!("no root"); };
+    ok(them.commit());
+    let tx = definer(&db, &base);
+    if let Some(l) = &tx.locks { l.manager.publish(Some(root)); }
+    assert!(look(&tx,1) == Some((first,row(1),true)));
+    assert!(lock(&tx,1) == Some((moved,Some(row(9)))) && lock(&tx,2).is_none());
+    assert!(ok(tx.lock_row(rel, first, locks::NO_KEY, locks::WAIT, "t")) == Some((moved,Some(row(9)))));
+    assert!(ok(tx.lock_row(rel, second, locks::NO_KEY, locks::WAIT, "t")).is_none());
+}
+
 /// Lock an older table as a statement does before it changes it.
-fn alter(tx: &Txn, rel: u32) -> Result<(), SqlError> { tx.alter_lock(rel, &[], locks::EXCLUSIVE, "table") }
+pub(crate) fn alter(tx: &Txn, rel: u32) -> Result<(), SqlError> { tx.alter_lock(rel, &[], locks::EXCLUSIVE, "table") }
 
 fn image(db: &Store, csn: Csn) -> SnapshotGuard {
     let mut tx = ok(db.begin());
@@ -1080,6 +1232,74 @@ fn large_sets_move_on() {
     let tx = ok(db.begin());
     assert!(ok(tx.scan(rel)).len() == mine.len() + 1);
     assert!(ok(tx.scan(made)).len() == 200);
+}
+
+/// A small set of plain edits is put into the image only for who reads what
+/// it changes, and reads the same as one that is there at once.
+#[test]
+fn small_sets_are_late() {
+    let db = open(&scratch("late"));
+    let (rel, first) = setup(&db);
+    let (other, theirs) = setup(&db);
+    let budget = Budget::new(1 << 22);
+    let mut tx = ok(db.begin());
+    let Some(base) = ok(tx.prepare_image(None,&budget,1,1)) else { panic!("no base"); };
+    ok(tx.commit());
+    let mut tx = definer(&db, &base);
+    // A transaction without edits has nothing to be late with.
+    assert!(!tx.is_late());
+    let start = tx.mark();
+    assert!(ok(tx.update(rel,first,&row(5))) == first);
+    let new = ok(tx.insert(rel,&row(6)));
+    assert!(tx.is_late());
+    // Another relation is read from the root, and this one with the edits.
+    assert!(ok(tx.scan(other)) == vec![(theirs,row(1))]);
+    let whole = vec![(first,row(5)),(new,row(6))];
+    assert!(ok(tx.scan(rel)) == whole);
+    assert!(ok(tx.get(rel,first)) == Some(row(5)) && ok(tx.get(rel,new)) == Some(row(6)));
+    assert!(ok(Txn::reader(base.clone()).scan(rel)) == vec![(first,row(1))]);
+    // Once they are read, the next edit goes to where the others are.
+    let mark = tx.mark();
+    ok(tx.delete(rel,new));
+    assert!(!tx.is_late());
+    assert!(ok(tx.scan(rel)) == vec![(first,row(5))]);
+    ok(tx.rollback_to(mark));
+    assert!(tx.is_late() && ok(tx.scan(rel)) == whole);
+    // A newer root, of someone who changed the other relation.
+    let mut them = ok(db.begin());
+    them.statement(1,budget.limit());
+    let theirs = ok(them.update(other,theirs,&row(-9)));
+    let Some(root) = ok(them.prepare_image(Some(&base),&budget,2,1)) else { panic!("no root"); };
+    ok(them.commit());
+    ok(tx.repin(root));
+    assert!(tx.is_late() && ok(tx.scan(rel)) == whole && ok(tx.scan(other)) == vec![(theirs,row(-9))]);
+    // A query keeps what it reads while a routine goes on.
+    let before = tx.hold_view();
+    ok(tx.delete(rel,new));
+    assert!(!tx.is_late() && ok(tx.scan(rel)) == vec![(first,row(5))]);
+    tx.release_view(before);
+    assert!(ok(tx.scan(rel)) == whole);
+    tx.join_view();
+    assert!(ok(tx.scan(rel)) == vec![(first,row(5))]);
+    // Definitions and large sets are there at once.
+    let mark = tx.mark();
+    let made = ok(tx.create_relation());
+    assert!(!tx.is_late() && tx.has_relation(made) && tx.created(made));
+    ok(tx.rollback_to(mark));
+    assert!(tx.is_late() && !tx.has_relation(made));
+    let mut mine = vec![(first,row(5))];
+    for n in 0..100 { mine.push((ok(tx.insert(rel,&row(n))),row(n))); }
+    assert!(!tx.is_late() && ok(tx.scan(rel)) == mine);
+    let mark = tx.mark();
+    ok(tx.rollback_to(start));
+    assert!(!tx.is_late() && !tx.pending() && ok(tx.scan(rel)) == vec![(first,row(1))]);
+    drop(mark);
+    ok(tx.delete(rel,first));
+    let last = ok(tx.insert(rel,&row(7)));
+    assert!(tx.is_late() && ok(tx.scan(rel)) == vec![(last,row(7))]);
+    ok(install(&db, &tx, &mut []));
+    let tx = ok(db.begin());
+    assert!(ok(tx.scan(rel)).iter().map(|r| r.1.clone()).collect::<Vec<_>>() == vec![row(7)]);
 }
 
 /// A private index holds every row at once. Equal keys follow the rows to
@@ -1934,7 +2154,7 @@ fn private_names() {
     manager.publish(Some(root.clone()));
     let start = |pid: u32, timeout: u64| {
         let mut tx = definer(&db, &root);
-        tx.participate(locks::Client { manager: manager.clone(), pid, timeout, deadlock: 0, repeatable: false, check: None }, true);
+        tx.participate(locks::Client { manager: manager.clone(), pid, timeout, deadlock: 0, repeatable: false, check: None, floor: Arc::default() }, true);
         tx
     };
     let mut one = start(1, 0);
@@ -1970,7 +2190,7 @@ fn private_alterations() {
     manager.publish(Some(root.clone()));
     let start = |pid: u32, repeatable: bool| {
         let mut tx = definer(&db, &root);
-        tx.participate(locks::Client { manager: manager.clone(), pid, timeout: 20, deadlock: 0, repeatable, check: None }, true);
+        tx.participate(locks::Client { manager: manager.clone(), pid, timeout: 20, deadlock: 0, repeatable, check: None, floor: Arc::default() }, true);
         tx
     };
     // Without the lock the change is refused, and goes to the other path.
@@ -2441,4 +2661,346 @@ fn first_images_beside_commits() {
     for (rel, _, _) in &tables { ok(tx.insert(*rel, &wide(3))); }
     assert!(!ok(first.follow(tx.take_changes())));
     ok(tx.abort());
+}
+
+fn begin(db: &Store) -> crate::checkpoint::Started {
+    let mut s = ok(db.inner.lock());
+    ok(db.inner.started(&mut s))
+}
+
+/// Recovery starts at a checkpoint only once the pages from before it are on
+/// disk. One that is given up leaves everything as it was.
+#[test]
+fn a_checkpoint_counts_when_it_is_written() {
+    let dir = scratch("written");
+    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 0, synchronous_commit: true };
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let (rel, tid) = setup(&db);
+    let redo = || ok(ok(Control::read(&dir)).ok_or(())).redo_lsn;
+    let add = |n: i32| { let mut tx = ok(db.begin()); for _ in 0..50 { ok(tx.insert(rel, &row(n))); } ok(tx.commit()); };
+    ok(db.checkpoint());
+    let first = redo();
+    add(1);
+    let started = begin(&db);
+    let at = started.at;
+    add(2);
+    assert!(redo() == first);
+    assert!(ok(db.inner.write_out(started, true)));
+    assert!(redo() == at && at > first);
+    add(3);
+    // Another one takes its place, beside an open transaction.
+    let started = begin(&db);
+    let mut tx = ok(db.begin());
+    ok(tx.insert(rel, &row(4)));
+    ok(db.checkpoint());
+    ok(tx.commit());
+    assert!(!ok(db.inner.write_out(started, false)));
+    assert!(redo() == at);
+    // The server is killed while one is being written.
+    let started = begin(&db);
+    add(5);
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    drop(started);
+    drop(db);
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let tx = ok(db.begin());
+    assert!(ok(tx.get(rel, tid)) == Some(row(1)) && ok(tx.scan(rel)).len() == 202);
+}
+
+/// Which pages of rows the log has whole from `from` on.
+fn imaged(db: &Store, dir: &str, from: u64) -> Vec<(u32, u32)> {
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    let mut reader = ok(wal::Reader::with_segment_size(dir, from, 1 << 24));
+    let mut found = Vec::new();
+    while let Some((_, record)) = ok(reader.next_record()) {
+        if let Kind::PageRedo { rel, page_no, payload } = record.kind {
+            if payload.len() > 8000 { found.push((rel, page_no)); }
+        }
+    }
+    found
+}
+
+/// Records of whole pages are made before a transaction's turn comes. They are
+/// used if the page is still the same then, and no page is logged twice.
+#[test]
+fn images_made_beforehand() {
+    use std::io::{Seek, Write};
+    let dir = scratch("beforehand");
+    let db = roomy(&dir);
+    let wide = |n: i32, len: usize| vec![Value::Int4(n), Value::Text("w".repeat(len))];
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    ok(tx.catalog_put(rel, b"table"));
+    // Two on each page.
+    let mut rows: Vec<(Tid, Vec<Value>)> = (0..10).map(|n| (ok(tx.insert(rel, &wide(n, 3500))), wide(n, 3500))).collect();
+    ok(tx.commit());
+    let at = |rows: &Vec<(Tid, Vec<Value>)>, n: usize| rows.get(n).map(|r| r.0).unwrap_or_default();
+    assert!((0..10).all(|n| at(&rows, n).0 == n as u32 / 2));
+    let mut csn = 0;
+    let mut start = || { csn += 1; definer(&db, &image(&db, csn)) };
+    let put = |mut tx: Txn| {
+        let from = ok(db.inner.wal.end_lsn());
+        let mut writer = ok(db.begin());
+        writer.take_prebuilt(&mut tx);
+        ok(tx.replay(&mut writer, &mut []));
+        ok(writer.commit());
+        imaged(&db, &dir, from)
+    };
+    let same = |rows: &Vec<(Tid, Vec<Value>)>| {
+        let mut rows = rows.clone();
+        rows.sort_by_key(|r| r.0);
+        let tx = ok(db.begin());
+        assert!(ok(tx.scan(rel)) == rows);
+    };
+    let made = |tx: &Txn| tx.images.iter().map(|r| (r.rel, r.n)).collect::<Vec<_>>();
+    ok(db.checkpoint());
+
+    // Both rows of a page, and one of another.
+    let mut tx = start();
+    for n in [0, 1, 2] { rows[n].1 = wide(50 + n as i32, 3500); ok(tx.update(rel, at(&rows, n), &rows[n].1)); }
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 0), (rel, 1)]);
+    assert!(put(tx) == vec![(rel, 0), (rel, 1)]);
+    assert!([0, 1].iter().all(|n| ok(db.inner.lock()).dirty.contains_key(&(rel, *n))));
+    same(&rows);
+
+    // They are logged already.
+    let mut tx = start();
+    rows[0].1 = wide(60, 3400);
+    ok(tx.update(rel, at(&rows, 0), &rows[0].1));
+    db.warm(&mut tx);
+    assert!(made(&tx).is_empty() && put(tx).is_empty());
+    same(&rows);
+
+    // Another commit changes the page in between, and logs it whole.
+    let mut tx = start();
+    rows[4].1 = wide(70, 3500);
+    ok(tx.update(rel, at(&rows, 4), &rows[4].1));
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 2)]);
+    let mut other = ok(db.begin());
+    rows[5].1 = wide(71, 3500);
+    ok(other.update(rel, at(&rows, 5), &rows[5].1));
+    ok(other.commit());
+    assert!(put(tx).is_empty());
+    same(&rows);
+
+    // The same, but a checkpoint follows, after which it is needed again.
+    let mut tx = start();
+    rows[6].1 = wide(80, 3500);
+    ok(tx.update(rel, at(&rows, 6), &rows[6].1));
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 3)]);
+    let mut other = ok(db.begin());
+    rows[7].1 = wide(81, 3500);
+    ok(other.update(rel, at(&rows, 7), &rows[7].1));
+    ok(other.commit());
+    ok(db.checkpoint());
+    assert!(put(tx) == vec![(rel, 3)]);
+    same(&rows);
+
+    // A row that has no room any more leaves its page.
+    ok(db.checkpoint());
+    let mut tx = start();
+    rows[8].1 = wide(90, 7000);
+    ok(tx.update(rel, at(&rows, 8), &rows[8].1));
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 4)]);
+    assert!(put(tx).iter().filter(|p| **p == (rel, 4)).count() == 1);
+    let place = ok(ok(db.begin()).scan(rel)).into_iter().find(|r| r.1 == rows[8].1).map(|r| r.0);
+    rows[8].0 = place.unwrap_or_default();
+    assert!(rows[8].0.0 > 4);
+    same(&rows);
+
+    // The table gets another file. The record is of the old one.
+    let mut tx = start();
+    ok(tx.update(rel, at(&rows, 2), &wide(1, 3500)));
+    ok(db.checkpoint());
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 1)]);
+    let mut other = ok(db.begin());
+    ok(other.clear_stored(rel));
+    let from = ok(db.inner.wal.end_lsn());
+    other.take_prebuilt(&mut tx);
+    assert!(tx.replay(&mut other, &mut []).is_err());
+    ok(other.abort());
+    assert!(!imaged(&db, &dir, from).contains(&(rel, 1)));
+    drop(tx);
+    same(&rows);
+
+    // A checkpoint comes in between, and then the power fails while the page
+    // is written: it is the record made beforehand that brings it back.
+    let mut tx = start();
+    rows[2].1 = wide(100, 3500);
+    ok(tx.update(rel, at(&rows, 2), &rows[2].1));
+    db.warm(&mut tx);
+    ok(db.checkpoint());
+    assert!(put(tx) == vec![(rel, 1)]);
+    drop(db);
+    let mut file = ok(fs::OpenOptions::new().write(true).open(format!("{}/base/{}", dir, rel)));
+    ok(file.seek(std::io::SeekFrom::Start(8192)));
+    ok(file.write_all(&[255; 4096]));
+    drop(file);
+    let db = roomy(&dir);
+    let tx = ok(db.begin());
+    rows.sort_by_key(|r| r.0);
+    assert!(ok(tx.scan(rel)) == rows);
+}
+
+/// The new files of a table that is written anew are made before the
+/// transaction's turn comes. What is in the store is the same without them,
+/// and after a restart.
+#[test]
+fn new_files_made_beforehand() {
+    let dir = scratch("new_files");
+    let db = roomy(&dir);
+    let spec = btree::Spec { name: "i".to_string(), unique: false,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let key = |n: i32| vec![Value::Int4(n)];
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    ok(tx.catalog_put(rel, b"table"));
+    let index = ok(tx.create_relation());
+    ok(tx.catalog_put(index, b"index"));
+    let mut pairs = Vec::new();
+    for n in 0..3000 { pairs.push((key(n % 700), ok(tx.insert(rel, &row(n))))); }
+    pairs.sort_by_key(|p| (if let Some(Value::Int4(n)) = p.0.first() { *n } else { 0 }, p.1));
+    ok(tx.fill_index(index, spec.clone(), &pairs, || Ok(())));
+    ok(tx.commit());
+    // Holes, that a new file doesn't have.
+    let mut tx = ok(db.begin());
+    for (n, tid) in ok(tx.scan(rel)).iter().map(|r| r.0).enumerate() {
+        if n % 3 != 0 { continue; }
+        assert!(ok(tx.index_edit(index, &key(n as i32 % 700), tid, false)));
+        ok(tx.delete(rel, tid));
+    }
+    ok(tx.commit());
+    let mut csn = 0;
+    let mut start = || {
+        csn += 1;
+        let mut tx = ok(db.begin());
+        let Some(root) = ok(tx.prepare_image(None, &Budget::new(1 << 28), csn, 1)) else { panic!("no image"); };
+        ok(tx.commit());
+        let mut tx = definer(&db, &root);
+        tx.statement(1, 1 << 28);
+        ok(alter(&tx, rel));
+        tx
+    };
+    let content = |db: &Store| {
+        let mut tx = ok(db.begin());
+        ok(tx.open_index(index, spec.clone()));
+        let rows = ok(tx.scan(rel));
+        let stamps: Vec<_> = rows.iter().map(|r| ok(tx.stamp(rel, r.0))).collect();
+        for (key, tid) in pairs_of(&tx, index) {
+            let Some((_, row)) = rows.iter().find(|r| r.0 == tid) else { panic!("no row"); };
+            let Some(Value::Int4(n)) = row.first() else { panic!("no number"); };
+            assert!(ok(spec.key(&[Value::Int4(*n % 700)])) == key);
+        }
+        assert!(pairs_of(&tx, index).len() == rows.len());
+        (rows.into_iter().map(|r| r.1).collect::<Vec<_>>(), stamps)
+    };
+    let before = content(&db);
+    assert!(before.0.len() == 2000);
+    for prepared in [true, false] {
+        let mut tx = start();
+        ok(tx.rewrite_privately(rel, &[index], || Ok(())));
+        if prepared { tx.prebuild(&db, 2); }
+        assert!(tx.prebuilt.is_some() == prepared);
+        let file = ok(db.inner.lock()).names.phys(db.space, rel);
+        let mut writer = ok(db.begin());
+        writer.take_prebuilt(&mut tx);
+        ok(tx.replay(&mut writer, &mut []));
+        // All that was made has been used.
+        if let Some(p) = &writer.prebuilt { assert!(p.spent()); }
+        ok(writer.commit());
+        assert!(ok(db.inner.lock()).names.phys(db.space, rel) != file);
+        // Rows, their order and their stamps are what they were.
+        assert!(content(&db) == before);
+    }
+    // Its rows can be read before COMMIT, although nobody does.
+    let mut tx = start();
+    ok(tx.rewrite_privately(rel, &[index], || Ok(())));
+    assert!(tx.is_late());
+    assert!(ok(tx.scan(rel)).into_iter().map(|r| r.1).collect::<Vec<_>>() == before.0);
+    assert!(pairs_of(&tx, index).len() == before.0.len());
+    drop(tx);
+    // One that doesn't fit is refused, and can be taken back.
+    let mut tx = start();
+    tx.statement(1, 1 << 19);
+    let mark = tx.mark();
+    assert!(tx.rewrite_privately(rel, &[index], || Ok(())).is_err());
+    assert!(tx.crowded());
+    ok(tx.rollback_to(mark));
+    assert!(!tx.pending());
+    assert!(ok(tx.scan(rel)).into_iter().map(|r| r.1).collect::<Vec<_>>() == before.0);
+    drop(tx);
+    // One that is given up leaves nothing but a number that nobody has.
+    let mut tx = start();
+    ok(tx.rewrite_privately(rel, &[index], || Ok(())));
+    tx.prebuild(&db, 2);
+    let mut writer = ok(db.begin());
+    writer.take_prebuilt(&mut tx);
+    ok(tx.replay(&mut writer, &mut []));
+    ok(writer.abort());
+    assert!(content(&db) == before);
+    drop(tx);
+    // A cancel comes before anything has changed.
+    let mut tx = start();
+    let mut left = 100;
+    assert!(tx.rewrite_privately(rel, &[index], || {
+        left -= 1;
+        if left == 0 { Err(SqlError::new("57014", "canceled".to_string())) } else { Ok(()) }
+    }).is_err());
+    drop(tx);
+    drop(db);
+    assert!(content(&roomy(&dir)) == before);
+}
+
+/// Undoing many rows logs each page whole once after a checkpoint, and then
+/// only the slots. The log alone brings the pages back.
+#[test]
+fn undo_logs_little() {
+    let dir = scratch("undo_small");
+    let db = roomy(&dir);
+    let row = |n: i32| vec![Value::Int4(n), Value::Text("u".repeat(40))];
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    ok(tx.catalog_put(rel, b"table"));
+    let kept: Vec<Tid> = (0..300).map(|n| ok(tx.insert(rel, &row(n)))).collect();
+    ok(tx.commit());
+    let mut tx = ok(db.begin());
+    for n in 1000..3000 { ok(tx.insert(rel, &row(n))); }
+    for tid in kept.iter().step_by(3) { ok(tx.delete(rel, *tid)); }
+    for tid in kept.iter().skip(1).step_by(3) { ok(tx.update(rel, *tid, &row(7))); }
+    let from = ok(db.inner.wal.end_lsn());
+    ok(tx.abort());
+    assert!(ok(db.inner.wal.end_lsn()) - from < 600_000);
+    assert!(imaged(&db, &dir, from).is_empty());
+    let same = |db: &Store| {
+        let tx = ok(db.begin());
+        let mut rows = ok(tx.scan(rel));
+        rows.sort_by_key(|r| r.0);
+        assert!(rows.len() == 300);
+        assert!(rows.iter().enumerate().all(|(n, r)| kept.get(n) == Some(&r.0) && r.1 == row(n as i32)));
+    };
+    same(&db);
+
+    // After a checkpoint each page is logged whole once.
+    let mut tx = ok(db.begin());
+    for n in 1000..2000 { ok(tx.insert(rel, &row(n))); }
+    let mark = tx.mark();
+    for tid in kept.iter().take(50) { ok(tx.delete(rel, *tid)); }
+    let from = ok(db.inner.wal.end_lsn());
+    db.inner.pool.set_redo_lsn(from);
+    ok(tx.rollback_to(mark));
+    assert!(imaged(&db, &dir, from) == vec![(rel, 0)]);
+    ok(tx.abort());
+    let mut pages = imaged(&db, &dir, from);
+    let all = pages.len();
+    pages.sort_unstable();
+    pages.dedup();
+    assert!(all == pages.len() && all > 5);
+    same(&db);
+    drop(db);
+    same(&roomy(&dir));
 }

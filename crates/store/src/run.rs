@@ -6,7 +6,7 @@
 use super::*;
 use crate::private::Change;
 use crate::recovery;
-use crate::txn::{heap, Step};
+use crate::txn::{heap, KeySource, Step};
 use btree::NewPair;
 use storage::{heap_page, ops, Page, PageOp, Part, RunLog};
 use types::Value;
@@ -33,12 +33,13 @@ pub(super) type Pair = (NewPair, Tid, Arc<Vec<Value>>);
 
 /// Where the rows of a private set are in the store.
 #[derive(Default)]
-pub(crate) struct Moved {
+pub struct Moved {
     each: BTreeMap<(u32, Tid), Tid>,
     /// Rows that went in together, in the order of their names.
     pub(crate) runs: Vec<Together>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Together {
     pub rel: u32,
     pub names: Vec<Tid>,
@@ -57,13 +58,19 @@ impl Together {
 impl Moved {
     pub(crate) fn note(&mut self, rel: u32, name: Tid, tid: Tid) { self.each.insert((rel, name), tid); }
 
+    /// The table has a new file, and none of the rows that it had.
+    pub(crate) fn forget(&mut self, rel: u32) {
+        self.each.retain(|(r, _), _| *r != rel);
+        self.runs.retain(|r| r.rel != rel);
+    }
+
     /// Whether it has any row of this table.
     pub(crate) fn any(&self, rel: u32) -> bool {
         self.runs.iter().any(|r| r.rel == rel) || self.each.range((rel, (0, 0))..).next().map_or(false, |((r, _), _)| *r == rel)
     }
 
     /// The address of a row, if it isn't the one that the set knows.
-    pub(crate) fn find(&self, rel: u32, name: Tid) -> Option<Tid> {
+    pub fn find(&self, rel: u32, name: Tid) -> Option<Tid> {
         if let Some(tid) = self.each.get(&(rel, name)) { return Some(*tid); }
         // Names rise from run to run, too.
         let after = self.runs.partition_point(|r| r.names.first().map_or(true, |first| *first <= name));
@@ -132,16 +139,16 @@ pub(crate) fn built(phys: u32, job: &(u32, Part<'_>)) -> Built {
     Ok((image, frame))
 }
 
-fn share<J>(phys: u32, jobs: &[J], make: fn(u32, &J) -> Built, slots: &mut [Option<Built>]) {
+fn share<J, T>(phys: u32, jobs: &[J], make: fn(u32, &J) -> T, slots: &mut [Option<T>]) {
     for (job, slot) in jobs.iter().zip(slots) { *slot = Some(make(phys, job)); }
 }
 
 /// Make new pages of a file, one for each job. Most of the work is their
 /// checksums, so up to `helpers` threads take a share each.
-pub(crate) fn build<J: Sync>(helpers: usize, phys: u32, work: &[J], make: fn(u32, &J) -> Built) -> Vec<Built> {
+pub(crate) fn build<J: Sync, T: Send>(helpers: usize, phys: u32, work: &[J], make: fn(u32, &J) -> T) -> Vec<T> {
     let shares = helpers.min(work.len() / SHARE).saturating_add(1);
     let size = work.len().div_ceil(shares).max(1);
-    let mut made: Vec<Option<Built>> = Vec::with_capacity(work.len());
+    let mut made: Vec<Option<T>> = Vec::with_capacity(work.len());
     for _ in work { made.push(None); }
     std::thread::scope(|s| {
         let mut shares = work.chunks(size).zip(made.chunks_mut(size));
@@ -205,7 +212,7 @@ impl Txn {
                 _ => return Err(corrupt()),
             }
         }
-        let tids = self.insert_run(table, &rows)?;
+        let tids = self.insert_run(table, rows)?;
         if tids.len() != names.len() { return Err(corrupt()); }
         let run = Together { rel: table, names, tids };
         for (index, keys) in pairs {
@@ -222,30 +229,35 @@ impl Txn {
     }
 
     /// Put encoded rows into a table, none too long for a page.
-    pub(super) fn insert_run(&mut self, rel: u32, rows: &[Arc<Vec<u8>>]) -> Result<Vec<Tid>, SqlError> {
+    pub(super) fn insert_run(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
         let xmin = self.row_xid()?;
         let mut tids = Vec::with_capacity(rows.len());
-        for part in rows.chunks(TOGETHER) {
-            let mut new = Vec::with_capacity(part.len());
-            for row in part { new.push(codec::restamp(row, xmin)?); }
-            let bytes: Vec<&[u8]> = new.iter().map(|r| r.as_slice()).collect();
-            let db = self.shared()?;
-            let mut s = db.lock()?;
-            let phys = self.resolve(&s, rel)?;
-            if phys == SYSTEM { return Err(corrupt()); }
-            let table = heap(&s, phys)?;
-            let mut log = Records { tx: self, db: &db, state: &mut s, phys, logged: false };
-            let result = table.insert_run(&bytes, &mut log);
-            let logged = log.logged;
-            s.active = Some((self.xid, self.last));
-            if result.is_err() && logged { self.failed = true; }
-            let found = result?;
-            if self.journal.limit != 0 {
-                for (tid, row) in found.iter().zip(new) { self.journal.push(Edit::Row(rel, None, Some((*tid, row)))); }
-            }
+        let mut left = rows.into_iter();
+        loop {
+            let mut new = Vec::with_capacity(left.len().min(TOGETHER));
+            let kept = self.private.kept.contains(&rel);
+            for row in left.by_ref().take(TOGETHER) { new.push(if kept { row } else { codec::restamp(&row, xmin)? }); }
+            if new.is_empty() { return Ok(tids); }
+            let found = self.put_run(rel, &new)?;
+            self.note_rows(rel, &found, new);
             tids.extend(found);
         }
-        Ok(tids)
+    }
+
+    /// The part of it that the store does.
+    fn put_run(&mut self, rel: u32, rows: &[Arc<Vec<u8>>]) -> Result<Vec<Tid>, SqlError> {
+        let bytes: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
+        let db = self.shared()?;
+        let mut s = db.lock()?;
+        let phys = self.resolve(&s, rel)?;
+        if phys == SYSTEM { return Err(corrupt()); }
+        let table = heap(&s, phys)?;
+        let mut log = Records { tx: self, db: &db, state: &mut s, phys, logged: false };
+        let result = table.insert_run(&bytes, &mut log);
+        let logged = log.logged;
+        s.active = Some((self.xid, self.last));
+        if result.is_err() && logged { self.failed = true; }
+        result
     }
 
     /// Add pairs to an index. False if one can't be added.
@@ -278,16 +290,11 @@ impl Txn {
             let prev = self.last;
             let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: undo.clone() }))?;
             self.last = end;
-            self.steps.push(Step::pairs(start, prev, undo, from));
+            self.steps.push(Step::pairs(start, prev, Arc::new(undo), KeySource::Each(from)));
             s.active = Some((self.xid, self.last));
             if !whole && !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
-            if journal && self.journal.limit != 0 {
-                for p in pairs {
-                    let (key, tid) = p.parts()?;
-                    self.journal.push(Edit::Pair(rel, key.to_vec(), tid, true));
-                }
-            }
         }
+        if journal { self.note_pairs(rel, &run.pairs)?; }
         if whole {
             let mut s = db.lock()?;
             let helpers = self.helpers;

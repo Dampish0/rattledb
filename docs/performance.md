@@ -1,71 +1,178 @@
 # Performance
 
-Measurements of 0.5.0-alpha on 2026-12-27, beside PostgreSQL 17.12. The build measured has the code of the release.
+Measurements of 0.6.0-alpha on 2026-12-28, beside PostgreSQL 17 and [pgrust](https://github.com/malisper/pgrust) 0.4-beta. The build measured has the code of the release.
 
 ## Method
 
-- A cloud machine with 8 virtual cores (Xeon, 2.2 GHz), 50 GB of memory and a virtual disk. Clients ran on the same machine. The servers ran one after the other, never at the same time.
-- Both had 4 GB for buffers (`shared_buffers`, `--buffers 524288`) and up to 1,100 connections, everything else at its default. PostgreSQL also had `max_wal_size` at 8 GB. rattleDB keeps [row images](mvcc.md#budget-and-reclamation) as well, in up to an eighth of the machine's memory.
+- A cloud machine with 8 virtual cores, 50 GB of memory and a virtual disk. Clients ran on the same machine. The servers ran one after the other, never at the same time.
+- All had 4 GB for buffers (`shared_buffers`, `--buffers 524288`) and up to 1,100 connections, everything else at its default. PostgreSQL and pgrust also had `max_wal_size` at 8 GB. rattleDB keeps [row images](mvcc.md#budget-and-reclamation) as well, in up to an eighth of the machine's memory.
 - Every commit was synced to disk.
 - `pgbench` ran for 8 seconds per line, on a machine that others share, so differences below about 10 % mean nothing.
 
-## Analytic queries
+To find out where a query spends its time on one machine, run it with `max_parallel_workers_per_gather` at 0 and at 7 and compare the processor time of the server, not only the time until the answer: other work on the machine changes the second much more. The first runs after a load don't count, as they [pack the columns](columns.md#packed-arrays).
 
-Table `f` has 4,000,000 rows, `d` 50,000. Median of five runs in milliseconds, after one that isn't counted. Both servers returned the same results.
+A change to a loop over packed numbers counts only if it gains on the optimised build, which is the one that ships (`o3` in `crates/rattled/BUILD.bazel`): much of what helps without the optimiser gains nothing with it, or costs time. Measure both versions in turn, several times each, on the same data.
 
-| Query | PostgreSQL | rattleDB | Times as fast |
-|---|---:|---:|---:|
-| Count, sum and average of the whole table | 238 | 22 | 10.9 |
-| Count with a filter on two columns | 225 | 21 | 10.5 |
-| Group by a column with 40 values | 416 | 29 | 14.3 |
-| Range of dates, grouped by day | 309 | 36 | 8.6 |
-| Top 10 of 50,000 groups by sum | 1,048 | 58 | 18.0 |
-| Join with a small table, grouped | 806 | 86 | 9.4 |
-| `count(DISTINCT ...)` | 2,547 | 29 | 87.3 |
-| Group by text, top 10 | 367 | 121 | 3.0 |
-| `LIKE '%77%'` | 241 | 38 | 6.3 |
-| `ORDER BY ... LIMIT 20` | 326 | 48 | 6.8 |
-| `row_number()` per customer, first 3 | 5,895 | 1,319 | 4.5 |
-| `date_trunc` and `CASE`, grouped by month | 692 | 87 | 8.0 |
-| Median | 2,809 | 103 | 27.2 |
-| `NOT EXISTS` | 151 | 38 | 4.0 |
-| `IN` list, minimum, maximum and deviation | 215 | 49 | 4.4 |
-| Geometric mean | | | 9.5 |
+## Where rattleDB is slower
 
-These figures need tables that fit into the memory for row images. A database that is larger than that has parts of its images read back from a file: with another 5,000,000 rows in the same cluster, several of these queries took 2 to 10 times as long. `RATTLEDB_SNAPSHOT_BYTES` [sets the limit](operations.md).
+- One client that writes to disk: PostgreSQL does 13 to 32 % more transactions per second. With 16 clients the three are about equal.
+- Tables larger than memory: [reads by key](#larger-than-memory) come in between the other two, and the slowest 1 % of them take longer than with pgrust.
+- Of the analytic queries, pgrust answers a count with two filters faster from its columnar tables.
 
 ## Transactions
 
 `pgbench` at scale 50 (5,000,000 accounts), transactions per second.
 
-| Clients | Workload | PostgreSQL | rattleDB |
-|---:|---|---:|---:|
-| 1 | Read one row | 9,419 | 17,191 |
-| 1 | Read one row, prepared | 16,840 | 14,281 |
-| 1 | Default (TPC-B) | 339 | 279 |
-| 1 | Default (TPC-B), prepared | 362 | 300 |
-| 16 | Read one row | 52,976 | 64,100 |
-| 16 | Read one row, prepared | 99,157 | 66,985 |
-| 16 | Default (TPC-B) | 3,406 | 2,416 |
-| 16 | Default (TPC-B), prepared | 3,567 | 2,326 |
-| 64 | Read one row | 53,755 | 71,334 |
-| 64 | Read one row, prepared | 91,694 | 71,904 |
-| 64 | Default (TPC-B) | 6,059 | 3,262 |
-| 64 | Default (TPC-B), prepared | 7,486 | 3,333 |
-| 256 | Read one row | 40,754 | 66,535 |
-| 256 | Read one row, prepared | 62,970 | 61,341 |
-| 256 | Default (TPC-B) | 5,032 | 2,501 |
-| 256 | Default (TPC-B), prepared | 5,852 | 2,870 |
+| Workload | Clients | PostgreSQL | pgrust | rattleDB |
+|---|---:|---:|---:|---:|
+| Read one row | 1 | 8,584 | 10,876 | 40,686 |
+| Read one row | 16 | 59,829 | 50,159 | 143,671 |
+| Read one row | 64 | 55,674 | 103,681 | 194,313 |
+| Read one row | 256 | 42,296 | 86,189 | 159,086 |
+| Read one row, prepared | 1 | 19,325 | 17,562 | 36,434 |
+| Read one row, prepared | 16 | 92,645 | 56,401 | 190,916 |
+| Read one row, prepared | 64 | 91,156 | 114,639 | 187,191 |
+| Read one row, prepared | 256 | 60,033 | 89,105 | 169,879 |
+| Default (TPC-B) | 1 | 226 | 154 | 200 |
+| Default (TPC-B) | 16 | 2,808 | 2,429 | 2,636 |
+| Default (TPC-B) | 64 | 5,194 | 5,728 | 8,480 |
+| Default (TPC-B) | 256 | 4,726 | 5,513 | 8,275 |
+| Default (TPC-B), prepared | 1 | 256 | 181 | 194 |
+| Default (TPC-B), prepared | 16 | 2,609 | 2,795 | 2,714 |
+| Default (TPC-B), prepared | 64 | 6,067 | 5,768 | 8,578 |
+| Default (TPC-B), prepared | 256 | 5,165 | 6,192 | 8,854 |
+
+With all files in memory (`/dev/shm`), where a sync costs nothing, default (TPC-B), prepared, lowest and highest of three rounds:
+
+| Clients | PostgreSQL | pgrust | rattleDB |
+|---|---:|---:|---:|
+| 1 | 2,562 to 2,799 | 2,639 to 2,786 | 4,124 to 4,313 |
+| 16 | 13,202 to 13,843 | 12,168 to 12,486 | 11,759 to 14,101 |
+| 64 | 11,517 to 12,880 | 11,412 to 12,760 | 11,774 to 12,908 |
+
+How long clients wait: 64 clients, lowest and highest of four rounds in milliseconds.
+
+| 99 of 100 are faster than | PostgreSQL | pgrust | rattleDB |
+|---|---:|---:|---:|
+| Default (TPC-B), as many as possible | 41.1 to 51.8 | 42.6 to 44.8 | 11.8 to 17.7 |
+| Default (TPC-B), 2,000 per second | 13.5 to 24.5 | 12.2 to 13.5 | 7.3 to 10.4 |
+| Read one row, as many as possible | 3.1 to 4.1 | 3.4 to 3.8 | 2.7 to 3.0 |
+
+Of 1,000 reads the slowest took 5.7 to 8.0, 6.2 to 7.0 and 6.5 to 7.9 ms, about the same everywhere.
+
+A `pgbench` transaction cost the server 834, 789 and 480 microseconds of processor time (mean of two runs).
+
+## Analytic queries
+
+Table `f` has 4,000,000 rows, `d` 50,000. Median of five runs in milliseconds, after one that isn't counted. pgrust also ran on tables with its own columnar storage. All servers returned the same results, but for the last digits of the deviation, which change from run to run in PostgreSQL too.
+
+| Query | PostgreSQL | pgrust | pgrust, columnar | rattleDB |
+|---|---:|---:|---:|---:|
+| Count, sum and average of the whole table | 181 | 26.0 | 13.6 | 0.47 |
+| Count with a filter on two columns | 153 | 27.9 | 1.00 | 1.47 |
+| Group by a column with 40 values | 285 | 51.8 | 29.1 | 3.06 |
+| Range of dates, grouped by day | 245 | 28.0 | 16.6 | 4.10 |
+| Top 10 of 50,000 groups by sum | 690 | 154 | 96.2 | 5.74 |
+| Join with a small table, grouped | 758 | 73.7 | 38.8 | 10.5 |
+| `count(DISTINCT ...)` | 1,137 | 55.5 | 37.2 | 2.29 |
+| Group by text, top 10 | 242 | 114 | 5.10 | 0.98 |
+| `LIKE '%77%'` | 129 | 41.0 | 1.12 | 0.43 |
+| `ORDER BY ... LIMIT 20` | 205 | 29.2 | 8.46 | 2.59 |
+| `row_number()` per customer, first 3 | 3,475 | 2,235 | 3,031 | 351 |
+| `date_trunc` and `CASE`, grouped by month | 475 | 135 | 92.9 | 4.85 |
+| Median | 1,853 | 1,085 | 985 | 40.2 |
+| `NOT EXISTS` | 111 | 20.4 | 5.56 | 2.12 |
+| `IN` list, minimum, maximum and deviation | 155 | 20.1 | 6.84 | 2.19 |
+| rattleDB is times as fast, geometric mean | 99.6 | 19.9 | 6.4 |  |
+
+These figures need tables that fit into the memory for row images. `RATTLEDB_SNAPSHOT_BYTES` [sets the limit](operations.md).
 
 ## Connections and loads
 
-| | PostgreSQL | rattleDB |
-|---|---:|---:|
-| New connections per second, 1 client | 284 | 1,556 |
-| New connections per second, 16 clients | 1,038 | 9,836 |
-| `pgbench -i` at scale 50 | 11.2 s | 16.1 s |
-| `COPY` of 5,000,000 rows (490 MB) out | 3.6 s | 1.9 s |
-| `COPY` of the same rows in | 14.0 s | 16.8 s |
+|  | PostgreSQL | pgrust | rattleDB |
+|---|---:|---:|---:|
+| New connections per second, 1 client | 252 | 342 | 1,043 |
+| New connections per second, 16 clients | 1,247 | 2,287 | 11,684 |
+| `pgbench -i` at scale 50 | 9.8 s | 9.3 s | 3.5 s |
+| `COPY` of 5,000,000 rows (489 MB) out | 2.4 s | 1.4 s | 0.9 s |
+| `COPY` of the same rows in, no index | 11.2 s | 10.4 s | 4.6 s |
+| Memory for each idle connection | 1.1 MB | 1.1 MB | too little to measure |
+
+`COPY` into a table with indexes, in seconds:
+
+| COPY of 5,000,000 rows, two runs | PostgreSQL 17 | pgrust | rattleDB |
+|---|---:|---:|---:|
+| Keys in rising order | 13.3 to 16.1 s | 9.4 to 10.6 s | 3.2 to 4.1 s |
+| Keys in random order | 16.2 to 18.5 s | 14.3 to 15.7 s | 6.6 to 8.3 s |
+| Random, two more indexes | 36.8 to 39.1 s | 31.9 to 32.6 s | 12.8 to 13.4 s |
+| The second half, into the filled table with all indexes | 23.2 to 27.9 s | 22.3 to 22.8 s | 11.6 to 18.9 s |
+
+## Indexes and changes to whole tables
+
+`CREATE INDEX` on 5,000,000 rows, median of three runs in milliseconds:
+
+| Index on | PostgreSQL | pgrust | rattleDB |
+|---|---:|---:|---:|
+| int | 1,380 | 1,169 | 483 |
+| bigint | 1,437 | 1,107 | 552 |
+| text | 2,465 | 2,030 | 1,027 |
+| uuid | 1,779 | 1,293 | 808 |
+| lower(text) | 2,709 | 2,058 | 1,343 |
+| unique, int | 1,375 | 1,178 | 511 |
+| primary key | 1,384 | 1,168 | 498 |
+
+Changes to a table of 1,000,000 rows, median of three rounds in seconds:
+
+| | PostgreSQL 17 | pgrust | rattleDB |
+|---|---:|---:|---:|
+| `UPDATE` of every row to a constant | 8.65 | 8.74 | 1.43 |
+| `UPDATE` of every row from another column | 7.38 | 6.42 | 1.06 |
+| `UPDATE` of every row, `lower(name)` | 7.90 | 6.28 | 1.13 |
+| 100 updates of 10,000 rows each | 8.96 | 6.77 | 2.39 |
+| `UPDATE ... FROM` another table | 8.97 | 6.36 | 2.41 |
+| Add a column, `DEFAULT random()` | 1.83 | 1.36 | 0.65 |
+| Add a column, `DEFAULT gen_random_uuid()` | 2.83 | 1.70 | 0.69 |
+| Add a stored generated column | 2.05 | 1.48 | 0.72 |
+| Change `int` to `bigint` | 1.90 | 1.55 | 0.83 |
+| `SET NOT NULL` | 0.11 | 0.09 | 0.03 |
+| `CREATE INDEX` on the filled column | 0.37 | 0.28 | 0.13 |
+
+## Larger than memory
+
+`pgbench` at scale 1000 (100,000,000 accounts) with about 8 GB of free memory and 64 clients, one run. The disk of that machine gives about 1,400 random reads of 8 kB per second, which limits all three:
+
+| | PostgreSQL 17 | pgrust | rattleDB |
+|---|---:|---:|---:|
+| Size on disk | 23,169 MB | 23,170 MB | 14,202 MB |
+| Loading it, with the primary keys | 178 s | 169 s | 127 s |
+| First answer after a start | 381 ms | 707 ms | 418 ms |
+| Reads by key per second | 506 | 569 | 535 |
+| p99 of a read | 228 ms | 186 ms | 215 ms |
+| TPC-B transactions per second | 486 | 476 | 563 |
+| p99 of a transaction | 204 ms | 203 ms | 195 ms |
+| `count(*)` and `sum` over all rows | 44.8 s | 50.2 s | 45.0 s |
+
+## Crashes and standbys
+
+| | PostgreSQL 17 | pgrust | rattleDB |
+|---|---:|---:|---:|
+| Ready again after a crash | 5.2 to 6.7 s | 6.1 to 6.3 s | 2.7 to 2.8 s |
+| A standby catches up (764 MB of log, ours 661) | 4.5 to 4.8 s | 6.0 to 7.1 s | 4.1 to 4.6 s |
+| Transactions/s while a standby follows | 2,825 to 3,101 | 2,927 to 3,336 | 5,534 to 7,228 |
+| The promoted standby takes its first write after | 139 to 235 ms | 146 to 233 ms | 44 to 68 ms |
+
+## Ten minutes of writing
+
+`pgbench` (TPC-B) at scale 50 with 32 clients for 10 minutes, one run:
+
+| | PostgreSQL 17 | pgrust | rattleDB |
+|---|---:|---:|---:|
+| Transactions per second | 3,960 | 3,530 | 4,921 |
+| Slowest and fastest minute | 3,615 to 4,172 | 3,109 to 3,708 | 4,455 to 5,366 |
+| Table of accounts and its index afterwards | 759 MB | 759 MB | 635 MB |
+| Data directory afterwards, with the log | 3.3 GB | 3.1 GB | 1.7 GB |
+
+The log is part of the last line, and its limit was higher for the other two (`max_wal_size` at 8 GB).
 
 ## The queries
 

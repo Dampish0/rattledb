@@ -60,7 +60,7 @@ the first (see [databases](databases.md)).
 
 ## Take a base backup
 
-For the [native backup](replication.md) use an empty destination.
+For the [native backup](replication-protocol.md#online-backup-format) use an empty destination.
 
 ```sh
 "$bin" basebackup --from 127.0.0.1:21561 --data seed

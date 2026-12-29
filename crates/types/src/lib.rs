@@ -14,6 +14,7 @@ pub mod char_type;
 pub mod geometry;
 pub mod arrays;
 pub use builtins::uuid::Uuid;
+pub use builtins::geo::Geo;
 pub use builtins::bits::{Bits, fit as fit_bits, MAX_BITS};
 pub use builtins::hstore::Hstore;
 pub use ltree::{lca as ltree_lca, Lquery, Ltree, Ltxtquery};
@@ -27,7 +28,7 @@ pub use datetime::{Kind as TimeKind, Temporal, Session as Clock, Style, Dates, O
 pub use datetime::{interval_fields, temporal_modify, from_unix_micros, INTERVAL_ALL_FIELDS, INTERVAL_ANY_PRECISION};
 pub use json::{Json, Jsonb, JsonPath};
 pub use sqlbase::{codes, invalid_utf8, utf8, SqlError, format_float8};
-pub use payload::{receive, send, record, labelled_xml};
+pub use payload::{receive, stored, send, record, labelled_xml};
 pub use arrays::hstore_from_array;
 
 pub use ops::{timetz_key, round_half_even, arithmetic, cast, cast_in, type_of, compare, negate, ArithmeticOp};
@@ -549,7 +550,9 @@ pub enum Value {
     /// Block and 1-based line pointer.
     Tid(u32,u16),
     Range(Type, Box<spans::Span>),
-    Array(Type, Box<Array<Value>>),
+    /// Shared, so that a variable, an argument or a row passes a large array on
+    /// without copying it.
+    Array(Type, std::sync::Arc<Array<Value>>),
     /// Executor-only anonymous record for recursive SEARCH and CYCLE.
     /// Keep the typed fields until output so sorting respects field types.
     SearchRecord(Vec<Value>),
@@ -613,13 +616,30 @@ pub fn bpchar(s: &str, n: usize, explicit: bool) -> Result<Value, SqlError> {
     if n > 10485760 {
         return Err(SqlError::new(codes::INVALID_PARAMETER_VALUE, String::from("length for type char cannot exceed 10485760")));
     }
+    // Most texts have one byte for each character, and fit.
+    if s.len() <= n && s.is_ascii() {
+        let mut out = String::with_capacity(n);
+        out.push_str(s);
+        pad(&mut out, n.saturating_sub(s.len()));
+        return Ok(Value::Bpchar(out));
+    }
     let mut chars = s.chars();
     let mut out: String = chars.by_ref().take(n).collect();
     if !explicit && chars.any(|c| c != ' ') {
         return Err(SqlError::new(codes::STRING_DATA_RIGHT_TRUNCATION, format!("value too long for type character({})", n)));
     }
-    for _ in out.chars().count()..n { out.push(' '); }
+    let has = out.chars().count();
+    pad(&mut out, n.saturating_sub(has));
     Ok(Value::Bpchar(out))
+}
+
+/// Adds so many spaces.
+fn pad(out: &mut String, mut n: usize) {
+    const SPACES: &str = "                                                                ";
+    while let Some(some) = SPACES.get(..n.min(SPACES.len())).filter(|some| !some.is_empty()) {
+        out.push_str(some);
+        n = n.saturating_sub(some.len());
+    }
 }
 
 /// Input adapter for callers constructing a version-one row fixture.

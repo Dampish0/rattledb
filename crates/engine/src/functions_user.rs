@@ -27,11 +27,13 @@ pub(super) struct CallStack {
     /// Where the session's thread began to use the engine.
     floor: Option<usize>,
     budget: usize,
+    /// What the running PL/pgSQL code says about names that clash.
+    clash: plpgsql::Clash,
 }
 
 impl Default for CallStack {
     fn default() -> Self {
-        Self { base: None, floor: None, budget: 1024 * 1024 }
+        Self { base: None, floor: None, budget: 1024 * 1024, clash: plpgsql::Clash::Unsaid }
     }
 }
 
@@ -57,6 +59,14 @@ impl CallStack {
             Some(floor) => self.within(floor, std::ptr::from_ref(&marker).addr()),
             None => Ok(()),
         }
+    }
+
+    /// Fail if there aren't `more` bytes left of the stack, beside what the
+    /// end of a transaction takes.
+    pub(super) fn room(&self, more: usize) -> Result<(),SqlError> {
+        let marker = 0u8;
+        let Some(from) = self.floor.or(self.base) else { return Ok(()); };
+        self.within(from, std::ptr::from_ref(&marker).addr().saturating_sub(more))
     }
 
     fn within(&self, from: usize, here: usize) -> Result<(),SqlError> {
@@ -518,34 +528,19 @@ impl Engine {
         let mut noted = None;
         for arg in &mut f.args {
             if arg.default.is_empty() { defaults.push(None); continue; }
-            let ((_,ids),found)=self.noting(true,||self.argument_default(&arg.default,None))?;
+            let ((_,ids),mut found)=self.noting(true,||self.argument_default(&arg.default,None))?;
+            // A plain string is converted by the call, but names its configuration now.
+            if arg.ty==Type::Regconfig { found.keep_configuration(self,&arg.default,"SELECT (".len())?; }
             arg.bindings=ids;
             defaults.push(Some(found));
         }
         if f.sql_body {
             // SQL-standard RETURN / BEGIN ATOMIC bodies are parsed at
             // definition. Quoted SQL and PL/pgSQL retain runtime lookup.
-            let mut db=self.schema().0;
-            db.stack=self.stack;
-            db.settings=self.settings.clone();
-            db.sql_arguments=true;
-            let vars=self.argument_vars(&f);
-            db.parameters(&vars);
-            db.literals.replace(Some(literals::Literals::default()));
-            let mut bindings=Vec::new();
-            for mut stmt in sql::parse_stored(&f.body).map_err(|e| routine_check::in_body(e,&f,original))? {
-                let saved=db.begin_bindings(None,true)?;
-                db.routine_inputs(&mut stmt,&f.known).map_err(|e| routine_check::in_body(e,&f,original))?;
-                last=Some(routine_check::final_of(&stmt,db.analyze(&stmt).map_err(|e| routine_check::in_body(e,&f,original))?));
-                // modify() binds the joined sources for its physical scan.
-                let from=match &stmt { Statement::Update(s)=>Some(&s.from),Statement::Delete(s)=>Some(&s.from),_=>None };
-                if let Some(from)=from { join::bind_from(&db,&Scope::default(),from,None).map_err(|e| routine_check::in_body(e,&f,original))?; }
-                if let Statement::Merge(s)=&stmt { join::bind_from(&db,&Scope::default(),&s.from,None).map_err(|e| routine_check::in_body(e,&f,original))?; }
-                let ids=db.end_bindings(saved,Ok(()))?.1;
-                bindings.push(ids);
-            }
+            let (bindings,result,found)=self.bind_standard_body(&f,None,&|e| routine_check::in_body(e,&f,original))?;
             f.body_bindings=bindings;
-            noted=db.literals.take();
+            last=result;
+            noted=found;
         }
         let stored = pin_operators(&mut f,stored,&defaults,noted)?;
         let tag = if f.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" };
@@ -1096,14 +1091,7 @@ impl Engine {
             (index, _) => index,
         };
         if let Some(i) = index {
-            if table.is_none() {
-                if let Some(s) = scope {
-                    if s.find(None,name,pos)?.is_some() {
-                        if self.sql_arguments { return Ok(None); }
-                        return Err(SqlError::at("42702", format!("column reference \"{}\" is ambiguous", name), pos));
-                    }
-                }
-            }
+            if self.column_first(scope,table,name,pos)? { return Ok(None); }
             let oid = self.params.as_ref().and_then(|p| p.oid(i)).unwrap_or(0);
             return self.parameter(i.saturating_add(1),pos).map(|b| Some(builtin_domains::shown_as(b,oid)));
         }
@@ -1111,10 +1099,12 @@ impl Engine {
         // that name has it.
         if let Some(t) = table {
             if let Some(i) = self.locals.names.iter().rposition(|s| s == t) {
-                if self.parameter(i.saturating_add(1),pos)?.ty == Type::Named(2249)
+                let prefix = format!("{}.",t);
+                let fields = self.locals.names.iter().any(|s| s.starts_with(&prefix));
+                // NEW, OLD and variables of a table's row type have their fields' names here, too.
+                if (fields || self.parameter(i.saturating_add(1),pos)?.ty == Type::Named(2249))
                     && scope.map_or(Ok(None),|s| s.entry(None,t,pos))?.is_none() {
-                    let prefix = format!("{}.",t);
-                    return Err(if self.locals.names.iter().any(|s| s.starts_with(&prefix)) {
+                    return Err(if fields {
                         SqlError::at("42703",format!("record \"{}\" has no field \"{}\"",t,name),pos)
                     } else {
                         SqlError::new("55000",format!("record \"{}\" is not assigned yet",t))
@@ -1124,6 +1114,31 @@ impl Engine {
             }
         }
         Ok(None)
+    }
+
+    /// Whether the name of a variable means a column of that name instead.
+    fn column_first(&self, scope: Option<&Scope>, table: Option<&str>, name: &str, pos: usize) -> Result<bool, SqlError> {
+        let Some(s) = scope else { return Ok(false); };
+        let rule = if self.sql_arguments { plpgsql::Clash::Column } else { self.stack.clash };
+        if rule == plpgsql::Clash::Variable { return Ok(false); }
+        if let Some(t) = table {
+            if name == sql::WHOLE_ROW || s.entry(None,t,pos)?.is_none() { return Ok(false); }
+        }
+        if s.find(table,name,pos)?.is_none() { return Ok(false); }
+        let rule = match rule {
+            plpgsql::Clash::Unsaid => self.settings.current("plpgsql.variable_conflict")?,
+            plpgsql::Clash::Column => return Ok(true),
+            _ => None,
+        };
+        match rule.as_deref() {
+            Some("use_variable") => Ok(false),
+            Some("use_column") => Ok(true),
+            _ => {
+                let whole = table.map_or_else(|| name.to_string(), |t| format!("{}.{}",t,name));
+                Err(SqlError::at("42702", format!("column reference \"{}\" is ambiguous", whole), pos)
+                    .with_detail("It could refer to either a PL/pgSQL variable or a table column.".to_string()))
+            }
+        }
     }
 
     pub(super) fn procedure(&self, e: &sql::Expr) -> Result<Bound, SqlError> {
@@ -1200,7 +1215,7 @@ impl Engine {
 
     pub(super) fn returns_set(&self, b: &Bound) -> bool {
         if let Kind::User(id,_) = b.kind {
-            return self.objects.functions.get(&id).map_or(false, |f| f.set && f.outputs.len() == 1);
+            return self.objects.functions.get(&id).map_or(false, |f| f.set);
         }
         false
     }
@@ -1243,7 +1258,12 @@ impl Engine {
         self.require(id,if f.procedure {"procedure"} else {"function"},&f.name,"execute")?;
         if f.trigger || f.event { return Err(SqlError::new("0A000","trigger functions can only be called as triggers".to_string())); }
         let mut vals = Vec::new();
-        for arg in args { vals.push(eval(exec,arg,row,aggs)?); }
+        let mut held = crate::memory::Arguments::new(&exec.engine.memory);
+        for arg in args {
+            let v = eval(exec,arg,row,aggs)?;
+            held.hold(&v)?;
+            vals.push(v);
+        }
         let types = if polymorphic::is(f) { args.iter().map(|a| a.ty).collect() } else { Vec::new() };
         Ok((id, vals, types, f.outputs.len()))
     }
@@ -1497,6 +1517,39 @@ impl Engine {
 
     /// Defaults are caller-evaluated expressions, distinct from routine
     /// bodies. A shadowing helper must not change an omitted argument.
+    /// What the statements of an SQL-standard body bind to, what the last one
+    /// gives and what they note. `known` are the bindings of a stored body.
+    fn bind_standard_body(&self,f:&Routine,known:Option<&[Vec<u32>]>,place:&dyn Fn(SqlError) -> SqlError)
+        -> Result<(Vec<Vec<u32>>,Option<routine_check::Final>,Option<literals::Literals>),SqlError> {
+        let mut db=self.schema().0;
+        db.stack=self.stack;
+        db.settings=self.settings.clone();
+        db.sql_arguments=true;
+        let vars=self.argument_vars(f);
+        db.parameters(&vars);
+        db.literals.replace(Some(literals::Literals::default()));
+        let mut last=None;
+        let mut bindings=Vec::new();
+        for (i,mut stmt) in sql::parse_stored(&f.body).map_err(place)?.into_iter().enumerate() {
+            let saved=db.begin_bindings(known.and_then(|k| k.get(i)).map(Vec::as_slice),true)?;
+            db.routine_inputs(&mut stmt,&f.known).map_err(place)?;
+            last=Some(routine_check::final_of(&stmt,db.analyze(&stmt).map_err(place)?));
+            // modify() binds the joined sources for its physical scan.
+            let from=match &stmt { Statement::Update(s)=>Some(&s.from),Statement::Delete(s)=>Some(&s.from),_=>None };
+            if let Some(from)=from { join::bind_from(&db,&Scope::default(),from,None).map_err(place)?; }
+            if let Statement::Merge(s)=&stmt { join::bind_from(&db,&Scope::default(),&s.from,None).map_err(place)?; }
+            let ids=db.end_bindings(saved,Ok(()))?.1;
+            bindings.push(ids);
+        }
+        let found=db.literals.take();
+        Ok((bindings,last,found))
+    }
+
+    /// What a stored SQL-standard body notes, or nothing if it doesn't bind now.
+    pub(super) fn body_facts(&self,f:&Routine) -> Option<literals::Literals> {
+        self.bind_standard_body(f,Some(&f.body_bindings),&|e| e).ok().and_then(|b| b.2)
+    }
+
     pub(super) fn argument_default(&self,text:&str,ids:Option<&[u32]>) -> Result<(Bound,Vec<u32>),SqlError> {
         self.stored(ids,|| {
             let Some(Statement::Select(s))=sql::parse_stored(&format!("SELECT ({})",text))?.pop() else { return Err(invalid()); };
@@ -1763,7 +1816,7 @@ pub(super) struct Runtime {
     /// Counts the changes of definitions, whichever frame makes them.
     edits: Arc<AtomicUsize>,
     changed: Arc<std::sync::atomic::AtomicBool>,
-    notices: Arc<Mutex<Vec<Notice>>>,
+    notices: Arc<crate::seldom::Seldom<Vec<Notice>>>,
 }
 
 impl Runtime {
@@ -1776,6 +1829,7 @@ impl Runtime {
 
     pub fn changed(&self) -> bool { self.changed.swap(false, Order::Relaxed) }
     pub fn take_notices(&self) -> Vec<Notice> {
+        if self.notices.unused() { return Vec::new(); }
         std::mem::take(&mut *self.notices.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
@@ -1909,7 +1963,10 @@ impl Engine {
 
     fn spi_result(&mut self, result: QueryResult) -> Result<Rows, SqlError> {
         let mut r = Rows::default();
-        for c in result.columns.unwrap_or_default() { r.columns.push((c.name,parameter_type(c.type_oid)?)); }
+        for c in result.columns.unwrap_or_default() {
+            let ty = match self.user_parameter(c.type_oid) { Some((ty,_)) => ty, None => parameter_type(c.type_oid)? };
+            r.columns.push((c.name,ty));
+        }
         r.rows = result.typed_rows;
         // Utility commands such as SHOW only populate text rows.
         if r.rows.is_empty() {
@@ -1965,7 +2022,7 @@ impl Engine {
     fn text_key(&self, text: &str, shape: Vec<(String,u32)>) -> PlanKey {
         // Only a name with a dot may use the labels.
         let labels = if text.contains('.') { format!("{:?}",self.locals.labels) } else { String::new() };
-        self.plan_key(&format!("{}\0{}",labels,text),shape)
+        self.plan_key(&format!("{}\0{:?}\0{}",labels,self.stack.clash,text),shape)
     }
 
     fn kept_plan(&self, key: &PlanKey) -> Option<Arc<Prepared>> {
@@ -1988,6 +2045,7 @@ impl Engine {
         let cached = if dynamic { None } else { self.kept_plan(&key) };
         let plan = if let Some(p) = cached { self.keep_query(text,vars,&p); p } else {
             let mut last = Rows::default();
+            self.memory.add(crate::memory::statement_bytes(text))?;
             let mut statements = sql::parse_in(text,Some(&self.settings.database))?.into_iter().peekable();
             while let Some(stmt) = statements.next() {
                 if dynamic && procedures::control(&stmt).is_some() {
@@ -2073,6 +2131,9 @@ impl Spi for Engine {
 
     fn portal(&mut self) { self.temporary.cursors.count_unnamed(); }
 
+    fn clash(&mut self, rule: plpgsql::Clash) -> plpgsql::Clash { std::mem::replace(&mut self.stack.clash,rule) }
+    fn asserts(&self) -> bool { !matches!(self.settings.current("plpgsql.check_asserts"),Ok(Some(v)) if v == "off") }
+
     type Mark = (store::Mark, Settings, constraints::Moment, (u64, signals::Mark, u64), usize);
     fn query(&mut self, text: &str, vars: &[Var], dynamic: bool) -> Result<Rows, SqlError> {
         let saved = self.params.take();
@@ -2100,6 +2161,15 @@ impl Spi for Engine {
             }
         };
         let result = result.and_then(|v| self.refresh().map(|_| v));
+        if result.is_ok() { self.settings.settle(); } else { self.settings.discard_live(); }
+        result
+    }
+
+    fn append(&mut self, text: &str, vars: &mut [Var], at: usize) -> Result<bool, SqlError> {
+        let result = match self.append_known(text,vars,at) {
+            Ok((done,true)) => return Ok(done),
+            result => result.and_then(|(done,_)| self.refresh().map(|_| done)),
+        };
         if result.is_ok() { self.settings.settle(); } else { self.settings.discard_live(); }
         result
     }
@@ -2184,8 +2254,13 @@ impl Spi for Engine {
         self.temporary.signals.rewind((mark.3).1);
         self.reload_transaction()
     }
-    fn check(&self) -> Result<(), SqlError> { self.check_cancel() }
+    fn check(&self) -> Result<(), SqlError> {
+        self.check_cancel()?;
+        // The notices so far may be too much.
+        self.memory.add(0)
+    }
     fn notice(&mut self, severity: &'static str, error: SqlError) {
+        self.memory.owe(std::mem::size_of::<Notice>().saturating_add(error.message.len()).saturating_add(128));
         self.runtime.notices.lock().unwrap_or_else(|e| e.into_inner()).push(Notice { severity,error });
     }
 }

@@ -16,7 +16,13 @@ pub trait Turn {
     /// holds a new one, and the definitions, settings and session state that
     /// go with it. After an error it may have none.
     fn turn(&mut self, db: &mut Engine, commit: bool, chain: bool) -> Result<(), SqlError>;
+    /// How many procedures pass the turn on before it gets to the server.
+    fn depth(&self) -> usize { 0 }
 }
+
+/// What one procedure needs of the stack to pass a turn on: 13 kB, and some
+/// more for other builds.
+const PASSING: usize = 32 * 1024;
 
 /// How often the running code is inside of something that must not see its
 /// transaction end.
@@ -65,6 +71,8 @@ impl Turn for Frame<'_> {
         *db = next;
         Ok(())
     }
+
+    fn depth(&self) -> usize { self.turn.depth().saturating_add(1) }
 }
 
 /// End the transaction of `db`, keeping what belongs to the running code.
@@ -296,6 +304,8 @@ impl Spi for Session<'_> {
         if self.guard.loops > 0 {
             return refused("55000", "cannot perform transaction commands inside a cursor loop that is not read-only");
         }
+        // Each of the calls above takes part, which needs its own stack.
+        self.db.stack.room(turn.depth().saturating_mul(PASSING))?;
         turn_over(self.db, &mut **turn, commit, chain)
     }
 
@@ -322,9 +332,12 @@ impl Spi for Session<'_> {
     fn release(&mut self, bytes: usize) { Spi::release(self.db, bytes) }
     fn pin(&mut self, name: &str, on: bool) { self.db.pin_cursor(name, on); }
     fn portal(&mut self) { Spi::portal(self.db); }
+    fn clash(&mut self, rule: plpgsql::Clash) -> plpgsql::Clash { Spi::clash(self.db, rule) }
+    fn asserts(&self) -> bool { Spi::asserts(self.db) }
 
     fn query(&mut self, text: &str, vars: &[Var], dynamic: bool) -> Result<Rows, SqlError> { Spi::query(self.db, text, vars, dynamic) }
     fn value(&mut self, text: &str, vars: &[Var]) -> Result<(Type, Value), SqlError> { Spi::value(self.db, text, vars) }
+    fn append(&mut self, text: &str, vars: &mut [Var], at: usize) -> Result<bool, SqlError> { Spi::append(self.db, text, vars, at) }
     fn place(&mut self, base: &str, path: &str, value: &str, vars: &[Var]) -> Result<Rows, SqlError> {
         Spi::place(self.db, base, path, value, vars)
     }

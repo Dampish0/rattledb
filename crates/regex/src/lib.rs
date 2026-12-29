@@ -80,7 +80,7 @@ impl Regex {
         let mut input = Input { text: chars, tests: &self.tree.tests, flags: self.tree.flags,
             looks: Vec::new(), work };
         input.assertions(&self.looks)?;
-        Ok(Matcher { regex: self, input })
+        Ok(Matcher { regex: self, input, room: usize::MAX, full: None })
     }
 }
 
@@ -120,9 +120,28 @@ impl Cache {
 pub struct Matcher<'a, F: FnMut() -> bool> {
     regex: &'a Regex,
     input: Input<'a, F>,
+    /// How many bytes the parts of a list of results may still take, and the
+    /// error for more.
+    room: usize,
+    full: Option<SqlError>,
 }
 
 impl<'a, F: FnMut() -> bool> Matcher<'a, F> {
+    /// Lets the lists of matches and fields take `room` bytes and no more.
+    pub fn limit(&mut self, room: usize, full: SqlError) {
+        self.room = room;
+        self.full = Some(full);
+    }
+
+    /// Counts `parts` texts of a list that have `bytes` bytes together.
+    fn take(&mut self, parts: usize, bytes: usize) -> Result<()> {
+        let more = parts.saturating_add(1).saturating_mul(64).saturating_add(bytes);
+        match (self.room.checked_sub(more), &self.full) {
+            (None, Some(e)) => Err(e.clone()),
+            (left, _) => { self.room = left.unwrap_or(0); Ok(()) }
+        }
+    }
+
     /// Find a match at or after a zero-based character offset, including all captures.
     pub fn search(&mut self, from: usize) -> Result<Option<Captures>> {
         self.find(from, true)

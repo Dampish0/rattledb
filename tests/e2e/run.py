@@ -417,7 +417,7 @@ def main():
     ap.add_argument("--server", required=True, metavar="HOST:PORT")
     ap.add_argument("--user", default="rattledb")
     ap.add_argument("--database", default="rattledb")
-    ap.add_argument("--timeout", type=float, default=10.0, help="seconds per socket read")
+    ap.add_argument("--timeout", type=float, default=30.0, help="seconds per socket read")
     ap.add_argument("--target", choices=["auto", "postgres", "rattledb"], default="auto",
                     help="what the server is (auto: from version())")
     ap.add_argument("--loose", action="store_true",

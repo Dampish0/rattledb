@@ -141,7 +141,8 @@ impl Engine {
             }
             if visible {
                 fields.push(("client_addr",types::Inet::parse(types::NetKind::Inet,&r.addr).map(Value::Inet).unwrap_or(N)));
-                fields.push(("client_port",I(i32::from(r.port))));
+                fields.push(// -1 is the Unix socket.
+                ("client_port",I(if r.addr.is_empty() { -1 } else { i32::from(r.port) })));
                 fields.push(("backend_start",stamp(r.start)));
             }
             if name == "pg_stat_replication" {
@@ -189,8 +190,6 @@ impl Engine {
     /// `pg_statistic` and `pg_stats` rows from the durable ANALYZE records.
     pub(crate) fn statistic_rows(&self,rows: &mut Rows) -> Result<(),SqlError> {
         let stats = rows.table.name == "pg_stats";
-        // The values are samples of other users' data: only superusers read the catalog itself.
-        if !stats && !self.superuser() { return Err(roles::denied("permission denied for table pg_statistic".to_string())); }
         let all: Vec<(&(u32,String,bool),&std::sync::Arc<statistics::ColumnStat>)> = self.objects.statistics.columns.iter()
             .chain(self.temporary.stats.columns.iter()).collect();
         for ((relid,column,inherited),s) in all {

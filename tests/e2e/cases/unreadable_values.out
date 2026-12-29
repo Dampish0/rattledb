@@ -1,0 +1,296 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create function uv_void() returns void language sql as $$ $$;
+--
+tag: CREATE FUNCTION
+
+=== #2 (line 3)
+create function uv_record() returns record language sql as $$ select 1, 'x'::text $$;
+--
+tag: CREATE FUNCTION
+
+=== #3 (line 4)
+create table uv1 as select row(1, 2) as r;
+--
+ERROR 42P16 column "r" has pseudo-type record
+
+=== #4 (line 5)
+create table uv1 (z) as select row(1, 2) as r;
+--
+ERROR 42P16 column "z" has pseudo-type record
+
+=== #5 (line 6)
+create table uv1 as select array[row(1, 2)] as r;
+--
+ERROR 42P16 column "r" has pseudo-type record[]
+
+=== #6 (line 7)
+create table uv1 as select array_agg(row(1, 2)) as q;
+--
+ERROR 42P16 column "q" has pseudo-type record[]
+
+=== #7 (line 8)
+create table uv1 as select uv_record() as f;
+--
+ERROR 42P16 column "f" has pseudo-type record
+
+=== #8 (line 9)
+create table uv1 as select x from (select 1 a, 2 b) x;
+--
+ERROR 42P16 column "x" has pseudo-type record
+
+=== #9 (line 10)
+create table uv1 as values (row(1, 2));
+--
+ERROR 42P16 column "column1" has pseudo-type record
+
+=== #10 (line 11)
+create table uv1 as select row(1, 2) as r with no data;
+--
+ERROR 42P16 column "r" has pseudo-type record
+
+=== #11 (line 12)
+create temp table uv1 as select row(1, 2) as r;
+--
+ERROR 42P16 column "r" has pseudo-type record
+
+=== #12 (line 13)
+select row(1, 2) as r into uv1;
+--
+ERROR 42P16 column "r" has pseudo-type record
+
+=== #13 (line 14)
+create view uv2 as select row(1, 2) as r;
+--
+ERROR 42P16 column "r" has pseudo-type record
+
+=== #14 (line 15)
+create view uv2 (z) as select r from (select row(1, 2) as r) s;
+--
+ERROR 42P16 column "z" has pseudo-type record
+
+=== #15 (line 16)
+create materialized view uv3 as select row(1, 2) as r;
+--
+ERROR 42P16 column "r" has pseudo-type record
+
+=== #16 (line 17)
+create table uv1 as select uv_void() as v;
+--
+ERROR 42P16 column "v" has pseudo-type void
+
+=== #17 (line 18)
+create view uv2 as select uv_void() as v;
+--
+ERROR 42P16 column "v" has pseudo-type void
+
+=== #18 (line 19)
+create table uv1 as select most_common_vals from pg_stats;
+--
+ERROR 42P16 column "most_common_vals" has pseudo-type anyarray
+
+=== #19 (line 20)
+select count(*) from pg_class where relname in ('uv1', 'uv2', 'uv3');
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #20 (line 21)
+create type uv_pair as (a int, b text);
+--
+tag: CREATE TYPE
+
+=== #21 (line 22)
+create table uv4 as select (1, 'x')::uv_pair as p, array[(2, 'y')::uv_pair] as ps;
+--
+tag: SELECT 1
+
+=== #22 (line 23)
+create table uv5 as select u from uv4 u;
+--
+tag: SELECT 1
+
+=== #23 (line 24)
+select p::text, ps::text from uv4;
+--
+columns: p (text 25) | ps (text 25)
+row: "(1,x)" | "{\"(2,y)\"}"
+tag: SELECT 1
+
+=== #24 (line 25)
+select u::text from uv5;
+--
+columns: u (text 25)
+row: "(\"(1,x)\",\"{\"\"(2,y)\"\"}\")"
+tag: SELECT 1
+
+=== #25 (line 27)
+create table uv6 as select circle(point(0, 0), -5) as c, array[circle(point(1, 1), -1)] as cs;
+--
+tag: SELECT 1
+
+=== #26 (line 28)
+select * from uv6;
+--
+columns: c (? 718) | cs (? 719)
+row: <(0,0),-5> | "{\"<(1,1),-1>\"}"
+tag: SELECT 1
+
+=== #27 (line 29)
+update uv6 set c = circle(point(1, 2), -3) returning c;
+--
+columns: c (? 718)
+row: <(1,2),-3>
+tag: UPDATE 1
+
+=== #28 (line 30)
+analyze uv6;
+--
+tag: ANALYZE
+
+=== #29 (line 32)
+select length(array_to_tsvector(array[repeat('x', 2046)]));
+--
+columns: length (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #30 (line 33)
+select array_to_tsvector(array[repeat('x', 2047)]);
+--
+ERROR 54000 word is too long (2047 bytes, max 2046 bytes)
+
+=== #31 (line 34)
+select length(repeat('x', 2046)::tsvector);
+--
+columns: length (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #32 (line 35)
+select repeat('x', 2047)::tsvector;
+--
+ERROR 54000 word is too long (2047 bytes, max 2046 bytes)
+
+=== #33 (line 36)
+select numnode(repeat('x', 2046)::tsquery);
+--
+columns: numnode (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #34 (line 37)
+select length(to_tsvector('simple', repeat('x', 2046))), length(to_tsvector('simple', repeat('x', 2047)));
+--
+notice: NOTICE 54000 word is too long to be indexed
+columns: length (int4 23) | length (int4 23)
+row: 1 | 0
+tag: SELECT 1
+
+=== #35 (line 38)
+create table uv7 as select array_to_tsvector(array_agg('w' || g)) as v from generate_series(1, 140000) g;
+--
+tag: SELECT 1
+
+=== #36 (line 39)
+select length(v), v @@ 'w139999' as found from uv7;
+--
+columns: length (int4 23) | found (bool 16)
+row: 140000 | t
+tag: SELECT 1
+
+=== #37 (line 40)
+update uv7 set v = v || array_to_tsvector(array['y', 'z']);
+--
+tag: UPDATE 1
+
+=== #38 (line 41)
+select length(v), v @@ 'y & w1' as found from uv7;
+--
+columns: length (int4 23) | found (bool 16)
+row: 140002 | t
+tag: SELECT 1
+
+=== #39 (line 42)
+select array_to_tsvector(array_agg('w' || g)) || array_to_tsvector(array_agg('y' || g)) from generate_series(1, 95000) g;
+--
+ERROR 54000 string is too long for tsvector (1117788 bytes, max 1048575 bytes)
+
+=== #40 (line 43)
+select length((select string_agg('w' || g || repeat('x', 20), ' ') from generate_series(1, 100000) g)::tsvector);
+--
+ERROR 54000 string is too long for tsvector (1048576 bytes, max 1048575 bytes)
+
+=== #41 (line 45)
+do $$ declare q tsquery := 'a'; begin for i in 1..17 loop q := q && q; end loop; raise notice '% % %', numnode(q), q @@ 'a'::tsvector, q @@ 'x'::tsvector; end $$;
+--
+notice: NOTICE 00000 262143 t f
+tag: DO
+
+=== #42 (line 46)
+select numnode(plainto_tsquery('simple', repeat('x ', 40000) || 'x'));
+--
+columns: numnode (int4 23)
+row: 80001
+tag: SELECT 1
+
+=== #43 (line 48)
+create table uv9 as select ('[' || repeat('(1,2),', 30000) || '(3,4)]')::path as p, array_to_tsvector(array(select 'w' || g || ':' || i from generate_series(1, 90000 / (1 + (i % 2) * 1000)) g)) as v, array[repeat('a' || i % 2, 20000), repeat('b', 20000)] as t, i % 2 as n from generate_series(1, 6) i;
+--
+tag: SELECT 6
+
+=== #44 (line 49)
+analyze uv9;
+--
+tag: ANALYZE
+
+=== #45 (line 50)
+select attname, null_frac, n_distinct, most_common_vals from pg_stats where tablename = 'uv9' and attname in ('p', 'n') order by 1;
+--
+columns: attname (name 19) | null_frac (float4 700) | n_distinct (float4 700) | most_common_vals (? 2277)
+row: n | 0 | -0.33333334 | {0,1}
+row: p | 0 | 0 | NULL
+tag: SELECT 2
+
+=== #46 (line 51)
+create table uv10 as select point(1, 1) as a, box(point(1, 1), point(2, 2)) as b, circle(point(1, 1), 1) as c, lseg(point(1, 1), point(2, 1)) as d, line '{1,2,3}' as e, polygon '((1,1),(2,2))' as f, path '((1,1),(2,2))' as g, json '1' as h, tsquery 'a' as k from generate_series(1, 4) i;
+--
+tag: SELECT 4
+
+=== #47 (line 52)
+analyze uv10;
+--
+tag: ANALYZE
+
+=== #48 (line 53)
+select attname, null_frac, avg_width, n_distinct, most_common_vals, histogram_bounds is null as h from pg_stats where tablename = 'uv10' order by 1;
+--
+columns: attname (name 19) | null_frac (float4 700) | avg_width (int4 23) | n_distinct (float4 700) | most_common_vals (? 2277) | h (bool 16)
+row: a | 0 | 16 | 0 | NULL | t
+row: b | 0 | 32 | 0 | NULL | t
+row: c | 0 | 24 | 0 | NULL | t
+row: d | 0 | 32 | 0 | NULL | t
+row: e | 0 | 24 | 0 | NULL | t
+row: f | 0 | 69 | 0 | NULL | t
+row: g | 0 | 45 | 0 | NULL | t
+row: h | 0 | 2 | 0 | NULL | t
+row: k | 0 | 22 | -0.25 | {'a'} | t
+tag: SELECT 9
+
+=== #49 (line 54)
+drop table uv4, uv5, uv6, uv7, uv9, uv10;
+--
+tag: DROP TABLE
+
+=== #50 (line 55)
+drop function uv_void(), uv_record();
+--
+tag: DROP FUNCTION
+
+=== #51 (line 56)
+drop type uv_pair;
+--
+tag: DROP TYPE

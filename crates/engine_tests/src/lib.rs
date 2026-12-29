@@ -20,7 +20,13 @@ mod sequences;
 #[cfg(test)]
 mod snapshot;
 #[cfg(test)]
+mod sought;
+#[cfg(test)]
+mod steps;
+#[cfg(test)]
 mod sql_text;
+#[cfg(test)]
+mod strips;
 #[cfg(test)]
 mod upgrade;
 #[cfg(test)]

@@ -60,14 +60,20 @@ impl Engine {
     }
 
     fn settle_rest(&mut self, rest: Rest) -> Result<(),SqlError> {
-        let mut captured: BTreeMap<u32,transition::Captured> = BTreeMap::new();
-        let (mut edits,mut calls) = (Vec::new(),Vec::new());
-        for (group,mut r) in rest.rows.into_iter().enumerate() {
+        for r in &rest.rows {
             for t in r.tables.iter().filter_map(|&oid| self.tables.of(oid)) {
                 for x in &t.indexes {
                     if let Some(mode) = x.extra.options.mode { self.timing.mark(x.oid,mode); }
                 }
             }
+        }
+        // Most statements leave no foreign key to check and nothing to fire.
+        if rest.rows.iter().all(|r| r.edits.is_empty() && r.calls.is_empty()) && rest.closing.iter().all(|c| c.triggers.is_empty()) {
+            return self.recheck(false);
+        }
+        let mut captured: BTreeMap<u32,transition::Captured> = BTreeMap::new();
+        let (mut edits,mut calls) = (Vec::new(),Vec::new());
+        for (group,mut r) in rest.rows.into_iter().enumerate() {
             captured.entry(r.named).or_default().append(&mut r.captured);
             edits.append(&mut r.edits);
             let named = r.named;

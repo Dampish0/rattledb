@@ -453,6 +453,47 @@ def runs(s):
                     assert rows(b, f"select count(*) from many where v = {v}") == whole
 
 
+def large_objects(s):
+    """New bytes in place are prepared as other rows are. What makes, extends
+    or removes an object is refused, and the server goes on."""
+    one = "select convert_from(lo_get(7001), 'UTF8')"
+    with s.connect() as c:
+        run(c, "create table lo_rows (id int primary key, n int)")
+        run(c, "insert into lo_rows values (1, 0)")
+        run(c, "select lo_from_bytea(7001, 'one')")
+        for write in ("lo_from_bytea(7002, 'two')", "lo_unlink(7001)", "lo_create(7003)", "lo_put(7001, 5000, 'far')"):
+            run(c, "begin")
+            run(c, "update lo_rows set n = n + 1")
+            run(c, "select " + write)
+            fails(c, "prepare transaction 'large'", "0A000")
+            assert rows(c, "select count(*) from pg_prepared_xacts") == [["0"]]
+            assert rows(c, one) == [["one"]]
+            fails(c, "select lo_get(7002)", "42704")
+            assert rows(c, "select n from lo_rows") == [["0"]]
+            run(c, "update lo_rows set id = id")
+        # Pages that need another place when they grow.
+        run(c, "select lo_from_bytea(i::oid, repeat('a', 100)::bytea) from generate_series(7101, 7140) i")
+        lengths = "select count(*), sum(length(lo_get(i::oid))) from generate_series(7101, 7140) i"
+        for restart in (False, True):
+            for end, n in (("rollback", 100), ("commit", 1800)):
+                run(c, "begin")
+                run(c, "update lo_rows set n = n + 1")
+                run(c, "select lo_put(i::oid, 0, repeat('b', 1800)::bytea) from generate_series(7101, 7140) i")
+                run(c, "prepare transaction 'large'")
+                if restart:
+                    s.stop(signal.SIGKILL)
+                    s.start()
+                    c = s.connect()
+                assert rows(c, lengths) == [["40", "4000"]]
+                run(c, end + " prepared 'large'")
+                assert rows(c, lengths) == [["40", str(40 * n)]]
+            run(c, "select lo_truncate(lo_open(i::oid, 131072), 100) from generate_series(7101, 7140) i")
+        assert rows(c, "select n from lo_rows") == [["2"]]
+        run(c, "select lo_unlink(i::oid) from generate_series(7101, 7140) i")
+        run(c, "select lo_unlink(7001)")
+        run(c, "drop table lo_rows")
+
+
 def kills(s, count):
     """SIGKILL at any point leaves each transaction absent, prepared or committed."""
     with s.connect() as c:
@@ -502,7 +543,7 @@ def main():
         s, t = Server(Path(tmp), "a", PORT), Server(Path(tmp), "b", PORT + 1)
         try:
             s.start()
-            for test in (basics, rollback, foreign_keys, exclusion, serialized, triggers, restrictions, runs, serializable):
+            for test in (basics, rollback, foreign_keys, exclusion, serialized, triggers, restrictions, runs, large_objects, serializable):
                 test(s)
                 print("ok", test.__name__, flush=True)
             kills(s, count)

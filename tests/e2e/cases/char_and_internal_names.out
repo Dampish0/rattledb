@@ -1,0 +1,226 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP TABLE IF EXISTS cn_t;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+-- setup
+DROP FUNCTION IF EXISTS "#cn"(int);
+--
+(setup: output not checked)
+
+=== #3 (line 6)
+create table cn_t(n name, c "char", x text, v varchar);
+--
+tag: CREATE TABLE
+
+=== #4 (line 7)
+insert into cn_t values ('n', 'c', 'x', 'v');
+--
+tag: INSERT 0 1
+
+=== #5 (line 8)
+select n || c from cn_t;
+--
+ERROR 42725 operator is not unique: name || "char" [position 10]
+
+=== #6 (line 9)
+select c || n from cn_t;
+--
+ERROR 42725 operator is not unique: "char" || name [position 10]
+
+=== #7 (line 10)
+select c || c from cn_t;
+--
+ERROR 42725 operator is not unique: "char" || "char" [position 10]
+
+=== #8 (line 11)
+select x || c from cn_t;
+--
+ERROR 42725 operator is not unique: text || "char" [position 10]
+
+=== #9 (line 12)
+select c || x from cn_t;
+--
+ERROR 42725 operator is not unique: "char" || text [position 10]
+
+=== #10 (line 13)
+select v || c from cn_t;
+--
+ERROR 42725 operator is not unique: character varying || "char" [position 10]
+
+=== #11 (line 14)
+select c || v from cn_t;
+--
+ERROR 42725 operator is not unique: "char" || character varying [position 10]
+
+=== #12 (line 15)
+select n || n from cn_t;
+--
+columns: ?column? (text 25)
+row: nn
+tag: SELECT 1
+
+=== #13 (line 16)
+select n || x from cn_t;
+--
+columns: ?column? (text 25)
+row: nx
+tag: SELECT 1
+
+=== #14 (line 17)
+select n || v from cn_t;
+--
+columns: ?column? (text 25)
+row: nv
+tag: SELECT 1
+
+=== #15 (line 18)
+select n || 'a' from cn_t;
+--
+columns: ?column? (text 25)
+row: na
+tag: SELECT 1
+
+=== #16 (line 19)
+select c || 'a' from cn_t;
+--
+ERROR 42725 operator is not unique: "char" || unknown [position 10]
+
+=== #17 (line 20)
+select n || 1 from cn_t;
+--
+columns: ?column? (text 25)
+row: n1
+tag: SELECT 1
+
+=== #18 (line 21)
+select c || 1 from cn_t;
+--
+columns: ?column? (text 25)
+row: c1
+tag: SELECT 1
+
+=== #19 (line 22)
+select n || 'a'::bpchar from cn_t;
+--
+columns: ?column? (text 25)
+row: na
+tag: SELECT 1
+
+=== #20 (line 23)
+select c || 'a'::bpchar from cn_t;
+--
+ERROR 42725 operator is not unique: "char" || character [position 10]
+
+=== #21 (line 24)
+select c || 'a'::bpchar || 'x' from cn_t;
+--
+ERROR 42725 operator is not unique: "char" || character [position 10]
+
+=== #22 (line 25)
+select c = n from cn_t;
+--
+columns: ?column? (bool 16)
+row: f
+tag: SELECT 1
+
+=== #23 (line 26)
+drop table cn_t;
+--
+tag: DROP TABLE
+
+=== #24 (line 28)
+select "#item0/1"('a');
+--
+ERROR 42883 function #item0/1(unknown) does not exist [position 8]
+
+=== #25 (line 29)
+select "#item0/1"(array[1,2]);
+--
+ERROR 42883 function #item0/1(integer[]) does not exist [position 8]
+
+=== #26 (line 30)
+select "#fieldNAME"(row(1));
+--
+ERROR 42883 function #fieldNAME(record) does not exist [position 8]
+
+=== #27 (line 31)
+select "#collation_for"('a'::text);
+--
+ERROR 42883 function #collation_for(text) does not exist [position 8]
+
+=== #28 (line 32)
+select "#fielda"(t) from (select 1 a) t;
+--
+ERROR 42883 function #fielda(record) does not exist [position 8]
+
+=== #29 (line 33)
+select "#row"(1,2);
+--
+ERROR 42883 function #row(integer, integer) does not exist [position 8]
+
+=== #30 (line 34)
+select "#json object"(1,2);
+--
+ERROR 42883 function #json object(integer, integer) does not exist [position 8]
+
+=== #31 (line 35)
+select "#x"(1) over ();
+--
+ERROR 42883 function #x(integer) does not exist [position 8]
+
+=== #32 (line 36)
+select "#x"(distinct 1);
+--
+ERROR 42883 function #x(integer) does not exist [position 8]
+
+=== #33 (line 37)
+select "#cast"('a');
+--
+ERROR 42883 function #cast(unknown) does not exist [position 8]
+
+=== #34 (line 38)
+select * from "#x"(1);
+--
+ERROR 42883 function #x(integer) does not exist [position 15]
+
+=== #35 (line 39)
+select "#";
+--
+ERROR 42703 column "#" does not exist [position 8]
+
+=== #36 (line 40)
+select "#a" from (select 1 as "#a") o;
+--
+columns: #a (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #37 (line 41)
+create function "#cn"(int) returns int language sql as 'select $1';
+--
+tag: CREATE FUNCTION
+
+=== #38 (line 42)
+select "#cn"(4);
+--
+columns: #cn (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #39 (line 43)
+select * from "#cn"(4);
+--
+columns: #cn (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #40 (line 44)
+drop function "#cn"(int);
+--
+tag: DROP FUNCTION

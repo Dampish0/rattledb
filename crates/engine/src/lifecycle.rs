@@ -26,7 +26,7 @@ impl Engine {
             defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals: RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),settings: Settings::new(""), tx_start: 0, stmt_start: 0,
             patterns: std::sync::Mutex::new(regex::Cache::new(32)), zone_memo: std::sync::Mutex::new(None), replication, reserved, admin: false, changed_catalog:false, counters: counters::Counters::default(),
             tables: tables.into(), spaces: spaces.into(), virtuals: std::sync::Arc::new(system::definitions()), started: micros()?, objects: objects.into(), runtime: functions_user::Runtime::default(), stack: functions_user::CallStack::default(),
-            locals: functions_user::Locals::default(), sql_arguments: false, plans: Plans::default(), store: Some(store), batch: RefCell::new(Some(tx)), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false, stale: false, dirty: false, params: None, cancel: None, memory: Default::default() };
+            locals: functions_user::Locals::default(), sql_arguments: false, plans: Plans::default(), store: Some(store), sequencer: None, manager: None, batch: RefCell::new(Some(tx)), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false, stale: false, dirty: false, params: None, cancel: None, memory: Default::default() };
         engine.counters.set_database(engine.store()?.space());
         // Cluster-wide entries move to the shared partition before any
         // upgrade below rewrites a role.
@@ -85,8 +85,8 @@ impl Engine {
     }
 
     pub(crate) fn tx(&self) -> Result<Ref<'_, Txn>, SqlError> {
-        let slot = self.batch.try_borrow().map_err(|_| no_transaction())?;
-        Ref::filter_map(slot, |s| s.as_ref()).map_err(|_| no_transaction())
+        let Ok(slot) = self.batch.try_borrow() else { return Err(no_transaction()); };
+        match Ref::filter_map(slot, |s| s.as_ref()) { Ok(tx) => Ok(tx), Err(_) => Err(no_transaction()) }
     }
 
     pub(crate) fn reload_transaction(&mut self) -> Result<(), SqlError> {
@@ -159,6 +159,11 @@ impl Engine {
         self.batch.get_mut().as_mut().map_or(0, |tx| tx.commit_later())
     }
 
+    /// The ID that the transaction in hand installs its work with, or 0.
+    pub fn installing(&mut self) -> u64 {
+        self.batch.get_mut().as_mut().map_or(0, |tx| tx.writing())
+    }
+
     pub(crate) fn end_transaction(&mut self, commit: bool) -> Result<(), SqlError> {
         if commit {
             if let Err(e) = self.recheck(true) {
@@ -166,7 +171,7 @@ impl Engine {
                 return Err(e);
             }
         }
-        self.timing = constraints::Timing::default();
+        self.timing.restart();
         self.savepoints.clear();
         self.temporary.large.close_all();
         self.explicit = false;
@@ -189,6 +194,8 @@ impl Engine {
                 return Err(e);
             }
             self.counters.flush(true);
+            self.sequencer = tx.detach_sequencer();
+            if let Some(client) = tx.locks.take() { self.manager = Some(client.manager); }
             self.settings.commit();
             self.finish_temporary(data,true)?;
         }
@@ -211,6 +218,13 @@ impl Engine {
     /// keeps its own mark live, while RELEASE discards it and all children.
     pub fn has_savepoints(&self) -> bool { !self.savepoints.is_empty() }
 
+    /// Go back to the last savepoint after an error. As the block can only end
+    /// or go back now, nobody has to wait for what it took since then.
+    pub fn retreat(&mut self) -> Result<(), SqlError> {
+        let Some(name) = self.savepoints.last().map(|s| s.0.clone()) else { return Ok(()); };
+        self.savepoint(&name, "ROLLBACK TO SAVEPOINT").map(|_| ())
+    }
+
     pub(crate) fn savepoint(&mut self, name: &str, command: &str) -> Result<QueryResult, SqlError> {
         if !self.explicit {
             return Err(SqlError::new("25P01", format!("{} can only be used in transaction blocks", command)));
@@ -232,6 +246,7 @@ impl Engine {
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.rollback_to(mark)?;
         self.savepoints.truncate(i.saturating_add(1));
         self.temporary.cursors.rewind(cursors);
+        self.temporary.cursors.unmoved(i);
         self.temporary.signals.rewind(signals);
         self.temporary.large.rewind(large);
         self.timing.rewind(&timing);

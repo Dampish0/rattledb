@@ -1,0 +1,46 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table cd_t (id int);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+create procedure cd_deep(z int) language plpgsql as $$ begin if z % 50 = 0 then commit; end if; insert into cd_t values (z); if z < 300 or z > 1000 then call cd_deep(z + 1); end if; if z % 50 = 0 then rollback; end if; end $$;
+--
+tag: CREATE PROCEDURE
+
+=== #3 (line 4)
+call cd_deep(1);
+--
+tag: CALL
+
+=== #4 (line 5)
+select count(*), max(id) from cd_t;
+--
+columns: count (int8 20) | max (int4 23)
+row: 299 | 299
+tag: SELECT 1
+
+=== #5 (line 6)
+call cd_deep(1001);
+--
+ERROR 54001 stack depth limit exceeded
+
+=== #6 (line 7)
+select count(*) > 300 from cd_t;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #7 (line 8)
+drop procedure cd_deep;
+--
+tag: DROP PROCEDURE
+
+=== #8 (line 9)
+drop table cd_t;
+--
+tag: DROP TABLE

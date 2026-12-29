@@ -3,6 +3,7 @@
 mod activity;
 mod defined;
 mod domains;
+mod own;
 mod physical;
 
 pub(crate) fn physical_of(db: &Engine,oid: u32) -> syscat::physical::Physical { physical::of(db,oid) }
@@ -34,6 +35,7 @@ pub(crate) use deparse::{constraint, domain_check, domain_check_of, domain_check
 use deparse::*;
 use relations::*;
 use routines::*;
+pub(crate) use routines::routine_cost;
 use activity::*;
 pub(crate) use domains::{base as domain_base, REQUIRED};
 pub(crate) use activity::stamp;
@@ -91,6 +93,9 @@ pub(super) fn layout(oid: u32) -> Option<(&'static str,&'static str)> {
     }
     None
 }
+
+/// Whether a system relation is a view. Its definition here has no query.
+pub(super) fn is_view(oid: u32) -> bool { layout(oid).map_or(false,|(kind,_)| kind == "v") }
 
 pub(super) fn wire(oid: u32, n: i16) -> Option<(u32,i16)> {
     let (_,cols) = layout(oid)?;
@@ -154,7 +159,7 @@ pub(super) fn vector(ty: Type, s: &str) -> Value {
     let items: Vec<_> = s.split_whitespace().map(|n| types::parse_text(ty,n).ok()).collect();
     let n = i32::try_from(items.len()).unwrap_or(0);
     types::Array::new(if n==0 {Vec::new()} else {vec![(n,0)]},items)
-        .map_or(N,|a| Value::Array(ty,Box::new(a)))
+        .map_or(N,|a| Value::Array(ty,std::sync::Arc::new(a)))
 }
 
 pub(super) fn vector_text(v: &Value) -> Option<String> {
@@ -417,7 +422,7 @@ impl Engine {
                     }
                     rows.push(&[
                     ("client_addr",types::Inet::parse(types::NetKind::Inet,&self.settings.client_addr).map(Value::Inet).unwrap_or(N)),
-                    ("client_port",I(i32::from(self.settings.client_port))),("pid",I(self.settings.pid as i32)),("datid",id(self.sec().database)),("datname",text(db)),
+                    ("client_port",I(if self.settings.client_addr.is_empty() { -1 } else { i32::from(self.settings.client_port) })),("pid",I(self.settings.pid as i32)),("datid",id(self.sec().database)),("datname",text(db)),
                     ("usesysid",id(10)),("usename",text(&self.settings.user)),("state",text("active")),("backend_type",text("client backend")),
                     ("application_name",text(self.settings.application_name()))]);
                 }
@@ -483,10 +488,16 @@ impl Engine {
             for t in self.virtuals.values().filter(|t| !self.extension_hidden(&t.name)) {
                 self.check_cancel()?;
                 if !rows.takes_id("attrelid",t.oid) { continue; }
-                for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name),t.missing_value(n)); }
-                if layout(t.oid).map_or(false,|(kind,_)| kind == "r") { physical::system_columns(&mut rows,t.oid); }
+                let kind = layout(t.oid).map_or("",|l| l.0);
+                for (n,c) in t.columns.iter().enumerate() {
+                    let ty = wire(t.oid,column_number(n)).map_or(0,|w| w.0);
+                    let c = ColumnDef { not_null: own::required(kind,&t.name,&c.name,ty),..c.clone() };
+                    attribute(self,&mut rows,t.oid,n,&c,false,self.column_lineage(t,&c.name),t.missing_value(n));
+                }
+                if kind == "r" { physical::system_columns(&mut rows,t.oid); }
             }
         }
+        if table.schema == 13317 { own::information(self,&mut rows)?; }
         for seq in self.objects.sequences.values() {
             sequence_rows(self,&mut rows,seq)?;
         }

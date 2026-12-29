@@ -19,7 +19,18 @@ pub(super) struct Parameters {
 /// The plan of a prepared statement, from one execution to the next. Its owner
 /// starts a new one when definitions, the settings or the user change.
 #[derive(Default)]
-pub struct Kept(Mutex<Holds>);
+pub struct Kept {
+    holds: Mutex<Holds>,
+    /// Whether the plan is the read of one row by its key, once it has run.
+    point: std::sync::OnceLock<Option<crate::query::point::Point>>,
+    /// Whether it is the read of rows by a list of keys, once it has run.
+    list: std::sync::OnceLock<Option<crate::query::point::List>>,
+    /// Whether it is an update of one row by its key, once it has run.
+    update: std::sync::OnceLock<Option<crate::step::Update>>,
+    /// Whether it is an insert of one row that nothing else hangs on, once it
+    /// has run.
+    insert: std::sync::OnceLock<Option<crate::step::Insert>>,
+}
 
 #[derive(Default, Clone)]
 enum Holds {
@@ -34,7 +45,46 @@ impl Kept {
     /// Whether the plan can serve again, as far as is known.
     pub fn lasts(&self) -> bool { !matches!(*self.slot(),Holds::Unfit) }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_,Holds> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+    fn slot(&self) -> std::sync::MutexGuard<'_,Holds> { self.holds.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// Find out once whether the plan, which has just run, reads one row.
+    fn note(&self, engine: &Engine) {
+        if self.point.get().is_some() { return; }
+        let Holds::Plan(plan) = self.slot().clone() else { return; };
+        if let functions_user::Prepared::Update(s,filter,values) = &*plan {
+            self.update.get_or_init(|| crate::step::Update::of(engine,s,filter.as_ref(),values));
+        }
+        if let functions_user::Prepared::Insert(s,InsertPlan::Values(rows)) = &*plan {
+            self.insert.get_or_init(|| match rows.as_slice() { [row] => crate::step::Insert::of(engine,s,row), _ => None });
+        }
+        self.point.get_or_init(|| match &*plan {
+            functions_user::Prepared::Select(plan) => crate::query::point::Point::of(engine,plan),
+            _ => None,
+        });
+        if let (functions_user::Prepared::Select(plan),None) = (&*plan,self.point()) {
+            self.list.get_or_init(|| crate::query::point::List::of(engine,plan));
+        }
+    }
+
+    /// Give up what the next execution finds out again.
+    pub fn slim(&mut self) {
+        self.point = Default::default();
+        self.list = Default::default();
+        self.update = Default::default();
+        self.insert = Default::default();
+    }
+
+    /// The plan as the read of one row, if it has run and is that.
+    pub fn point(&self) -> Option<&crate::query::point::Point> { self.point.get().and_then(Option::as_ref) }
+
+    /// The plan as the read of rows by a list of keys, if it has run and is that.
+    pub fn list(&self) -> Option<&crate::query::point::List> { self.list.get().and_then(Option::as_ref) }
+
+    /// Whether it has run and is the update of one row by its key.
+    pub fn updates_one(&self) -> bool { matches!(self.update.get(),Some(Some(_))) }
+
+    /// Whether it has run and is a plain insert of one row.
+    pub fn inserts_one(&self) -> bool { matches!(self.insert.get(),Some(Some(_))) }
 }
 
 #[derive(Clone)]
@@ -114,7 +164,9 @@ impl Parameters {
         if let Some(v) = self.values.get_mut(i) { *v = value; }
     }
 
-    fn types(&self) -> Vec<u32> { self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    pub(super) fn values(&self) -> &[Value] { &self.values }
+
+    pub(super) fn types(&self) -> Vec<u32> { self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
     /// The type of `$i+1`.
     pub(super) fn oid(&self, i: usize) -> Option<u32> {
@@ -164,13 +216,36 @@ impl Engine {
             settings: Settings::new(""), tx_start: 0, stmt_start: 0,
             patterns: Mutex::new(regex::Cache::new(32)), zone_memo: Mutex::new(None),
             spaces: self.spaces.clone(), virtuals: self.virtuals.clone(), started: self.started,
-            tables: self.tables.clone(), objects: self.objects.clone(), store: None, replication: None, reserved: self.reserved.clone(), admin: false, changed_catalog:false, counters: self.counters.share(), batch: RefCell::new(None), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false,
+            tables: self.tables.clone(), objects: self.objects.clone(), store: None, replication: None, reserved: self.reserved.clone(), admin: false, changed_catalog:false, counters: self.counters.share(), sequencer: None, manager: None, batch: RefCell::new(None), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false,
             runtime: functions_user::Runtime::default(), stack: functions_user::CallStack::default(), locals: functions_user::Locals::default(), sql_arguments: false, plans: Plans::default(),
             stale: false, dirty: false, params: None, cancel: None, memory: Default::default(),
         })
     }
 
     pub fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) { self.cancel = flag; }
+
+    /// Fail if reading `s` as a value of type `ty` would take more memory than
+    /// the statement may have. The readers work in one go, so ask before.
+    pub(super) fn weigh_text(&self, ty: Type, s: &str) -> Result<(), SqlError> {
+        self.room(memory::read_bytes(ty, s))
+    }
+
+    /// The same for a function that splits a text.
+    pub(super) fn weigh_call(&self, name: &str, a: &[Value]) -> Result<(), SqlError> {
+        self.room(memory::split_bytes(name, a))
+    }
+
+    pub(super) fn room(&self, bytes: usize) -> Result<(), SqlError> {
+        if bytes == 0 { return Ok(()); }
+        self.check_cancel()?;
+        let mark = self.memory.mark();
+        self.memory.add(bytes)?;
+        self.memory.release(mark);
+        Ok(())
+    }
+
+    /// The same for the tree of a JSON text.
+    pub(super) fn weigh_json(&self, s: &str) -> Result<(), SqlError> { self.weigh_text(Type::Jsonb, s) }
 
     pub fn check_cancel(&self) -> Result<(), SqlError> {
         if self.settings.expired()? {
@@ -289,17 +364,15 @@ impl Engine {
             };
         };
         let value = match value {
-            Value::Bytea(bytes) if matches!(self.objects.types.get(&oid).map(|t| &t.kind),Some(named::Data::Composite(_))) =>
-                self.named_value(ty,&types::record(oid,bytes)?)?,
-            Value::Bytea(bytes) if matches!(ty,Type::Named(_)) && self.range_family(ty).is_some() => self.range_receive(ty,bytes)?,
-            Value::Bytea(bytes) if matches!(ty,Type::Named(_)) => {
-                let s = types::utf8(bytes)?;
-                self.named_value(ty,&Value::Text(s.to_string()))?
+            Value::Bytea(bytes) if ty != Type::Bytea => self.own_binary(ty,bytes,0)?,
+            Value::Text(s) if matches!(ty.element().unwrap_or(ty),Type::Named(_)) => {
+                if ty.element().is_some() { self.weigh_text(ty,s)?; }
+                self.named_value(ty,value)?
             }
-            Value::Text(_) if matches!(ty.element().unwrap_or(ty),Type::Named(_)) => self.named_value(ty,value)?,
-            Value::Text(s) if ty != Type::Text => types::parse_in(ty,s,self.clock()?)?,
-            // A client's binary value of a domain is one of its base type.
-            Value::Bytea(bytes) if domain != 0 && ty != Type::Bytea => types::receive(ty,bytes)?,
+            Value::Text(s) if ty != Type::Text => {
+                self.weigh_text(ty, s)?;
+                types::parse_in(ty,s,self.clock()?)?
+            }
             _ => value.clone(),
         };
         self.check_typed(domain,ty,&value)?;
@@ -400,8 +473,10 @@ impl Engine {
     }
 
     pub fn execute_params(&mut self, s: &Statement, oids: &[u32], values: Vec<Value>, kept: Option<Arc<Kept>>) -> Result<QueryResult, SqlError> {
+        let plan = kept.clone();
         self.params = Some(Parameters { kept, ..Parameters::new(oids.to_vec(), values) });
         let result = self.execute(s);
+        if let (Ok(_),Some(plan)) = (&result,plan) { plan.note(self); }
         self.params = None;
         result
     }
@@ -428,10 +503,24 @@ impl Engine {
         Ok(Some(match &*plan {
             functions_user::Prepared::Select(plan) => {
                 let _memory = memory::scope(&self.memory);
-                self.select_by(plan,binary)?
+                let short = match (kept.point(),kept.list()) {
+                    (Some(point),_) => self.select_one(plan,point)?,
+                    (_,Some(list)) => self.select_list(plan,list)?,
+                    _ => None,
+                };
+                match short { Some(result) => result, None => self.select_by(plan,binary)? }
             }
-            functions_user::Prepared::Insert(s,plan) => self.insert_bound(s,plan)?,
-            functions_user::Prepared::Update(s,filter,values) => self.update_bound(s,filter,values)?,
+            functions_user::Prepared::Insert(s,plan) => {
+                let short = match (kept.insert.get(),plan) {
+                    (Some(Some(step)),InsertPlan::Values(rows)) => match rows.as_slice() { [row] => self.insert_one(step,row)?, _ => None },
+                    _ => None,
+                };
+                match short { Some(result) => result, None => self.insert_bound(s,plan)? }
+            }
+            functions_user::Prepared::Update(s,filter,values) => {
+                let short = match kept.update.get() { Some(Some(step)) => self.update_one(step,filter.as_ref(),values)?, _ => None };
+                match short { Some(result) => result, None => self.update_bound(s,filter,values)? }
+            }
             functions_user::Prepared::Delete(s,filter) => self.delete_bound(s,filter)?,
             functions_user::Prepared::Command(_) | functions_user::Prepared::Body(_) => {
                 *kept.slot() = Holds::Unfit;

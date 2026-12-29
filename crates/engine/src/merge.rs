@@ -55,6 +55,8 @@ struct MergePlan {
     projection: Option<query::Plan>,
     /// Columns named by INSERT and by UPDATE actions, for column triggers.
     written: [Vec<String>;2],
+    /// What the target's columns and then the source's are called.
+    names: Vec<join::shown::Name>,
 }
 
 impl MergePlan {
@@ -87,6 +89,8 @@ struct Edit {
     new: Option<Row>,
     /// The source columns and the action's name, for RETURNING.
     extra: Row,
+    /// See [`trigger::Viewed`].
+    under: Option<Row>,
 }
 
 /// How to find the target rows that a source row may match: by an index on
@@ -104,6 +108,8 @@ struct Lookup {
 struct State {
     /// Target rows seen so far.
     targets: Vec<(Option<Spot>,Row)>,
+    /// For those that have one: the row of a view below. See [`trigger::Viewed`].
+    under: BTreeMap<usize,Row>,
     /// Targets an action already changes.
     touched: BTreeSet<usize>,
     /// Targets that had their action after they left the join.
@@ -170,6 +176,7 @@ impl Engine {
         let mut binder = Binder::query(self,Some(&full),"JOIN conditions");
         let on = binder.bind(&s.on)?;
         let mut on = binder.require_bool(on,"JOIN/ON")?;
+        quals::order(self,&mut on,full.columns.len(),&|| vec![0,width],quals::Place::On(sql::JoinKind::Inner));
         access::fold(self,&mut on);
         // NOT MATCHED sees only the source, NOT MATCHED BY SOURCE only the target.
         let source_only = full.without(0..width);
@@ -208,11 +215,14 @@ impl Engine {
                             let given = targets.get(..values.len()).unwrap_or(&targets);
                             self.table_right(table,"insert",given)?;
                             written[0].extend(given.iter().filter_map(|&i|table.columns.get(i)).map(|c|c.name.clone()));
-                            self.insert_row_bounds(table,Some(scope),"VALUES",values,&targets,columns.as_deref(),*overriding,&mut dml::Defaults::new())?
+                            self.insert_row_bounds(table,Some(scope),"VALUES",values,&targets,columns.as_deref(),*overriding,&mut self.defaults(table)?)?
                         }
                         None => {
                             self.table_right(table,"insert",&[])?;
-                            table.columns.iter().map(|c|self.column_default(c)).collect::<Result<_,_>>()?
+                            {
+                                let stored = self.leads(table,"INSERT")?;
+                                table.columns.iter().enumerate().map(|(i,c)|self.default_below(&stored,i,c)).collect::<Result<_,_>>()?
+                            }
                         }
                     };
                     Action::Insert(row)
@@ -242,7 +252,7 @@ impl Engine {
             select.items = s.returning.clone();
             Some(self.between_writes(table,|| self.merge_returning(&select,scope))?)
         };
-        Ok(MergePlan { table: table.clone(), width: source_width, inputs, on, clauses, projection, written })
+        Ok(MergePlan { names: join::shown::names(&full), table: table.clone(), width: source_width, inputs, on, clauses, projection, written })
     }
 
     /// The RETURNING columns, after checking the whole statement.
@@ -252,23 +262,48 @@ impl Engine {
 
     pub(super) fn explain_merge(&self, lines: &mut Vec<String>, s: &Merge) -> Result<(),SqlError> {
         let plan = self.bind_merge(s)?;
-        explain::node(lines,0,&format!("Merge on {}",plan.table.name));
+        let alias = s.table.alias.as_deref().unwrap_or(&plan.table.name);
+        explain::node(lines,0,&format!("Merge on {}",explain::part(&plan.table,alias,&plan.table,0,false)));
         explain::node(lines,6,match (plan.uses(INSERT),plan.has_source_clause()) {
             (true,true) => "Nested Loop Full Join",
             (true,false) => "Nested Loop Left Join",
             (false,true) => "Nested Loop Right Join",
             (false,false) => "Nested Loop",
         });
-        for input in &plan.inputs { input.explain(self,lines,12)?; }
-        match self.merge_probe(&plan,s.table.only) {
+        let width = plan.table.columns.len();
+        let source = plan.names.get(width..).unwrap_or_default();
+        let probe = self.merge_probe(&plan,alias,s.table.only);
+        // The term that the index answers; the others are tested on the pairs.
+        let sought = |t: &Bound| match (&probe,&t.kind) {
+            (Some(p),Kind::Cmp(bind::CmpOp::Eq,a,b)) => match (access::column(a),access::column(b)) {
+                (Some(x),Some(y)) if x.max(y) == width.saturating_add(p.slot) => Some((x.min(y),x.max(y))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut found = None;
+        let mut tested = Vec::new();
+        for t in access::terms(Some(&plan.on)) {
+            match sought(t).filter(|_| found.is_none()) { Some(f) => found = Some(f), None => tested.push(join::shown::text(self,&plan.names,t)) }
+        }
+        if let Some(line) = join::shown::all_of("        Join Filter",tested) { lines.push(line); }
+        let name = |n: usize| plan.names.get(n).cloned().unwrap_or_default();
+        let cond = found.map(|(key,slot)| format!("  Index Cond: ({} = {}.{})",name(key).1,name(slot).0,name(slot).1));
+        let how = join::shown::How { stream: false,share: false,free: false,locked: false };
+        join::shown::place(lines,12,join::shown::drawn(&Execution::planning(self),&plan.inputs,None,source,how)?);
+        match &probe {
             Some(p) => {
                 let many = p.parts.len() > 1;
                 if many { explain::node(lines,12,"Append"); }
-                for (_,_,label) in &p.parts { explain::node(lines,if many { 18 } else { 12 },label); }
+                let depth = if many { 18 } else { 12 };
+                for (_,_,label) in &p.parts {
+                    explain::node(lines,depth,label);
+                    if let Some(cond) = &cond { lines.push(format!("{}{}"," ".repeat(depth),cond)); }
+                }
             }
             None => {
                 let path = access::Path::over(&Execution::new(self),&plan.table,None,&[],s.table.only)?;
-                explain::scan(self,lines,12,&plan.table,&path,None,s.table.only);
+                explain::scan(self,lines,12,&plan.table,alias,&path,None,s.table.only);
             }
         }
         Ok(())
@@ -277,7 +312,7 @@ impl Engine {
     /// An index on a target column that ON equates with a source column,
     /// and that source column. Without NOT MATCHED BY SOURCE only the rows
     /// it returns are needed.
-    fn merge_probe(&self, plan: &MergePlan, only: bool) -> Option<Lookup> {
+    fn merge_probe(&self, plan: &MergePlan, alias: &str, only: bool) -> Option<Lookup> {
         if plan.table.view.is_some() || plan.has_source_clause() { return None; }
         let width = plan.table.columns.len();
         for term in access::terms(Some(&plan.on)) {
@@ -289,7 +324,7 @@ impl Engine {
             if let (Some(led),Some(c)) = (access::led(self,&plan.table,key,only),plan.table.columns.get(key)) {
                 let many = led.len() > 1;
                 let parts = led.into_iter().enumerate().map(|(n,(t,x))| (t.oid,x.oid,
-                    format!("Index Scan using {} on {}",x.spec.name,explain::part(&plan.table,t,n,many)))).collect();
+                    format!("Index Scan using {} on {}",x.spec.name,explain::part(&plan.table,alias,t,n,many)))).collect();
                 return Some(Lookup { slot,ty:c.ty,parts });
             }
         }
@@ -387,7 +422,8 @@ impl Engine {
             let mut extra = source.to_vec();
             extra.push(Value::Text(name.to_string()));
             state.touched.insert(i);
-            state.edits.push(Edit { kind, tid, old: Some(old), new, extra });
+            let under = state.under.remove(&i);
+            state.edits.push(Edit { kind, tid, old: Some(old), new, extra, under });
             return Ok(true);
         }
     }
@@ -440,6 +476,7 @@ impl Engine {
     fn merge_rows(&mut self, s: &Merge) -> Result<QueryResult,SqlError> {
         let plan = self.bind_merge(s)?;
         self.merge_view_check(&plan)?;
+        if self.preceded(&plan.table) { self.will_look()?; }
         let mut actions: [Option<Events>;3] = [None,None,None];
         for (kind,slot) in actions.iter_mut().enumerate() {
             if plan.uses(kind) { *slot = Some(self.merge_events(s,&plan,kind)?); }
@@ -466,25 +503,51 @@ impl Engine {
             }
         }
         if table.view.is_none() { self.lock_parts(table,self.below(table,s.table.only).into_iter())?; }
+        let back = self.go_back()?;
+        let found = self.merge_pairs(&plan,s.table.only,&actions,&mut state);
+        self.go_on(back)?;
+        found?;
+        let Some(main) = actions.iter().position(Option::is_some) else {
+            let mut result = QueryResult::command("MERGE 0".to_string());
+            result.columns = plan.projection.as_ref().map(|p|self.result_columns(p));
+            return Ok(result);
+        };
+        self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
+        for edit in state.edits {
+            self.check_cancel()?;
+            let mut events = actions.get_mut(edit.kind).and_then(Option::take).ok_or_else(no_transaction)?;
+            events.under(edit.under);
+            events.joined(self,edit.tid,edit.old,edit.new,&edit.extra)?;
+            if let Some(Some(first)) = actions.get_mut(main) { first.absorb(&mut events); }
+            *actions.get_mut(edit.kind).ok_or_else(no_transaction)? = Some(events);
+        }
+        Events::finish_merge(self,actions,main)
+    }
+
+    /// Find the pairs of rows and decide what happens to each.
+    fn merge_pairs(&mut self, plan: &MergePlan, only: bool, actions: &[Option<Events>;3], state: &mut State) -> Result<(),SqlError> {
+        let table = &plan.table;
+        let width = table.columns.len();
         let sources = join::scan(&Execution::new(self),&plan.inputs,&[],None,0,Vec::new())?;
-        let probe = self.merge_probe(&plan,s.table.only);
+        let probe = self.merge_probe(plan,"",only);
         if probe.is_none() {
             let rows = if let Some(view) = &table.view {
                 match actions.iter().flatten().next() {
                     Some(events) => events.view_rows(self)?,
                     None => self.expand(table.oid,view)?.execute(&Execution::new(self),&[])?
-                        .into_iter().map(|r|(None,r)).collect(),
+                        .into_iter().map(|r|(None,r,None)).collect(),
                 }
             } else {
                 let mut rows = Vec::new();
-                for part in self.members(table,s.table.only) {
-                    rows.extend(part.scan(&self.tx()?,self.cancel.as_deref())?.into_iter().map(|(t,r)|(Some((part.table.oid,t)),r)));
+                for part in self.members(table,only) {
+                    rows.extend(part.scan(&self.tx()?,self.cancel.as_deref())?.into_iter().map(|(t,r)|(Some((part.table.oid,t)),r,None)));
                 }
                 rows
             };
-            for (tid,row) in rows {
+            for (tid,row,under) in rows {
                 if self.unseen(tid)? { continue; }
                 if let Some(f) = &state.select { if !f.passes(self,&row)? { continue; } }
+                if let Some(under) = under { state.under.insert(state.targets.len(),under); }
                 state.targets.push((tid,row));
             }
         }
@@ -524,19 +587,19 @@ impl Engine {
             for i in candidates {
                 self.check_cancel()?;
                 let Some((_,row)) = state.targets.get(i) else { continue; };
-                if !self.merge_matches(&plan,&layout(row,source))? { continue; }
-                if self.merge_existing(&plan,&actions,&mut state,i,source,MergeMatch::Matched)? {
+                if !self.merge_matches(plan,&layout(row,source))? { continue; }
+                if self.merge_existing(plan,actions,state,i,source,MergeMatch::Matched)? {
                     matched = true;
                     joined.insert(i);
                 }
             }
             if matched { continue; }
             let row = layout(&nulls,source);
-            if let Some(Action::Insert(values)) = self.merge_choose(&plan,MergeMatch::NotMatchedByTarget,&row)? {
+            if let Some(Action::Insert(values)) = self.merge_choose(plan,MergeMatch::NotMatchedByTarget,&row)? {
                 let new = self.merge_values(values,&row)?;
                 let mut extra = source.clone();
                 extra.push(Value::Text("INSERT".to_string()));
-                state.edits.push(Edit { kind: INSERT, tid: None, old: None, new: Some(new), extra });
+                state.edits.push(Edit { kind: INSERT, tid: None, old: None, new: Some(new), extra, under: None });
             }
         }
         if plan.has_source_clause() {
@@ -544,22 +607,9 @@ impl Engine {
             for i in 0..state.targets.len() {
                 self.check_cancel()?;
                 if joined.contains(&i) || state.left.contains(&i) { continue; }
-                self.merge_existing(&plan,&actions,&mut state,i,&none,MergeMatch::NotMatchedBySource)?;
+                self.merge_existing(plan,actions,state,i,&none,MergeMatch::NotMatchedBySource)?;
             }
         }
-        let Some(main) = actions.iter().position(Option::is_some) else {
-            let mut result = QueryResult::command("MERGE 0".to_string());
-            result.columns = plan.projection.as_ref().map(|p|self.result_columns(p));
-            return Ok(result);
-        };
-        self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
-        for edit in state.edits {
-            self.check_cancel()?;
-            let mut events = actions.get_mut(edit.kind).and_then(Option::take).ok_or_else(no_transaction)?;
-            events.joined(self,edit.tid,edit.old,edit.new,&edit.extra)?;
-            if let Some(Some(first)) = actions.get_mut(main) { first.absorb(&mut events); }
-            *actions.get_mut(edit.kind).ok_or_else(no_transaction)? = Some(events);
-        }
-        Events::finish_merge(self,actions,main)
+        Ok(())
     }
 }

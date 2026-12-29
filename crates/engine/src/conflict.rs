@@ -77,8 +77,7 @@ impl Engine {
             scope.append(Scope::table(table,&excluded)?)?;
         }
         let bind = || self.assignments(table,&scope,&c.assignments,&c.filter);
-        let single = self.images.try_borrow().map_err(|_|no_transaction())?.single;
-        let (filter,assignments) = if single { bind()? } else { self.between_writes(table,bind)? };
+        let (filter,assignments) = if self.lone(table)? { bind()? } else { self.between_writes(table,bind)? };
         let width=table.columns.len();
         let mut reads=BTreeSet::new();
         for b in filter.iter().chain(assignments.iter().map(|(_,b)|b)) {
@@ -97,26 +96,40 @@ impl Conflict {
         Conflict { indexes,..self.clone() }
     }
 
+    /// Whether the update may read tables or call a function.
+    pub fn asks(&self) -> bool { self.filter.iter().chain(self.assignments.iter().map(|(_,b)|b)).any(Bound::can_call) }
+
     /// The names of the arbiters that a conflict target chose.
     pub fn arbiters(&self) -> Vec<&str> {
         if self.every { return Vec::new(); }
         self.indexes.iter().map(|x|x.spec.name.as_str()).collect()
     }
 
-    /// The row's key in each arbiter, made before the transaction is borrowed.
-    pub fn keys(&self,db:&Engine,row:&[Value]) -> Result<Vec<Option<Row>>,SqlError> {
-        self.indexes.iter().map(|x|x.key(db,row)).collect()
+    /// The arbiters in which the row could clash with another, each with the
+    /// row's key, made before the transaction is borrowed.
+    pub fn keys(&self,db:&Engine,row:&[Value]) -> Result<Vec<(&index::Index,Row)>,SqlError> {
+        let mut all = Vec::with_capacity(self.indexes.len());
+        for x in &self.indexes {
+            let Some(key) = x.key(db,row)? else { continue; };
+            if x.extra.options.nulls_equal || !key.iter().any(Value::is_null) { all.push((x,key)); }
+        }
+        Ok(all)
+    }
+}
+
+impl index::Index {
+    /// Wait for whoever is about to insert or delete a row with this key, and
+    /// keep others from it, as `reserve_keys` does for all of a row's keys.
+    pub(super) fn reserve(&self,tx:&Txn,key:&[Value]) -> Result<(),SqlError> {
+        if tx.private_writer() { tx.reserve(self.oid,self.spec.key(key)?)?; }
+        Ok(())
     }
 
-    pub fn find(&self,tx: &Txn, keys: &[Option<Row>]) -> Result<Option<store::Tid>,SqlError> {
-        for (x,key) in self.indexes.iter().zip(keys) {
-            let Some(key) = key else { continue; };
-            if !x.extra.options.nulls_equal && key.iter().any(Value::is_null) { continue; }
-            let mut found = None;
-            tx.range(x.oid,btree::Bound::Included(key),btree::Bound::Included(key),
-                btree::Direction::Forward,|_,tid| { found = Some(tid); Ok(false) })?;
-            if found.is_some() { return Ok(found); }
-        }
-        Ok(None)
+    /// The row with this key of a unique index.
+    pub(super) fn row_of(&self,tx:&Txn,key:&[Value]) -> Result<Option<store::Tid>,SqlError> {
+        let mut found = None;
+        tx.range(self.oid,btree::Bound::Included(key),btree::Bound::Included(key),
+            btree::Direction::Forward,|_,tid| { found = Some(tid); Ok(false) })?;
+        Ok(found)
     }
 }

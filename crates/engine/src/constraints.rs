@@ -107,7 +107,7 @@ pub(super) fn references(expr: &Bound) -> BTreeSet<usize> {
 pub(super) struct Bounds(RefCell<(usize,BTreeMap<u32,std::sync::Arc<Bound>>)>);
 
 impl Bounds {
-    fn get(&self, db: &Engine, t: &Table, oid: u32, expr: &sql::Expr) -> Result<std::sync::Arc<Bound>,SqlError> {
+    pub(super) fn get(&self, db: &Engine, t: &Table, oid: u32, expr: &sql::Expr) -> Result<std::sync::Arc<Bound>,SqlError> {
         if let Ok(known) = self.0.try_borrow() {
             if known.0 == db.edits { if let Some(b) = known.1.get(&oid) { return Ok(b.clone()); } }
         }
@@ -132,7 +132,7 @@ impl Engine {
     }
 
     /// `bound_check` of the constraint `oid`, for the rows of a table.
-    fn row_check(&self,oid: u32,t: &Table,expr: &sql::Expr) -> Result<Bound,SqlError> {
+    pub(super) fn row_check(&self,oid: u32,t: &Table,expr: &sql::Expr) -> Result<Bound,SqlError> {
         if self.engine_checks.try_borrow().map_or(false,|known| known.contains(&oid)) { return self.as_stored(|| check(t,expr,Some(self))); }
         check(t,expr,None).or_else(|_| {
             let bound = self.as_stored(|| check(t,expr,Some(self)))?;
@@ -219,11 +219,13 @@ impl Engine {
         let oid = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.catalog_oid()?;
         t.rules.push(Rule { oid,name:name.clone(),test,valid:false,alone });
         t.rules.sort_by(|a,b| a.name.cmp(&b.name));
-        if !invalid { self.validate_rule(t,&name)?; }
+        if !invalid { self.validate_rule(t,&name,false)?; }
         Ok(())
     }
 
-    pub(super) fn validate_rule(&self, t: &mut Table, name: &str) -> Result<(),SqlError> {
+    /// Test a constraint on the rows that are there. `known` says that it
+    /// has held for all new ones since it was added as NOT VALID.
+    pub(super) fn validate_rule(&self, t: &mut Table, name: &str, known: bool) -> Result<(),SqlError> {
         let i = t.rules.iter().position(|r| r.name == name).ok_or_else(|| missing(name,t))?;
         let rule = t.rules.get(i).ok_or_else(no_transaction)?;
         if rule.valid { return Ok(()); }
@@ -239,7 +241,7 @@ impl Engine {
                     self.check_cancel()?;
                     if matches!(eval(&exec,&bound,&row,&[])?,Value::Bool(false)) { return Err(violated()); }
                 }
-            } else {
+            } else if !self.all_pass(t,&bound)? {
                 let mut keep = vec![false; t.columns.len()];
                 if !query::mark_columns(&bound,&mut keep) { keep.clear(); }
                 self.tx()?.visit_wanted(t.oid,&keep,|_,row| {
@@ -252,13 +254,31 @@ impl Engine {
             t.rules.get_mut(i).ok_or_else(no_transaction)?.valid = true;
             return Ok(());
         }
-        let rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
-        for (_,row) in rows {
-            self.check_cancel()?;
-            if let Test::Foreign(f) = &rule.test { self.check_foreign(t,&row,f,name)?; }
+        if let Test::Foreign(f) = &rule.test {
+            if !self.keeps_keys(t,f,known)? {
+                for (_,row) in t.scan(&self.tx()?,self.cancel.as_deref())? {
+                    self.check_cancel()?;
+                    self.check_foreign(t,&row,f,name)?;
+                }
+            }
         }
         t.rules.get_mut(i).ok_or_else(no_transaction)?.valid = true;
         Ok(())
+    }
+
+    /// Whether one query shows that all rows of `t` keep a foreign key. The
+    /// rows that it finds in the other table must be there when this commits.
+    /// A new constraint keeps out whoever would change that table, as in
+    /// PostgreSQL. One that is `known` is tested by them as well: who deletes a
+    /// row there looks for the rows here that refer to it.
+    fn keeps_keys(&self, t: &Table, f: &Foreign, known: bool) -> Result<bool,SqlError> {
+        if f.parent != t.key() {
+            let parent = self.tables.get(&f.parent).ok_or_else(no_transaction)?;
+            if parent.part.key.is_some() { return Ok(false); }
+            if known { self.tx()?.relation(parent.oid,locks::ROW_SHARE,locks::WAIT,&parent.name)?; }
+            else { self.change_table(parent,locks::DEFINE,false)?; }
+        }
+        self.all_refer(t,f)
     }
 
     /// Test the checks of `t` on a new row. `known` is the statement's own.
@@ -266,12 +286,17 @@ impl Engine {
         for rule in &t.rules {
             if let Test::Check(expr) = &rule.test {
                 if matches!(eval(&Execution::new(self),&*known.get(self,t,rule.oid,expr)?,row,&[])?,Value::Bool(false)) {
-                    return Err(visible.failure(SqlError::new("23514",format!("new row for relation \"{}\" violates check constraint \"{}\"",t.name,rule.name))
-                        .with_constraint(self.space_name(t.schema),&t.name,&rule.name),t,row));
+                    return Err(self.breaks(t,&rule.name,row,visible));
                 }
             }
         }
         Ok(())
+    }
+
+    /// The error of a new row that fails the check named `rule`.
+    pub(super) fn breaks(&self, t: &Table, rule: &str, row: &[Value], visible: &Visibility) -> SqlError {
+        visible.failure(SqlError::new("23514",format!("new row for relation \"{}\" violates check constraint \"{}\"",t.name,rule))
+            .with_constraint(self.space_name(t.schema),&t.name,rule),t,row)
     }
 
     /// Existence, RESTRICT and NO ACTION are raw key probes. They run no
@@ -479,14 +504,14 @@ impl Engine {
 
     fn apply_changes(&mut self, edits: &[trigger::Edit]) -> Result<(),SqlError> {
         let mut known = BTreeMap::new();
-        for (oid,_,_) in edits {
+        for trigger::Edit { table:oid,.. } in edits {
             if known.contains_key(oid) { continue; }
             let t = self.trigger_table(*oid)?;
             let mut incoming = self.referring(t);
             incoming.retain(|r| !t.settings.silent.contains(&(r.oid,true)));
             known.insert(*oid,(t.clone(),incoming));
         }
-        for (oid,tid,old) in edits {
+        for trigger::Edit { table:oid,at:tid,old,fresh } in edits {
             let (t,incoming) = known.get(oid).ok_or_else(no_transaction)?;
             let new = match tid {
                 Some((oid,id)) => { let part = self.trigger_table(*oid)?; self.tx()?.get(*oid,*id)?.map(|r| part.completed(r)) }
@@ -559,7 +584,7 @@ impl Engine {
                 for rule in &t.rules {
                     if let Test::Foreign(f) = &rule.test {
                         if t.settings.silent.contains(&(rule.oid,false)) { continue; }
-                        if let Some(prev) = old {
+                        if let Some(prev) = old.as_ref().filter(|_| rule.valid || !fresh) {
                             if same(&project(t,&f.columns,prev)?,&project(t,&f.columns,&row)?)? { continue; }
                         }
                         if let Some(mode) = f.mode {
@@ -711,7 +736,7 @@ impl Engine {
                 let parent = if f.parent == t.key() { &*t } else { self.tables.get(&f.parent).ok_or_else(no_transaction)? };
                 self.comparable(name,t,&slots(t,&f.columns)?,parent,&slots(parent,&f.keys)?)?;
             }
-            if valid { self.validate_rule(t,name)?; }
+            if valid { self.validate_rule(t,name,false)?; }
         }
         if others.is_empty() { return Ok(()); }
         self.keep_table(t.clone())?;
@@ -720,7 +745,7 @@ impl Engine {
             self.comparable(&rule,&c,&slots(&c,&f.columns)?,t,&slots(t,&f.keys)?)?;
             let Some(r) = c.rules.iter_mut().find(|r| r.name == rule) else { continue; };
             // Only the check matters; the constraint of the other table stays as it is.
-            if std::mem::take(&mut r.valid) { self.validate_rule(&mut c,&rule)?; }
+            if std::mem::take(&mut r.valid) { self.validate_rule(&mut c,&rule,false)?; }
         }
         Ok(())
     }
@@ -816,7 +841,7 @@ struct Pending {
 /// statement calls share with it.
 #[derive(Default)]
 pub(super) struct Timing {
-    state:std::sync::Arc<std::sync::Mutex<Pending>>,
+    state:std::sync::Arc<crate::seldom::Seldom<Pending>>,
     /// This transaction's exclusion constraint token, once it has one.
     pub exclusion:std::cell::Cell<Option<u64>>,
 }
@@ -838,6 +863,15 @@ impl Timing {
         self.exclusion.set(None);
     }
 
+    /// For the next transaction.
+    pub fn restart(&mut self) {
+        self.exclusion.set(None);
+        match std::sync::Arc::get_mut(&mut self.state) {
+            Some(state) => state.reset(),
+            None => self.state = Default::default(),
+        }
+    }
+
     /// For the engine of a called routine.
     pub fn share(&self) -> Timing { Timing { state:self.state.clone(),exclusion:Default::default() } }
 
@@ -854,15 +888,17 @@ impl Timing {
     }
 
     /// For a statement that fails, which leaves the modes as they were.
-    pub fn queue_mark(&self) -> constraint_triggers::QueueMark { self.state().queue.mark() }
+    pub fn queue_mark(&self) -> constraint_triggers::QueueMark {
+        if self.state.unused() { Default::default() } else { self.state().queue.mark() }
+    }
 
-    pub fn rewind_queue(&self,to:constraint_triggers::QueueMark) { self.state().queue.rewind(to); }
+    pub fn rewind_queue(&self,to:constraint_triggers::QueueMark) { if !self.state.unused() { self.state().queue.rewind(to); } }
 
-    pub fn queued(&self) -> usize { self.state().queue.len() }
+    pub fn queued(&self) -> usize { if self.state.unused() { return 0; } self.state().queue.len() }
 
-    pub fn waiting(&self) -> bool { self.state().queue.waiting() }
+    pub fn waiting(&self) -> bool { !self.state.unused() && self.state().queue.waiting() }
 
-    pub fn holds(&self,table:u32) -> bool { self.state().queue.holds(table) }
+    pub fn holds(&self,table:u32) -> bool { !self.state.unused() && self.state().queue.holds(table) }
 
     /// Queue an event of a trigger that is deferred now. Gives the variables
     /// back when it is not.
@@ -893,6 +929,7 @@ impl Timing {
 
     /// After the checks that were due have passed.
     fn checked(&self) {
+        if self.state.unused() { return; }
         let mut state = self.state();
         let Pending { modes,queue,.. } = &mut *state;
         queue.checked(|id,initial| !modes.deferred(id,initial));
@@ -902,6 +939,7 @@ impl Timing {
 
     /// The constraints to check now, or all of them for a commit.
     fn due(&self,commit:bool) -> Vec<u32> {
+        if self.state.unused() { return Vec::new(); }
         let state = self.state();
         state.constraints.iter().filter(|(&id,&initial)| commit || !state.modes.deferred(id,initial)).map(|(&id,_)| id).collect()
     }
@@ -918,6 +956,7 @@ impl Timing {
     }
 
     fn clear(&self) {
+        if self.state.unused() { return; }
         let mut state = self.state();
         state.constraints.clear();
         state.foreign.clear();
@@ -984,7 +1023,7 @@ impl Engine {
         if let Err(e) = self.recheck(false).and_then(|_| self.fire_events(false)) { self.timing.state().modes = saved; return Err(e); }
         self.timing.checked();
         let mut result = QueryResult::command("SET CONSTRAINTS".to_string());
-        if !self.explicit {
+        if !self.explicit && !self.implicit_block && !self.stack.nested() {
             result = result.with_notice("WARNING",SqlError::new("25P01","SET CONSTRAINTS can only be used in transaction blocks".to_string()));
         }
         Ok(result)

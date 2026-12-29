@@ -131,7 +131,7 @@ impl Events {
         for ((line,row),tid) in rows.into_iter().zip(tids) {
             db.note_write(oid,None,Some(tid))?;
             self.waiting.failed = Some(line);
-            self.follow(db,(None,Some(tid),None),None,Some(row),&[],None)?;
+            self.follow(db,(None,Some(tid),None),false,None,Some(row),&[],None)?;
             self.at = Some(tid);
         }
         self.waiting.failed = None;

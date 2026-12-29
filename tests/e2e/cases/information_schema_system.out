@@ -1,0 +1,368 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP SCHEMA IF EXISTS sr_s CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+-- setup
+DROP ROLE IF EXISTS sr_role;
+--
+(setup: output not checked)
+
+=== #3 (line 6)
+select table_schema, table_type, is_insertable_into, is_typed, count(*) from information_schema.tables where table_schema in ('pg_catalog', 'information_schema') and table_name not in ('sql_features', 'sql_implementation_info', 'sql_parts', 'sql_sizing', 'pg_shmem_allocations', 'pg_backend_memory_contexts') group by 1,2,3,4 order by 1,2,3,4;
+--
+columns: table_schema (name 19) | table_type (varchar 1043) | is_insertable_into (varchar 1043) | is_typed (varchar 1043) | count (int8 20)
+row: information_schema | VIEW | NO | NO | 65
+row: pg_catalog | BASE TABLE | YES | NO | 64
+row: pg_catalog | VIEW | NO | NO | 74
+row: pg_catalog | VIEW | YES | NO | 2
+tag: SELECT 4
+
+=== #4 (line 7)
+select * from information_schema.tables where table_name in ('pg_class','pg_views','pg_authid','tables','pg_statistic','pg_settings','pg_largeobject') order by table_name;
+--
+columns: table_catalog (name 19) | table_schema (name 19) | table_name (name 19) | table_type (varchar 1043) | self_referencing_column_name (name 19) | reference_generation (varchar 1043) | user_defined_type_catalog (name 19) | user_defined_type_schema (name 19) | user_defined_type_name (name 19) | is_insertable_into (varchar 1043) | is_typed (varchar 1043) | commit_action (varchar 1043)
+row: rattledb | pg_catalog | pg_authid | BASE TABLE | NULL | NULL | NULL | NULL | NULL | YES | NO | NULL
+row: rattledb | pg_catalog | pg_class | BASE TABLE | NULL | NULL | NULL | NULL | NULL | YES | NO | NULL
+row: rattledb | pg_catalog | pg_largeobject | BASE TABLE | NULL | NULL | NULL | NULL | NULL | YES | NO | NULL
+row: rattledb | pg_catalog | pg_settings | VIEW | NULL | NULL | NULL | NULL | NULL | NO | NO | NULL
+row: rattledb | pg_catalog | pg_statistic | BASE TABLE | NULL | NULL | NULL | NULL | NULL | YES | NO | NULL
+row: rattledb | pg_catalog | pg_views | VIEW | NULL | NULL | NULL | NULL | NULL | NO | NO | NULL
+row: rattledb | information_schema | tables | VIEW | NULL | NULL | NULL | NULL | NULL | NO | NO | NULL
+tag: SELECT 7
+
+=== #5 (line 8)
+select table_schema, count(*), md5(string_agg(concat_ws(' ', table_name, table_type, is_insertable_into), ',' order by table_name collate "C")) from information_schema.tables where table_schema in ('pg_catalog', 'information_schema') and table_name not in ('sql_features', 'sql_implementation_info', 'sql_parts', 'sql_sizing', 'pg_shmem_allocations', 'pg_backend_memory_contexts') group by 1 order by 1;
+--
+columns: table_schema (name 19) | count (int8 20) | md5 (text 25)
+row: information_schema | 65 | 034b82afd62dba04a94f880575b6dc3f
+row: pg_catalog | 140 | 1cc96d29240fa9893903f961af7f7839
+tag: SELECT 2
+
+=== #6 (line 9)
+select table_schema, count(*), md5(string_agg(concat_ws(' ', table_name, column_name, ordinal_position, is_nullable, data_type, udt_name, domain_name, is_updatable), ',' order by table_name collate "C", ordinal_position)) from information_schema.columns where table_schema in ('pg_catalog', 'information_schema') and table_name not in ('sql_features', 'sql_implementation_info', 'sql_parts', 'sql_sizing', 'pg_shmem_allocations', 'pg_backend_memory_contexts') group by 1 order by 1;
+--
+columns: table_schema (name 19) | count (int8 20) | md5 (text 25)
+row: information_schema | 675 | 5cfa0e6d230cd88a01c3ca23fd26d174
+row: pg_catalog | 1364 | 6576b5bd2ac6d3ddd7c067f0b75b500d
+tag: SELECT 2
+
+=== #7 (line 10)
+select * from information_schema.columns where table_name = 'pg_class' and ordinal_position in (1,2,8,17,28,33,34) order by ordinal_position;
+--
+columns: table_catalog (name 19) | table_schema (name 19) | table_name (name 19) | column_name (name 19) | ordinal_position (int4 23) | column_default (varchar 1043) | is_nullable (varchar 1043) | data_type (varchar 1043) | character_maximum_length (int4 23) | character_octet_length (int4 23) | numeric_precision (int4 23) | numeric_precision_radix (int4 23) | numeric_scale (int4 23) | datetime_precision (int4 23) | interval_type (varchar 1043) | interval_precision (int4 23) | character_set_catalog (name 19) | character_set_schema (name 19) | character_set_name (name 19) | collation_catalog (name 19) | collation_schema (name 19) | collation_name (name 19) | domain_catalog (name 19) | domain_schema (name 19) | domain_name (name 19) | udt_catalog (name 19) | udt_schema (name 19) | udt_name (name 19) | scope_catalog (name 19) | scope_schema (name 19) | scope_name (name 19) | maximum_cardinality (int4 23) | dtd_identifier (name 19) | is_self_referencing (varchar 1043) | is_identity (varchar 1043) | identity_generation (varchar 1043) | identity_start (varchar 1043) | identity_increment (varchar 1043) | identity_maximum (varchar 1043) | identity_minimum (varchar 1043) | identity_cycle (varchar 1043) | is_generated (varchar 1043) | generation_expression (varchar 1043) | is_updatable (varchar 1043)
+row: rattledb | pg_catalog | pg_class | oid | 1 | NULL | NO | oid | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | oid | NULL | NULL | NULL | NULL | 1 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | YES
+row: rattledb | pg_catalog | pg_class | relname | 2 | NULL | NO | name | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | C | NULL | NULL | NULL | rattledb | pg_catalog | name | NULL | NULL | NULL | NULL | 2 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | YES
+row: rattledb | pg_catalog | pg_class | relfilenode | 8 | NULL | NO | oid | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | oid | NULL | NULL | NULL | NULL | 8 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | YES
+row: rattledb | pg_catalog | pg_class | relkind | 17 | NULL | NO | "\"char\"" | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | char | NULL | NULL | NULL | NULL | 17 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | YES
+row: rattledb | pg_catalog | pg_class | relrewrite | 28 | NULL | NO | oid | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | oid | NULL | NULL | NULL | NULL | 28 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | YES
+row: rattledb | pg_catalog | pg_class | relpartbound | 33 | NULL | YES | pg_node_tree | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | C | NULL | NULL | NULL | rattledb | pg_catalog | pg_node_tree | NULL | NULL | NULL | NULL | 33 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | YES
+tag: SELECT 6
+
+=== #8 (line 11)
+select * from information_schema.columns where table_name = 'pg_settings' order by ordinal_position limit 6;
+--
+columns: table_catalog (name 19) | table_schema (name 19) | table_name (name 19) | column_name (name 19) | ordinal_position (int4 23) | column_default (varchar 1043) | is_nullable (varchar 1043) | data_type (varchar 1043) | character_maximum_length (int4 23) | character_octet_length (int4 23) | numeric_precision (int4 23) | numeric_precision_radix (int4 23) | numeric_scale (int4 23) | datetime_precision (int4 23) | interval_type (varchar 1043) | interval_precision (int4 23) | character_set_catalog (name 19) | character_set_schema (name 19) | character_set_name (name 19) | collation_catalog (name 19) | collation_schema (name 19) | collation_name (name 19) | domain_catalog (name 19) | domain_schema (name 19) | domain_name (name 19) | udt_catalog (name 19) | udt_schema (name 19) | udt_name (name 19) | scope_catalog (name 19) | scope_schema (name 19) | scope_name (name 19) | maximum_cardinality (int4 23) | dtd_identifier (name 19) | is_self_referencing (varchar 1043) | is_identity (varchar 1043) | identity_generation (varchar 1043) | identity_start (varchar 1043) | identity_increment (varchar 1043) | identity_maximum (varchar 1043) | identity_minimum (varchar 1043) | identity_cycle (varchar 1043) | is_generated (varchar 1043) | generation_expression (varchar 1043) | is_updatable (varchar 1043)
+row: rattledb | pg_catalog | pg_settings | name | 1 | NULL | YES | text | NULL | 1073741824 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | text | NULL | NULL | NULL | NULL | 1 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | NO
+row: rattledb | pg_catalog | pg_settings | setting | 2 | NULL | YES | text | NULL | 1073741824 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | text | NULL | NULL | NULL | NULL | 2 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | NO
+row: rattledb | pg_catalog | pg_settings | unit | 3 | NULL | YES | text | NULL | 1073741824 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | text | NULL | NULL | NULL | NULL | 3 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | NO
+row: rattledb | pg_catalog | pg_settings | category | 4 | NULL | YES | text | NULL | 1073741824 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | text | NULL | NULL | NULL | NULL | 4 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | NO
+row: rattledb | pg_catalog | pg_settings | short_desc | 5 | NULL | YES | text | NULL | 1073741824 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | text | NULL | NULL | NULL | NULL | 5 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | NO
+row: rattledb | pg_catalog | pg_settings | extra_desc | 6 | NULL | YES | text | NULL | 1073741824 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | rattledb | pg_catalog | text | NULL | NULL | NULL | NULL | 6 | NO | NO | NULL | NULL | NULL | NULL | NULL | NO | NEVER | NULL | NO
+tag: SELECT 6
+
+=== #9 (line 12)
+select column_name, data_type, is_nullable, udt_name, domain_name from information_schema.columns where table_schema = 'information_schema' and table_name = 'schemata' order by ordinal_position;
+--
+columns: column_name (name 19) | data_type (varchar 1043) | is_nullable (varchar 1043) | udt_name (name 19) | domain_name (name 19)
+row: catalog_name | name | YES | name | sql_identifier
+row: schema_name | name | YES | name | sql_identifier
+row: schema_owner | name | YES | name | sql_identifier
+row: default_character_set_catalog | name | YES | name | sql_identifier
+row: default_character_set_schema | name | YES | name | sql_identifier
+row: default_character_set_name | name | YES | name | sql_identifier
+row: sql_path | character varying | YES | varchar | character_data
+tag: SELECT 7
+
+=== #10 (line 13)
+select is_updatable, is_nullable, table_schema, count(*) from information_schema.columns where table_schema in ('pg_catalog', 'information_schema') and table_name not in ('sql_features', 'sql_implementation_info', 'sql_parts', 'sql_sizing', 'pg_shmem_allocations', 'pg_backend_memory_contexts') group by 1,2,3 order by 1,2,3;
+--
+columns: is_updatable (varchar 1043) | is_nullable (varchar 1043) | table_schema (name 19) | count (int8 20)
+row: NO | YES | information_schema | 675
+row: NO | YES | pg_catalog | 762
+row: YES | NO | pg_catalog | 509
+row: YES | YES | pg_catalog | 93
+tag: SELECT 4
+
+=== #11 (line 14)
+select data_type, udt_name, domain_name, collation_schema, collation_name, character_maximum_length, numeric_precision, numeric_precision_radix, numeric_scale, datetime_precision, count(*) from information_schema.columns where table_schema in ('pg_catalog', 'information_schema') and table_name not in ('sql_features', 'sql_implementation_info', 'sql_parts', 'sql_sizing', 'pg_shmem_allocations', 'pg_backend_memory_contexts') group by 1,2,3,4,5,6,7,8,9,10 order by 1,2,3,4,5;
+--
+columns: data_type (varchar 1043) | udt_name (name 19) | domain_name (name 19) | collation_schema (name 19) | collation_name (name 19) | character_maximum_length (int4 23) | numeric_precision (int4 23) | numeric_precision_radix (int4 23) | numeric_scale (int4 23) | datetime_precision (int4 23) | count (int8 20)
+row: "\"char\"" | char | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 43
+row: ARRAY | _aclitem | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 14
+row: ARRAY | _bool | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 1
+row: ARRAY | _char | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 3
+row: ARRAY | _float4 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 11
+row: ARRAY | _float8 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 2
+row: ARRAY | _int2 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 3
+row: ARRAY | _name | NULL | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 4
+row: ARRAY | _oid | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 9
+row: ARRAY | _pg_statistic | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 1
+row: ARRAY | _regtype | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 2
+row: ARRAY | _text | NULL | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 23
+row: ARRAY | _text | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 6
+row: ARRAY | int2vector | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 6
+row: ARRAY | oidvector | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 5
+row: anyarray | anyarray | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 14
+row: bigint | int8 | NULL | NULL | NULL | NULL | 64 | 2 | 0 | NULL | 250
+row: boolean | bool | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 132
+row: bytea | bytea | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 2
+row: character varying | varchar | character_data | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 90
+row: character varying | varchar | yes_or_no | pg_catalog | C | 3 | NULL | NULL | NULL | NULL | 48
+row: double precision | float8 | NULL | NULL | NULL | NULL | 53 | 2 | NULL | NULL | 18
+row: inet | inet | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 2
+row: integer | int4 | cardinal_number | NULL | NULL | NULL | 32 | 2 | 0 | NULL | 73
+row: integer | int4 | NULL | NULL | NULL | NULL | 32 | 2 | 0 | NULL | 64
+row: interval | interval | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 6 | 5
+row: name | name | sql_identifier | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 448
+row: name | name | NULL | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 150
+row: numeric | numeric | NULL | NULL | NULL | NULL | NULL | 10 | NULL | NULL | 2
+row: oid | oid | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 284
+row: pg_dependencies | pg_dependencies | NULL | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 2
+row: pg_lsn | pg_lsn | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 16
+row: pg_mcv_list | pg_mcv_list | NULL | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 1
+row: pg_ndistinct | pg_ndistinct | NULL | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 2
+row: pg_node_tree | pg_node_tree | NULL | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 16
+row: real | float4 | NULL | NULL | NULL | NULL | 24 | 2 | NULL | NULL | 13
+row: regproc | regproc | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 35
+row: regtype | regtype | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 1
+row: smallint | int2 | NULL | NULL | NULL | NULL | 16 | 2 | 0 | NULL | 29
+row: text | text | NULL | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | 38
+row: text | text | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 102
+row: timestamp with time zone | timestamptz | time_stamp | NULL | NULL | NULL | NULL | NULL | NULL | 2 | 3
+row: timestamp with time zone | timestamptz | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 6 | 55
+row: xid | xid | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 11
+tag: SELECT 44
+
+=== #12 (line 15)
+select table_schema, check_option, is_updatable, is_insertable_into, is_trigger_updatable, count(*) from information_schema.views where table_schema in ('pg_catalog', 'information_schema') and table_name not in ('sql_features', 'sql_implementation_info', 'sql_parts', 'sql_sizing', 'pg_shmem_allocations', 'pg_backend_memory_contexts') group by 1,2,3,4,5 order by 1,2,3,4;
+--
+columns: table_schema (name 19) | check_option (varchar 1043) | is_updatable (varchar 1043) | is_insertable_into (varchar 1043) | is_trigger_updatable (varchar 1043) | count (int8 20)
+row: information_schema | NONE | NO | NO | NO | 65
+row: pg_catalog | NONE | NO | NO | NO | 74
+row: pg_catalog | NONE | YES | YES | NO | 2
+tag: SELECT 3
+
+=== #13 (line 16)
+select table_name from information_schema.tables where table_type = 'VIEW' and is_insertable_into = 'YES' and table_schema = 'pg_catalog' order by 1;
+--
+columns: table_name (name 19)
+row: pg_group
+row: pg_stat_database_conflicts
+tag: SELECT 2
+
+=== #14 (line 17)
+select * from information_schema.column_domain_usage where table_schema = 'information_schema' and table_name in ('tables', 'schemata') order by 1,2,3,4,5,6,7;
+--
+columns: domain_catalog (name 19) | domain_schema (name 19) | domain_name (name 19) | table_catalog (name 19) | table_schema (name 19) | table_name (name 19) | column_name (name 19)
+row: rattledb | information_schema | character_data | rattledb | information_schema | schemata | sql_path
+row: rattledb | information_schema | character_data | rattledb | information_schema | tables | commit_action
+row: rattledb | information_schema | character_data | rattledb | information_schema | tables | reference_generation
+row: rattledb | information_schema | character_data | rattledb | information_schema | tables | table_type
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | schemata | catalog_name
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | schemata | default_character_set_catalog
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | schemata | default_character_set_name
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | schemata | default_character_set_schema
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | schemata | schema_name
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | schemata | schema_owner
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | tables | self_referencing_column_name
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | tables | table_catalog
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | tables | table_name
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | tables | table_schema
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | tables | user_defined_type_catalog
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | tables | user_defined_type_name
+row: rattledb | information_schema | sql_identifier | rattledb | information_schema | tables | user_defined_type_schema
+row: rattledb | information_schema | yes_or_no | rattledb | information_schema | tables | is_insertable_into
+row: rattledb | information_schema | yes_or_no | rattledb | information_schema | tables | is_typed
+tag: SELECT 19
+
+=== #15 (line 18)
+select count(*) from information_schema.tables where table_schema = 'pg_toast';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #16 (line 20)
+create role sr_role;
+--
+tag: CREATE ROLE
+
+=== #17 (line 21)
+create schema sr_s;
+--
+tag: CREATE SCHEMA
+
+=== #18 (line 23)
+-- multi
+create domain sr_s.d as int; create domain sr_s.e as sr_s.d;
+-- end
+--
+tag: CREATE DOMAIN
+tag: CREATE DOMAIN
+
+=== #19 (line 25)
+create table sr_s.t(a sr_s.d, b sr_s.e, c sr_s.d[], x int);
+--
+tag: CREATE TABLE
+
+=== #20 (line 27)
+-- multi
+create table sr_s.t2(a int); create view sr_s.v as select a, x from sr_s.t;
+-- end
+--
+tag: CREATE TABLE
+tag: CREATE VIEW
+
+=== #21 (line 29)
+create materialized view sr_s.m as select a from sr_s.t;
+--
+tag: SELECT 0
+
+=== #22 (line 31)
+-- multi
+grant usage on schema sr_s to sr_role; grant select on sr_s.t2 to sr_role; grant select(x), insert(a) on sr_s.t to sr_role;
+-- end
+--
+tag: GRANT
+tag: GRANT
+tag: GRANT
+
+=== #23 (line 33)
+select * from information_schema.column_domain_usage where table_schema = 'sr_s' order by 3,6,7;
+--
+columns: domain_catalog (name 19) | domain_schema (name 19) | domain_name (name 19) | table_catalog (name 19) | table_schema (name 19) | table_name (name 19) | column_name (name 19)
+row: rattledb | sr_s | d | rattledb | sr_s | t | a
+row: rattledb | sr_s | d | rattledb | sr_s | v | a
+row: rattledb | sr_s | e | rattledb | sr_s | t | b
+tag: SELECT 3
+
+=== #24 (line 34)
+select * from information_schema.domain_udt_usage where domain_schema = 'sr_s' order by 1,2,3,4,5,6;
+--
+columns: udt_catalog (name 19) | udt_schema (name 19) | udt_name (name 19) | domain_catalog (name 19) | domain_schema (name 19) | domain_name (name 19)
+row: rattledb | pg_catalog | int4 | rattledb | sr_s | d
+row: rattledb | sr_s | d | rattledb | sr_s | e
+tag: SELECT 2
+
+=== #25 (line 35)
+set role sr_role;
+--
+tag: SET
+
+=== #26 (line 36)
+select table_name from information_schema.tables where table_schema='sr_s' order by 1;
+--
+columns: table_name (name 19)
+row: t
+row: t2
+tag: SELECT 2
+
+=== #27 (line 37)
+select table_name, column_name, column_default from information_schema.columns where table_schema='sr_s' order by 1,2;
+--
+columns: table_name (name 19) | column_name (name 19) | column_default (varchar 1043)
+row: t | a | NULL
+row: t | x | NULL
+row: t2 | a | NULL
+tag: SELECT 3
+
+=== #28 (line 38)
+select table_name from information_schema.views where table_schema='sr_s' order by 1;
+--
+columns: table_name (name 19)
+tag: SELECT 0
+
+=== #29 (line 39)
+select * from information_schema.column_domain_usage where table_schema = 'sr_s' order by 3,6,7;
+--
+columns: domain_catalog (name 19) | domain_schema (name 19) | domain_name (name 19) | table_catalog (name 19) | table_schema (name 19) | table_name (name 19) | column_name (name 19)
+tag: SELECT 0
+
+=== #30 (line 40)
+select constraint_name from information_schema.table_constraints where table_schema='sr_s' order by 1;
+--
+columns: constraint_name (name 19)
+tag: SELECT 0
+
+=== #31 (line 41)
+reset role;
+--
+tag: RESET
+
+=== #32 (line 43)
+-- multi
+drop schema sr_s cascade; drop role sr_role;
+-- end
+--
+notice: NOTICE 00000 drop cascades to 6 other objects
+tag: DROP SCHEMA
+tag: DROP ROLE
+
+=== #33 (line 46)
+create role sr_role;
+--
+tag: CREATE ROLE
+
+=== #34 (line 47)
+set role sr_role;
+--
+tag: SET
+
+=== #35 (line 48)
+select table_schema, table_type, is_insertable_into, is_typed, count(*) from information_schema.tables where table_schema in ('pg_catalog', 'information_schema') and table_name not in ('sql_features', 'sql_implementation_info', 'sql_parts', 'sql_sizing', 'pg_shmem_allocations', 'pg_backend_memory_contexts') group by 1,2,3,4 order by 1,2,3,4;
+--
+columns: table_schema (name 19) | table_type (varchar 1043) | is_insertable_into (varchar 1043) | is_typed (varchar 1043) | count (int8 20)
+row: information_schema | VIEW | NO | NO | 59
+row: pg_catalog | BASE TABLE | YES | NO | 59
+row: pg_catalog | VIEW | NO | NO | 68
+row: pg_catalog | VIEW | YES | NO | 2
+tag: SELECT 4
+
+=== #36 (line 49)
+select table_schema, count(*), md5(string_agg(concat_ws(' ', table_name, table_type, is_insertable_into), ',' order by table_name collate "C")) from information_schema.tables where table_schema in ('pg_catalog', 'information_schema') and table_name not in ('sql_features', 'sql_implementation_info', 'sql_parts', 'sql_sizing', 'pg_shmem_allocations', 'pg_backend_memory_contexts') group by 1 order by 1;
+--
+columns: table_schema (name 19) | count (int8 20) | md5 (text 25)
+row: information_schema | 59 | 9f758af740b6e9358cd64d659634579f
+row: pg_catalog | 129 | 1073987c7c71f659ab044f699f9cc352
+tag: SELECT 2
+
+=== #37 (line 50)
+select table_schema, count(*), md5(string_agg(concat_ws(' ', table_name, column_name, ordinal_position, is_nullable, data_type, udt_name, domain_name, is_updatable), ',' order by table_name collate "C", ordinal_position)) from information_schema.columns where table_schema in ('pg_catalog', 'information_schema') and table_name not in ('sql_features', 'sql_implementation_info', 'sql_parts', 'sql_sizing', 'pg_shmem_allocations', 'pg_backend_memory_contexts') group by 1 order by 1;
+--
+columns: table_schema (name 19) | count (int8 20) | md5 (text 25)
+row: information_schema | 633 | 23f93df7d78c73ca2cb05ec36c08523a
+row: pg_catalog | 1267 | 2574dcad93f52795b048ba00483ee274
+tag: SELECT 2
+
+=== #38 (line 51)
+select count(*) from information_schema.column_domain_usage where table_schema in ('pg_catalog', 'information_schema');
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #39 (line 52)
+reset role;
+--
+tag: RESET
+
+=== #40 (line 53)
+drop role sr_role;
+--
+tag: DROP ROLE

@@ -222,7 +222,9 @@ impl Engine {
         let other = || SqlError::new("42804", "cannot assign non-composite value to a record variable".to_string());
         if value.is_null() {
             if let Some(fields) = &mut v.fields {
-                for f in fields { f.value = Value::Null; }
+                for f in fields.iter_mut() { f.value = Value::Null; }
+                // A `record` then has no structure any more.
+                if v.ty.oid() == 2249 { fields.clear(); }
             }
             v.present(false);
         } else if v.ty.oid() == 2249 {
@@ -243,6 +245,19 @@ impl Engine {
             let value = if matches!(value, Value::Record(..) | Value::Text(_)) { value } else {
                 text = Value::Text(self.settings.format(value).unwrap_or_default());
                 &text
+            };
+            // PL/pgSQL goes by the position: what the value doesn't have is NULL,
+            // and what is too much is left out.
+            let fitted;
+            let value = match (value, &v.fields) {
+                (Value::Record(oid, parts, _), Some(fields)) if *oid != v.ty.oid() && parts.len() != fields.len() && !self.row_descends(*oid, v.ty.oid()) => {
+                    let mut parts = parts.as_ref().clone();
+                    parts.truncate(fields.len());
+                    for f in fields.iter().skip(parts.len()) { parts.push((f.ty, Value::Null)); }
+                    fitted = Value::record(2249, parts, None);
+                    &fitted
+                }
+                _ => value,
             };
             let Value::Record(_, parts, _) = self.named_value(v.ty, value)? else { return Err(other()); };
             if let Some(fields) = &mut v.fields {

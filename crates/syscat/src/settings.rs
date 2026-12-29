@@ -65,7 +65,7 @@ fn order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 /// Every parameter, sorted by lower-case name.
 pub fn all() -> &'static [Setting] { &SETTINGS }
 
-static SETTINGS: [Setting; 230] = [
+static SETTINGS: [Setting; 233] = [
     row("allow_in_place_tablespaces", Bool, "superuser", "", "off", ("", ""), "", "Developer Options",
         "Allows tablespaces directly inside pg_tblspc, for testing.", "", Fixed),
     row("allow_system_table_mods", Bool, "superuser", "", "off", ("", ""), "", "Developer Options",
@@ -386,6 +386,10 @@ static SETTINGS: [Setting; 230] = [
         "Sets the threshold used by the <% operator.", "Valid range is 0.0 .. 1.0.", Used),
     row("plan_cache_mode", Enum, "user", "", "auto", ("", ""), "auto,force_generic_plan,force_custom_plan", "Query Tuning / Other Planner Options",
         "Controls the planner's selection of custom or generic plan.", "Prepared statements can have custom and generic plans, and the planner will attempt to choose which is better.  This can be set to override the default behavior.", Free),
+    row("plpgsql.check_asserts", Bool, "user", "", "on", ("", ""), "", "Customized Options",
+        "Perform checks given in ASSERT statements.", "", Used),
+    row("plpgsql.variable_conflict", Enum, "superuser", "", "error", ("", ""), "error,use_variable,use_column", "Customized Options",
+        "Sets handling of conflicts between PL/pgSQL variable names and table column names.", "", Used),
     row("port", Int, "postmaster", "", "5432", ("1", "65535"), "", "Connections and Authentication / Connection Settings",
         "Sets the TCP port the server listens on.", "", Server),
     row("quote_all_identifiers", Bool, "user", "", "off", ("", ""), "", "Version and Platform Compatibility / Previous PostgreSQL Versions",
@@ -404,7 +408,7 @@ static SETTINGS: [Setting; 230] = [
         "Sets the planner's estimate of the cost of a sequentially fetched disk page.", "", Free),
     row("server_encoding", Text, "internal", "", "UTF8", ("", ""), "", "Preset Options",
         "Shows the server (database) character set encoding.", "", Server),
-    row("server_version", Text, "internal", "", "17.11 (rattleDB 0.5.1-alpha)", ("", ""), "", "Preset Options",
+    row("server_version", Text, "internal", "", "17.11 (rattleDB 0.6.0-alpha)", ("", ""), "", "Preset Options",
         "Shows the server version.", "", Server),
     row("server_version_num", Int, "internal", "", "170011", ("170011", "170011"), "", "Preset Options",
         "Shows the server version as an integer.", "", Server),
@@ -478,6 +482,8 @@ static SETTINGS: [Setting; 230] = [
         "Sets the maximum allowed duration of any transaction within a session (not a prepared transaction).", "A value of 0 turns off the timeout.", Used),
     row("transform_null_equals", Bool, "user", "", "off", ("", ""), "", "Version and Platform Compatibility / Other Platforms and Clients",
         "Treats \"expr=NULL\" as \"expr IS NULL\".", "When turned on, expressions of the form expr = NULL (or NULL = expr) are treated as expr IS NULL, that is, they return true if expr evaluates to the null value, and false otherwise. The correct behavior of expr = NULL is to always return null (unknown).", Fixed),
+    row("unix_socket_directories", Text, "postmaster", "", "", ("", ""), "", "Connections and Authentication / Connection Settings",
+        "Sets the directories where Unix-domain sockets will be created.", "", Server),
     row("update_process_title", Bool, "superuser", "", "on", ("", ""), "", "Reporting and Logging / Process Title",
         "Updates the process title to show the active SQL command.", "Enables updating of the process title every time a new SQL command is received by the server.", Free),
     row("vacuum_buffer_usage_limit", Int, "user", "kB", "2048", ("0", "16777216"), "", "Resource Usage / Memory",

@@ -31,7 +31,7 @@ impl Txn {
         self.insert_bytes(rel, rows)
     }
 
-    fn insert_bytes(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
+    pub(crate) fn insert_bytes(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
         if !self.private.enabled { return self.insert_stored(rel, rows); }
         let mut tids = Vec::with_capacity(rows.len());
         let mut new = Vec::with_capacity(rows.len());
@@ -54,11 +54,10 @@ impl Txn {
                 run.push(bytes);
                 continue;
             }
-            if !run.is_empty() { tids.extend(self.insert_run(rel, &run)?); }
-            run.clear();
+            if !run.is_empty() { tids.extend(self.insert_run(rel, std::mem::take(&mut run))?); }
             tids.push(self.put_bytes(rel, None, &bytes)?);
         }
-        if !run.is_empty() { tids.extend(self.insert_run(rel, &run)?); }
+        if !run.is_empty() { tids.extend(self.insert_run(rel, run)?); }
         Ok(tids)
     }
 
@@ -109,14 +108,14 @@ impl Txn {
     /// A key as the index holds it.
     pub fn encoded_key(&self, index: u32, key: &[Value]) -> Result<Vec<u8>, SqlError> {
         match &self.snapshot {
-            Some(view) => view.encoded_key(index, key),
+            Some(_) => self.view()?.encoded_key(index, key),
             None => self.tree(index)?.1.specification().key(key),
         }
     }
 
     /// Whether the index has this encoded key, in what this transaction sees.
     pub fn has_key(&self, index: u32, key: &[u8]) -> Result<bool, SqlError> {
-        match &self.snapshot {
+        match self.sight(index)? {
             Some(view) => Ok(view.key_tid(index, key)?.is_some()),
             None => self.tree(index)?.1.has(key),
         }
@@ -124,10 +123,8 @@ impl Txn {
 
     /// Whether an index has none of these encoded keys, which are in order.
     pub fn lacks_keys(&self, index: u32, keys: &[&Vec<u8>]) -> Result<bool, SqlError> {
-        if let Some(view) = &self.snapshot { return view.lacks(index, keys); }
-        let tree = self.tree(index)?.1;
-        for key in keys { if tree.has(key)? { return Ok(false); } }
-        Ok(true)
+        if let Some(view) = self.sight(index)? { return view.lacks(index, keys); }
+        self.tree(index)?.1.lacks(keys)
     }
 
     /// The lock of an encoded key, if a new row needs one.
@@ -144,7 +141,7 @@ impl Txn {
         let Some(l) = self.locks.as_ref().filter(|_| from < keys.len()) else { return Ok(keys.len()); };
         // An inserter has its ID before it can wait, as in PostgreSQL.
         self.assign_xid()?;
-        Ok(l.take_free(keys, from))
+        Ok(l.take_free(keys, from, locks::UPDATE))
     }
 
     /// Lock one key, waiting for it.

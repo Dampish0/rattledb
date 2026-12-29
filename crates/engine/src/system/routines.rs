@@ -13,7 +13,7 @@ pub(crate) fn routine_return(f: &plpgsql::Routine) -> u32 {
 }
 
 /// The planner estimates a routine declares, or PostgreSQL's defaults.
-fn cost(f: &plpgsql::Routine) -> f32 { f.cost.as_ref().and_then(|n| n.parse().ok()).unwrap_or(100.0) }
+pub(crate) fn routine_cost(f: &plpgsql::Routine) -> f32 { f.cost.as_ref().and_then(|n| n.parse().ok()).unwrap_or(100.0) }
 
 fn rows_estimate(f: &plpgsql::Routine) -> f32 { f.rows.as_ref().and_then(|n| n.parse().ok()).unwrap_or(1000.0) }
 
@@ -72,7 +72,7 @@ impl Engine {
         if f.strict { flags.push("STRICT".to_string()); }
         if f.definer { flags.push("SECURITY DEFINER".to_string()); }
         if f.leakproof { flags.push("LEAKPROOF".to_string()); }
-        if cost(f)!=100.0 { flags.push(format!("COST {}",cost(f))); }
+        if routine_cost(f)!=100.0 { flags.push(format!("COST {}",routine_cost(f))); }
         if f.set && rows_estimate(f)!=1000.0 { flags.push(format!("ROWS {}",rows_estimate(f))); }
         if !flags.is_empty() { sql.push_str(&format!(" {}\n",flags.join(" "))); }
         sql.push_str(&routine_options::definition_lines(f));
@@ -161,7 +161,7 @@ impl Engine {
                     ("provariadic",id(variadic)),("prosrc",text(if f.language=="aggregate" {"aggregate_dummy"} else {source})),("proisstrict",B(f.strict)),("proretset",B(f.set)),
                     ("provolatile",text(f.volatility.get(..1).unwrap_or("v"))),("prosecdef",B(f.definer)),
                     ("proparallel",text(f.parallel.get(..1).unwrap_or("u"))),("proleakproof",B(f.leakproof)),
-                    ("procost",Value::Float4(cost(f))),("prorows",Value::Float4(if f.set { rows_estimate(f) } else { 0.0 })),
+                    ("procost",Value::Float4(routine_cost(f))),("prorows",Value::Float4(if f.set { rows_estimate(f) } else { 0.0 })),
                     ("prosupport",id(0))]);
             }
         }

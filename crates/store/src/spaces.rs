@@ -342,10 +342,7 @@ impl Txn {
     /// Insert or replace a cluster-wide catalog entry (roles, databases).
     pub fn catalog_put_shared(&mut self, key: u32, value: &[u8]) -> Result<(), SqlError> {
         // The private set can't hold what every database reads.
-        if self.private.definitions {
-            self.deny();
-            return Err(SqlError::new("25006", "cannot execute the statement on private definitions".to_string()));
-        }
+        if self.private.definitions { return Err(self.refuse_shared()); }
         let db = self.shared()?;
         let mut s = db.lock()?;
         if entries::find(&mut s, Name::Catalog(self.space, key))?.is_some() { return Err(corrupt()); }
@@ -373,7 +370,7 @@ impl Txn {
     /// Scan this database's and the shared engine entries, in heap order.
     pub fn catalog_scan(&self) -> Result<Vec<(u32, Vec<u8>)>, SqlError> {
         let mut rows = match &self.snapshot {
-            Some(view) => view.definitions().iter().map(|(k, v)| (*k, v.to_vec())).collect(),
+            Some(_) => self.view()?.definitions().iter().map(|(k, v)| (*k, v.to_vec())).collect(),
             None => self.partition_rows(None)?,
         };
         self.temp.catalog(&mut rows);
@@ -391,6 +388,9 @@ impl Txn {
         let before = self.view()?.definitions().get(&key).cloned();
         let after = value.map(|v| Arc::new(v.to_vec()));
         if before.is_none() && after.is_none() { return Ok(()); }
+        // Statements that other sessions write beside never get here with a
+        // shared entry. The only writer of one database may, but not of all.
+        if self.solitary() && before.is_some() && self.shares(key)? { return Err(self.refuse_shared()); }
         // The record of a table that others may be using, without its lock.
         if self.has_relation(key) && !self.created(key) && !self.alters(key) {
             self.deny();
@@ -398,6 +398,18 @@ impl Txn {
         }
         self.local_write = true;
         self.append_private(Edit::Define(key, before.clone(), after.clone()), Change::Define(key, before, after))
+    }
+
+    fn refuse_shared(&self) -> SqlError {
+        self.refuse();
+        SqlError::new("25006", "cannot execute the statement on private definitions".to_string())
+    }
+
+    /// Whether the catalog entry is one of the whole cluster.
+    fn shares(&self, key: u32) -> Result<bool, SqlError> {
+        let owner = self.sequencer()?;
+        let mut s = owner.shared().lock()?;
+        Ok(entries::find(&mut s, Name::Catalog(SHARED_SPACE, key))?.is_some())
     }
 
     /// The bytes of one catalog entry of this database or the cluster.

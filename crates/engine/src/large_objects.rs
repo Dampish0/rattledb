@@ -174,11 +174,12 @@ pub(super) fn pages(source: Source, l: Layout, loid: u32) -> Res<Vec<(Tid,i32,Ve
     page_rows(source,l,loid,0,i32::MAX)
 }
 
-/// Writes one row in place of `old`, keeping the index on its address.
+/// Writes one row in place of `old`, keeping the index on its address. In a
+/// private write set the row only moves at COMMIT, so the change names the key.
 fn put(tx: &mut store::Txn, heap: u32, index: u32, key: &[Value], old: Option<Tid>, row: &[Value]) -> Res<()> {
     match old {
         Some(tid) => {
-            let moved = tx.update(heap,tid,row)?;
+            let moved = tx.rewrite(heap,tid,row,vec![(index,key.to_vec())])?;
             if moved != tid {
                 tx.index_edit(index,key,tid,false)?;
                 tx.index_edit(index,key,moved,true)?;
@@ -237,13 +238,13 @@ pub(super) struct State {
 
 /// The open descriptors of the session's transaction.
 #[derive(Default)]
-pub(super) struct Descriptors { state: Mutex<State> }
+pub(super) struct Descriptors { state: crate::seldom::Seldom<State> }
 
 impl Descriptors {
     fn lock(&self) -> MutexGuard<'_,State> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// Descriptors opened from here on are closed by `rewind`.
-    pub(super) fn mark(&self) -> u64 { self.lock().opened }
+    pub(super) fn mark(&self) -> u64 { if self.state.unused() { 0 } else { self.lock().opened } }
 
     pub(super) fn rewind(&self, mark: u64) {
         for slot in self.lock().slots.iter_mut() {
@@ -251,10 +252,14 @@ impl Descriptors {
         }
     }
 
-    pub(super) fn close_all(&self) { self.lock().slots.clear(); }
+    /// Whether the transaction has a large object open.
+    pub(super) fn any(&self) -> bool { !self.state.unused() && self.lock().slots.iter().any(Option::is_some) }
+
+    pub(super) fn close_all(&self) { if !self.state.unused() { self.lock().slots.clear(); } }
 
     /// Positions, for a statement that runs again under the installer.
     pub(super) fn offsets(&self) -> Vec<(u64,u64)> {
+        if self.state.unused() { return Vec::new(); }
         self.lock().slots.iter().flatten().map(|o| (o.seq,o.offset)).collect()
     }
 

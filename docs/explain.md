@@ -38,6 +38,26 @@ A set operation shows `Append` with the plan of every arm below it, under
 the rows of each arm. There are no `Subquery Scan` nodes around the arms, and
 arms have no times.
 
+## Joins
+
+The plan of a join is made by the functions that a run asks (`join.rs`
+`arrangement`, `Joint`, `chains`; `join/shown.rs` only writes it down), so it
+shows the order in which the tables are joined, how each is read, and what is
+tested where:
+
+| Node | What runs |
+|---|---|
+| `Hash Join`, `Hash Left Join`, ... with `Hash Cond` | The table under `Hash` is read once into a hash table, and each row of the other looks its key up |
+| `Nested Loop` over an `Index Scan` whose `Index Cond` names the other table | Each row looks its key up in the index |
+| `Nested Loop` over `Materialize` | The rows of the second table are kept and compared with each row |
+| `Join Filter` | Conditions that a pair of rows has to pass |
+| `Filter` of a join | Conditions of WHERE on the result of an outer join |
+
+A run decides some of this from rows that it has already found: a table whose
+rows are looked up in an index may be hashed instead if many rows come to it.
+EXPLAIN runs nothing, so it says what follows from the size of the tables at the
+start.
+
 ## Differences from PostgreSQL
 
 - There are no cost estimates. Every plan prints as with `COSTS OFF`.
@@ -48,6 +68,13 @@ arms have no times.
 - `EXPLAIN ANALYZE` of `CREATE TABLE AS`, `SELECT INTO` and
   `CREATE MATERIALIZED VIEW` fails with 0A000, and so does `EXPLAIN` of a
   query with a data-changing `WITH`.
-- Scans show the table's name without the query's alias.
+- There are no merge joins and no `Memoize`, and a btree index is never read as a
+  bitmap, so a join with an index often is a nested loop where PostgreSQL picks
+  another way.
+- `Group Key`, `LockRows`, `SubPlan`s and the plan of a `WITH` query are not
+  shown, and a sub-query in a condition prints as `(expression)`. `UPDATE ... FROM`
+  and `DELETE ... USING` show the target table only.
+- Constants print without a cast if they aren't text: `2024-02-01` instead of
+  `'2024-02-01'::date`.
 - A WHERE whose top level holds a constant false or NULL shows `Result` with
   `One-Time Filter: false`, as PostgreSQL does. No subquery runs to print a plan.

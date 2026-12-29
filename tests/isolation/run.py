@@ -1,6 +1,6 @@
 """Replay named, ordered cross-session steps. Record only on PostgreSQL 17.
 
-Use a disposable cluster. A step that would wait for a future client
+Use a disposable cluster, or with --database a database of your own. A step that would wait for a future client
 packet fails by socket timeout. Portal steps retain exact DataRow frames.
 """
 import argparse
@@ -14,7 +14,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "e2e"))
 import pgclient
-from protocol import parse, bind, execute, sync, transcript
+from protocol import parse, bind, execute, portal, sync, together, transcript
 
 PAIR = "select k,v from iso_pair order by k"
 TOTAL = "select sum(v) from iso_pair"
@@ -198,6 +198,22 @@ def schedules():
                   ("r", PAIR), ("s", "delete from iso_pair"), ("r", PAIR), ("r", "commit")]
     yield "error_mark", [("r", RR), ("r", "savepoint x"), ("r", PAIR), ("r", "select 1/0"),
                          ("r", "rollback to x"), ("w", "delete from iso_pair"), ("r", PAIR), ("r", "commit")]
+    # An error gives up what was locked since the last savepoint, before the client says anything.
+    for level, begin in [("rc", "begin"), ("rr", RR)]:
+        for kind, take, probe in [
+                ("row", "update iso_pair set v=77 where k=1", "update iso_pair set v=v+1 where k=1"),
+                ("alter", "alter table iso_a add more int", "insert into iso_a values (71,1)"),
+                ("index", "create index iso_a_v on iso_a(v)", "insert into iso_a values (72,1)"),
+                ("table", "lock table iso_a in access exclusive mode", "select count(*) from iso_a where k>70"),
+                ("missing", "drop view iso_none", "select count(*) from iso_a where k>70")]:
+            fail = [] if kind == "missing" else [("r", "select 1/0")]
+            yield f"error_frees/{level}/{kind}", [("r", begin), ("r", "savepoint x"), ("r", take), *fail, ("w", probe),
+                ("r", "select 1"), ("r", "rollback to x"), ("r", "select k from iso_pair where k=2 for update"), ("r", "commit"),
+                ("s", PAIR), ("s", "select k from iso_a where k>70"), ("s", "delete from iso_a where k>70")]
+        nowait = "select k from iso_pair where k=%d for update nowait"
+        yield f"error_frees/{level}/nested", [("r", begin), ("r", "savepoint x"), ("r", "update iso_pair set v=77 where k=1"),
+            ("r", "savepoint y"), ("r", "update iso_pair set v=78 where k=2"), ("r", "select 1/0"), ("w", nowait % 1),
+            ("w", nowait % 2), ("r", "rollback to x"), ("w", nowait % 1), ("r", PAIR), ("r", "commit"), ("s", PAIR)]
 
 
     row = "select k from iso_pair where k=1 for "
@@ -292,8 +308,10 @@ def schedules():
         ("r","@drain"),("s","@drain"),("s","commit"),("r","rollback"),("w",PAIR)]
     yield from counters()
     yield from upserts()
+    yield from arbiters()
     yield from merges()
     yield from writers()
+    yield from bulk_updates()
     yield from temporaries()
     yield from layers()
     yield from fires()
@@ -310,11 +328,85 @@ def schedules():
     yield from definitions()
     yield from open_definitions()
     yield from open_alterations()
+    yield from two_databases()
     yield from open_partitions()
     yield from open_refreshes()
     yield from open_callers()
     yield from open_indexes()
     yield from serializable()
+    yield from keyed()
+    yield from hot()
+
+
+def hot():
+    """Who waits for a row, a key or a parent goes on from the commit it waited for, and never back behind it."""
+    levels = {"rc": "begin", "rr": RR, "ser": "begin isolation level serializable"}
+    add, row = "update iso_pair set v=v+1 where k=1", "select v from iso_pair where k=1 for "
+    both = "update iso_pair set v=v+1 where k in (1,2)"
+    gone, new = "delete from iso_pair where k=1", "insert into iso_pair values(3,10,'x')"
+    parent = "select v from iso_parent where k=3"
+    cases = {
+        "update": (both, add + " returning v"), "delete": (both, gone + " returning v"),
+        "deleted": (gone, add + " returning v"), "nomatch": (both, "update iso_pair set v=0 where k=1 and v=40"),
+        "lock": (both, row + "update"), "share": (both, row + "share"),
+        "insert": (new, new), "nothing": (new, new + " on conflict do nothing"),
+        "upsert": (new, new + " on conflict(k) do update set v=iso_pair.v+1 returning v"),
+        "reinsert": (gone, "insert into iso_pair values(1,7,'y') returning v"),
+        "parent_deleted": ("delete from iso_parent where k=3", "insert into iso_cascade values(3,3,30)"),
+        "parent_moved": ("update iso_parent set k=4 where k=3", "insert into iso_cascade values(3,3,30)"),
+        "child_added": ("insert into iso_cascade values(3,3,30)", "delete from iso_parent where k=3"),
+    }
+    for level, begin in levels.items():
+        for label, (first, second) in cases.items():
+            # The old snapshot still sees the row that has the same key.
+            seen = PAIR + ",v" if label == "reinsert" else PAIR
+            for decision in ("commit", "rollback"):
+                yield f"hot/{level}/{label}/{decision}", [("w", "begin"), ("w", first), ("r", begin), ("r", "@wait " + second),
+                    ("w", decision), ("r", "@drain"), ("r", seen), ("r", parent), ("r", "commit"), ("s", PAIR),
+                    ("s", "select id,k,v from iso_cascade order by id")]
+        # Those that don't wait, before the commit and right after it.
+        for label, probe in [("nowait", row + "update nowait"), ("skip", row + "update skip locked")]:
+            yield f"hot/{level}/{label}", [("w", "begin"), ("w", both), ("r", begin), ("s", probe), ("w", "commit"),
+                ("r", probe), ("r", PAIR), ("r", "commit"), ("s", probe)]
+        yield f"hot/{level}/savepoint", [("w", "begin"), ("w", both), ("r", begin), ("r", "savepoint x"),
+            ("r", "@wait " + add + " returning v"), ("w", "commit"), ("r", "@drain"), ("r", "rollback to x"), ("r", PAIR),
+            ("r", add + " returning v"), ("r", "commit"), ("s", PAIR)]
+
+    # One after the other, each from the state that the one before left.
+    yield "hot/rc/chain", [("w", "begin"), ("w", add), ("r", "begin"), ("r", "@wait " + add + " returning v"),
+        ("w", "commit"), ("r", "@drain"), ("s", "begin"), ("s", "@wait " + add + " returning v"), ("r", "commit"),
+        ("s", "@drain"), ("s", PAIR), ("s", "commit"), ("w", PAIR)]
+
+
+def keyed():
+    """A session reads by key with a prepared statement, while others change
+    the row, the table and the rights. Its next execution shows each change."""
+    keep, key = ("r", "@keep select v from iso_a where k=$1"), ("r", "@key 1")
+    yield "keyed/rows", [keep, key, key, ("w", "begin"), ("w", "update iso_a set v=41 where k=1"), key, ("w", "commit"), key,
+        ("w", "begin"), ("w", "delete from iso_a where k=1"), key, ("w", "rollback"), key, ("w", "delete from iso_a where k=1"), key,
+        ("w", "insert into iso_a values (1,43)"), key, ("w", "update iso_a set k=2 where k=1"), key, ("r", "@key 2"),
+        ("r", RR), key, ("w", "update iso_a set k=1,v=44"), key, ("r", "commit"), key]
+    yield "keyed/rights", [("s", "grant select on iso_a to iso_reader"), ("r", "set role iso_reader"), keep, key, key,
+        ("s", "revoke select on iso_a from iso_reader"), key, key, ("s", "grant select on iso_a to iso_reader"), key, key,
+        ("s", "begin"), ("s", "revoke select on iso_a from iso_reader"), ("s", "commit"), key, ("r", "reset role"), key, key]
+    yield "keyed/policy", [("s", "grant select on iso_a to iso_reader"), ("r", "set role iso_reader"), keep, key, key,
+        ("s", "alter table iso_a enable row level security"), key, ("s", "create policy iso_some on iso_a using (v>40)"), key,
+        ("s", "update iso_a set v=41 where k=1"), key, ("s", "drop policy iso_some on iso_a"), key,
+        ("s", "alter table iso_a disable row level security"), key, key, ("s", "revoke select on iso_a from iso_reader"), key]
+    yield "keyed/type", [keep, key, key, ("s", "alter table iso_a alter column v type bigint"), key, key,
+        ("s", "alter table iso_a alter column v type int"), key, key]
+    yield "keyed/index", [("s", "create table iso_new(k int primary key, v int)"), ("s", "insert into iso_new values (1,1)"),
+        ("r", "@keep select v from iso_new where k=$1"), key, key, ("s", "alter table iso_new drop constraint iso_new_pkey"),
+        ("s", "insert into iso_new values (1,1)"), key, key, ("s", "drop table iso_new"), key,
+        ("s", "create table iso_new(k int primary key, v int)"), key, ("s", "insert into iso_new values (1,7)"), key, key, ("s", "drop table iso_new")]
+    yield "keyed/swap", [("s", "create table iso_new(k int primary key, v int)"), ("s", "insert into iso_new values (1,1)"),
+        ("r", "@keep select v from iso_new where k=$1"), key, key, ("s", "begin"), ("s", "alter table iso_new rename to iso_new2"),
+        ("s", "create table iso_new(k int primary key, v int)"), ("s", "insert into iso_new values (1,2)"), ("s", "commit"), key, key,
+        ("s", "drop table iso_new"), ("s", "drop table iso_new2")]
+    for name, change in {"lock": "lock table iso_a in access exclusive mode", "truncate": "truncate iso_a",
+                         "column": "alter table iso_a add column more int"}.items():
+        yield "keyed/" + name, [keep, key, key, ("w", "begin"), ("w", change), ("r", "@wait @key 1"), ("w", "rollback"), ("r", "@drain"), key]
+    yield "keyed/shared", [keep, key, key, ("w", "begin"), ("w", "lock table iso_a in exclusive mode"), key, ("w", "commit"), key]
 
 
 def definitions():
@@ -471,6 +563,59 @@ def open_definitions():
         ("s", "drop function iso_new_f(int)")]
 
 
+def two_databases():
+    """An open schema change in one database, and what goes on in another (session x) and beside it."""
+    small = "update iso_small set v=v+1 where k=1 returning v"
+    changes = {
+        "type": ("create type iso_mood as enum('a')", "alter type iso_mood add value 'b'", "select enum_range(null::iso_mood)", "drop type iso_mood"),
+        "extension": ("select 1", "create extension hstore", "select 'a=>1'::hstore -> 'a'", "drop extension hstore"),
+        "view": ("create view iso_new as select 1 as one", "drop view iso_new", "select to_regclass('iso_new')", "select 1"),
+        "schema": ("create schema iso_s; create table iso_s.t(i serial)", "drop schema iso_s cascade", "select to_regclass('iso_s.t')", "select 1"),
+        "sequence": ("create sequence iso_new", "alter sequence iso_new restart 41", "select nextval('iso_new')", "drop sequence iso_new"),
+        "table": ("create table iso_new(i int)", "alter table iso_new add j int", "select count(i),count(j) from iso_new", "drop table iso_new"),
+        "routine": ("create table iso_new(i int)", "do $$ begin drop table iso_new; create table iso_new(t text); end $$",
+                    "select count(t) from iso_new", "drop table iso_new"),
+        "reindex": ("create table iso_new(i int primary key); insert into iso_new values(1)", "reindex table iso_new",
+                    "select i from iso_new where i=1", "drop table iso_new"),
+    }
+    for name, (before, change, seen, after) in changes.items():
+        for end in ("commit", "rollback"):
+            undo = after if end == "commit" or name not in ("view", "schema", "extension") else {
+                "view": "drop view iso_new", "schema": "drop schema iso_s cascade", "extension": "select 1"}[name]
+            look = seen if end == "commit" or name not in ("type", "extension") else "select 1"
+            yield f"apart/{name}/{end}", [("s", "set client_min_messages=error"), ("s", before), ("r", "set client_min_messages=error"),
+                ("r", "begin"), ("r", change), ("x", small), ("x", "begin"), ("x", "create table iso_new(k int)"), ("x", small),
+                ("x", "commit"), ("x", "select count(*) from iso_new"), ("r", end), ("x", small), ("s", look), ("s", undo)]
+    kind = "create type iso_mood as enum('a','b')"
+    # Both have one open, and end in either order.
+    for first, second in (("r", "x"), ("x", "r")):
+        yield f"apart/both/{first}", [("r", "begin"), ("x", "begin"), ("r", kind), ("x", kind), ("x", "alter type iso_mood add value 'c'"),
+            ("r", "create table iso_new(m iso_mood)"), ("x", "create table iso_new(m iso_mood)"), ("r", "insert into iso_new values('a')"),
+            ("x", "insert into iso_new values('b')"), (first, "commit"), (second, "select m from iso_new"), (second, "commit"),
+            ("s", "select m, enum_range(null::iso_mood) from iso_new"), ("x", "select m, enum_range(null::iso_mood) from iso_new"),
+            ("s", "drop table iso_new; drop type iso_mood")]
+    # What is undone inside the transaction, with writes before and after.
+    yield "apart/savepoint", [("s", "create type iso_mood as enum('a')"), ("r", "begin"), ("r", "update iso_a set v=v+1 where k=1"),
+        ("r", "savepoint one"), ("r", "alter type iso_mood rename to iso_moods"), ("r", "insert into iso_b values(2,2)"), ("x", small),
+        ("r", "rollback to one"), ("r", "select 'a'::iso_mood"), ("r", "alter type iso_mood add value 'z'"), ("r", "insert into iso_c values(2,2)"),
+        ("x", small), ("r", "commit"), ("s", "select (select count(*) from iso_b),(select count(*) from iso_c),(select v from iso_a),enum_range(null::iso_mood)"),
+        ("s", "drop type iso_mood")]
+    yield "apart/error", [("r", "begin"), ("r", kind), ("r", "select 1/0"), ("x", small), ("r", "commit"), ("s", "select to_regtype('iso_mood')")]
+    # A wait for a lock beside an open change ends as it does elsewhere.
+    yield "apart/timeout", [("r", "begin"), ("r", kind), ("r", "alter table iso_a add j int"), ("s", "set lock_timeout='100ms'"),
+        ("s", "select j from iso_a"), ("x", small), ("r", "rollback"), ("s", "select k from iso_a")]
+    yield "apart/deadlock", [("r", "set deadlock_timeout='10s'"), ("s", "set deadlock_timeout='100ms'"), ("r", "begin"), ("s", "begin"),
+        ("r", "alter table iso_c add j int"), ("s", "alter table iso_b add j int"), ("x", small), ("r", "@wait alter table iso_b add j int"),
+        ("s", "alter table iso_c add j int"), ("r", "@drain"), ("x", small), ("s", "rollback"), ("r", "rollback"), ("x", small)]
+    # Rows keep their transaction, whoever has read them before.
+    stamps = "select k,v,xmin::text::int=(select v from iso_box_x) from iso_new order by k"
+    yield "apart/vacuum_full", [("s", "create table iso_new(k int primary key, v int); insert into iso_new select i,i from generate_series(1,5) i; "
+         "delete from iso_new where k in (1,4); create table iso_box_x(v int); insert into iso_box_x select xmin::text::int from iso_new limit 1"),
+        ("r", RR), ("r", "select count(*) from iso_a"), ("s", "vacuum full iso_new"), ("s", stamps), ("s", "update iso_new set v=v+1 where k=2 returning v"),
+        ("s", "insert into iso_new values(1,1) returning v"), ("s", "insert into iso_new values(2,1)"), ("r", "commit"), ("r", stamps),
+        ("s", "drop table iso_new, iso_box_x")]
+
+
 def open_alterations():
     """Changes of a table that others use too: only those who need that table wait."""
     row = "select k,v from iso_a order by k"
@@ -554,6 +699,23 @@ def open_alterations():
     yield "alter/foreign_key/add", [("s", quiet), ("s", fresh), ("s", "create table iso_new2(k int); insert into iso_new2 values(1)"),
         ("r", "begin"), ("r", "delete from iso_new where k=1"), ("w", "@wait alter table iso_new2 add foreign key (k) references iso_new"),
         ("r", "commit"), ("w", "@drain"), ("s", gone)]
+    # The same with many rows, which one query tests.
+    many = ("create table iso_new(k int primary key, v int, note text); insert into iso_new select g, g, 'x' from generate_series(1,900) g; "
+        "create table iso_new2(k int); insert into iso_new2 select g % 800 + 1 from generate_series(1,2400) g")
+    rules = {"foreign_key": ("alter table iso_new2 add foreign key (k) references iso_new", "delete from iso_new where k={}"),
+        "null": ("alter table iso_new alter v set not null", "update iso_new set v=null where k={0} and k<801"),
+        "check": ("alter table iso_new add check (v<1000 or k>800)", "update iso_new set v=v+1000 where k={}")}
+    for name, (rule, breaks) in rules.items():
+        for end in ("commit", "rollback"):
+            yield f"alter/many/{name}/after_{end}", [("s", quiet), ("s", many), ("r", "begin"), ("r", breaks.format(700)), ("w", "@wait " + rule),
+                ("r", end), ("w", "@drain"), ("s", gone)]
+        yield f"alter/many/{name}/harmless", [("s", quiet), ("s", many), ("r", "begin"), ("r", breaks.format(850)), ("w", "@wait " + rule),
+            ("r", "commit"), ("w", "@drain"), ("s", gone)]
+        yield f"alter/many/{name}/before", [("s", quiet), ("s", many), ("w", "begin"), ("w", rule), ("r", "@wait " + breaks.format(700)),
+            ("w", "commit"), ("r", "@drain"), ("s", gone)]
+    yield "alter/many/validate", [("s", quiet), ("s", many), ("s", rules["foreign_key"][0] + " not valid"), ("r", "begin"),
+        ("r", "select count(*) from iso_new"), ("w", "delete from iso_new where k=850"), ("w", "alter table iso_new2 validate constraint iso_new2_k_fkey"),
+        ("r", "commit"), ("r", rules["foreign_key"][1].format(700)), ("s", gone)]
     # A savepoint gives up its lock.
     for name in ("add", "drop", "truncate", "index"):
         yield f"alter/savepoint/{name}", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", "savepoint x"), ("w", changes[name]),
@@ -1010,6 +1172,11 @@ def upserts():
             ("w", "insert into iso_pair values(5,9,'w')"), ("s", nothing), ("s", "rollback"),
             ("s", level), ("s", PAIR), ("w", "update iso_pair set v=v+1 where k=1"), ("s", old),
             ("s", "rollback"), ("w", PAIR)]
+    # Only an update of a key column keeps others from referring to the row.
+    refer = "insert into iso_child values(1)"
+    yield "upsert/refer", [("r", "begin"), ("r", old), ("s", refer), ("r", "rollback"),
+        ("r", "begin"), ("r", "insert into iso_pair values(1,1,'u') on conflict(k) do update set k=excluded.k,v=2"),
+        ("s", "@wait " + refer), ("r", "commit"), ("s", "@drain"), ("w", "select * from iso_child"), ("w", PAIR)]
     yield "upsert/twice", [("r", "insert into iso_pair values(5,1,'a'),(5,2,'b') on conflict(k) do update set v=excluded.v"),
         ("r", "insert into iso_pair values(5,1,'a'),(5,2,'b') on conflict do nothing returning k,v"),
         ("r", PAIR)]
@@ -1031,6 +1198,102 @@ def cursors():
     yield "cursor/for-update", [("r", "begin"), ("r", "declare c cursor for select k,v from iso_pair where k=1 for update"),
         ("r", "fetch all in c"), ("s", "@wait update iso_pair set v=v+1 where k=1"), ("r", "commit"),
         ("s", "@drain"), ("w", PAIR)]
+    # After a write of its transaction, too, and nobody else waits for it.
+    all_rows, other = "select k,v from iso_pair", "update iso_pair set v=v+7 where k=2"
+    here = " where current of c returning k,v"
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        yield f"cursor/{label}/after-write", [("r", level), ("r", "update iso_pair set v=v+1 where k=1"),
+            ("r", "insert into iso_pair values(3,3,'n')"), ("r", "declare c scroll cursor for " + all_rows + " where k<9 order by k"),
+            ("s", other), ("w", "insert into iso_pair values(4,4,'n')"), ("r", "fetch 1 in c"),
+            ("r", "update iso_pair set v=0 where k in (1,3)"), ("r", "delete from iso_pair where k=3"),
+            ("r", "fetch all in c"), ("r", "fetch backward all in c"), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/current-of", [("r", level), ("r", "update iso_pair set v=v+1 where k=1"),
+            ("r", "insert into iso_pair values(3,3,'n')"), ("r", "declare c cursor for " + all_rows + " where k in (1,3) order by k"),
+            ("s", other), ("r", "fetch 1 in c"), ("r", "update iso_pair set v=v+100" + here), ("r", "update iso_pair set v=v+100" + here),
+            ("r", "fetch 1 in c"), ("s", other), ("r", "delete from iso_pair" + here), ("r", "delete from iso_pair" + here),
+            ("r", "commit"), ("s", PAIR)]
+        # Something in between that rattleDB runs on its serialized path.
+        yield f"cursor/{label}/moved", [("r", level), ("r", "update iso_pair set payload=repeat('x',3000) where k=1"),
+            ("r", "insert into iso_pair select k,k,repeat('y',3000) from generate_series(3,8) k"),
+            ("r", "declare c cursor for " + all_rows + " where k in (1,2,5) order by k"), ("r", "fetch 1 in c"),
+            ("r", "do $$ begin perform 1; end $$"), ("r", "savepoint a"), ("r", "update iso_pair set v=v+100" + here), ("r", "fetch 1 in c"),
+            ("r", "update iso_pair set v=v+200" + here), ("r", "rollback to a"), ("r", "fetch 1 in c"),
+            ("r", "delete from iso_pair" + here), ("r", "commit"), ("s", PAIR)]
+        # Others delete or move the row that the cursor is on, and another gets its place.
+        opened = [("r", level), ("r", "declare c cursor for " + all_rows + " where k<3 order by k"), ("r", "fetch 1 in c")]
+        long = "update iso_pair set payload=repeat('x',5000) where k="
+        closing = [("r", "update iso_pair set v=v+100" + here), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/gone", opened + [("s", "delete from iso_pair where k=1"),
+            ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k")] + closing
+        yield f"cursor/{label}/went", opened + [("s", long + "2"), ("s", long + "1"),
+            ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k"),
+            ("r", "update iso_pair set v=v+100" + here)] + closing
+        yield f"cursor/{label}/went-meanwhile", opened + [("s", long + "2"), ("s", "begin"), ("s", long + "1"),
+            ("r", "@wait update iso_pair set v=v+100" + here), ("s", "commit"), ("r", "@drain"), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/went-meanwhile-deleted", opened + [("s", long + "2"), ("s", "begin"), ("s", long + "1"),
+            ("r", "@wait delete from iso_pair where current of c returning ctid is null, v"), ("s", "commit"), ("r", "@drain"), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/gone-meanwhile", opened + [("s", "begin"), ("s", "delete from iso_pair where k=1"),
+            ("r", "@wait delete from iso_pair" + here), ("s", "commit"), ("r", "@drain"), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/went-own", [("r", level), ("r", "update iso_pair set v=v+1 where k=2")] + opened[1:] + [
+            ("s", long + "1"), ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k"),
+            ("r", "update iso_pair set v=v+100" + here), ("r", "fetch 1 in c")] + closing
+        yield f"cursor/{label}/went-serialized", opened + [("s", long + "2"), ("s", long + "1"),
+            ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k"), ("r", "do $$ begin perform 1; end $$"),
+            ("r", "update iso_pair set v=v+100,payload='s'" + here), ("r", "delete from iso_pair" + here), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/own-place", opened + [("r", "delete from iso_pair where k=1"),
+            ("r", "insert into iso_pair select k,k,'n' from generate_series(3,8) k")] + closing
+        yield f"cursor/{label}/own-place-serialized", [("r", level), ("r", "do $$ begin perform 1; end $$"),
+            ("r", "create temp table iso_t(a int)")] + opened[1:] + [("r", "delete from iso_pair where k=1"),
+            ("r", "insert into iso_pair select k,k,'n' from generate_series(3,8) k")] + closing
+        for lock in ("key share", "no key update"):
+            yield f"cursor/{label}/for-{lock.replace(' ','-')}", [("r", level),
+                ("r", "declare c cursor for " + all_rows + " where k=1 for " + lock), ("r", "fetch 1 in c"),
+                ("s", long + "2"), ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k"),
+                ("r", "update iso_pair set v=v+100,payload=repeat('y',6000)" + here), ("r", "update iso_pair set v=v+100" + here),
+                ("r", "commit"), ("s", PAIR)]
+    yield "cursor/after-write/for-update", [("r", "begin"), ("r", "update iso_pair set v=v+1 where k=1"),
+        ("r", "declare c cursor for " + all_rows + " where k=1 for update"), ("s", other), ("r", "fetch all in c"),
+        ("s", "@wait update iso_pair set v=v+1 where k=1"), ("r", "rollback"), ("s", "@drain"), ("w", PAIR)]
+    yield "cursor/after-write/hold", [("r", "begin"), ("r", "update iso_pair set v=v+1 where k=1"),
+        ("r", "declare h cursor with hold for " + PAIR), ("s", other), ("r", "commit"), ("s", other), ("r", "fetch all in h"),
+        ("r", "close h"), ("r", PAIR)]
+
+
+def arbiters():
+    """ON CONFLICT asks the arbiters first, one after the other: a row found
+    there isn't inserted, so who holds another unique key of it doesn't matter."""
+    create = ("create table iso_new(k int primary key, a int unique, b int unique, v int); "
+              "insert into iso_new values(1,1,1,0),(2,2,2,0)")
+    look = "select k,a,b,v from iso_new order by k"
+    held = "insert into iso_new values(3,3,3,0)"
+    update = " on conflict(k) do update set v=iso_new.v+1 returning k,a,b,v"
+    ins = "insert into iso_new values"
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        for decision in ("commit", "rollback"):
+            def after(*steps):
+                return [("s", create), ("w", "begin"), ("w", held), ("r", level)] + list(steps) + [
+                    ("r", "commit"), ("s", look), ("s", "drop table iso_new")]
+            for name, sql in (("update", ins + "(1,3,9,0)" + update),
+                              ("nothing", ins + "(1,3,9,0) on conflict(k) do nothing returning k"),
+                              ("where", ins + "(1,3,9,0) on conflict(k) do update set v=9 where iso_new.v>5 returning k"),
+                              ("untargeted", ins + "(1,3,9,0) on conflict do nothing returning k"),
+                              ("middle", ins + "(4,2,3,0) on conflict do nothing returning k")):
+                yield f"arbiter/{label}/found/{name}/{decision}", after(("r", sql), ("w", decision))
+            for name, sql in (("missing", ins + "(4,3,4,0)" + update),
+                              ("missing-nothing", ins + "(4,3,4,0) on conflict(k) do nothing returning k"),
+                              ("untargeted", ins + "(4,3,1,0) on conflict do nothing returning k"),
+                              ("last", ins + "(4,4,3,0) on conflict do nothing returning k"),
+                              ("same", ins + "(3,3,3,0)" + update),
+                              ("moves", ins + "(1,9,9,0) on conflict(k) do update set a=3 returning k,a,b,v"),
+                              ("two-rows", ins + "(1,3,9,0),(4,4,3,0)" + update)):
+                yield f"arbiter/{label}/waits/{name}/{decision}", after(("r", "@wait " + sql), ("w", decision), ("r", "@drain"))
+    # Each has the key that the other needs after its arbiter.
+    for name, target in (("update", update), ("nothing", " on conflict(k) do nothing returning k")):
+        yield f"arbiter/deadlock/{name}", [("s", create), ("w", "set deadlock_timeout='10s'"), ("r", "set deadlock_timeout='100ms'"),
+            ("w", "begin"), ("r", "begin"), ("w", ins + "(3,30,30,0)"), ("r", ins + "(4,40,40,0)"),
+            ("w", "@wait " + ins + "(5,40,5,0)" + target), ("r", ins + "(6,30,6,0)" + target), ("r", "rollback"),
+            ("w", "@drain"), ("w", "commit"), ("s", look), ("s", "drop table iso_new"),
+            ("w", "reset deadlock_timeout"), ("r", "reset deadlock_timeout")]
 
 
 def merges():
@@ -1167,6 +1430,40 @@ def writers():
              ["select sum(v) from iso_c", pair(7)])):
         yield f"writers/serializable/{name}", [("r", level), ("s", level), *(("r", q) for q in first),
             *(("s", q) for q in second), ("r", "commit"), ("s", "commit"), ("w", PAIR)]
+
+
+def bulk_updates():
+    """An UPDATE of many rows locks them together. For a row that somebody
+    else has, it waits, and goes on from what that one became."""
+    fill = "insert into iso_pair select g,g,'p' from generate_series(100,299) g"
+    look = "select k,v,payload from iso_pair where k<10 or k between 148 and 152 or k>300 order by k"
+    total = "select count(*),sum(v),sum(length(payload)) from iso_pair"
+    every = "update iso_pair set payload=payload||'s'"
+    some = "update iso_pair set payload=payload||v where v<>41 and k>=100"
+    joined = "update iso_pair t set payload=payload||x.g from generate_series(1,300) x(g) where x.g=t.k and t.v<200"
+    changes = {"value": "update iso_pair set v=41 where k=150", "text": "update iso_pair set payload='r' where k=150",
+               "key": "update iso_pair set k=301 where k=150", "gone": "delete from iso_pair where k=150",
+               "moved": "update iso_pair set payload=repeat('r',5000) where k between 149 and 150",
+               "bulk": "update iso_pair set payload=payload||'r' where k>=150"}
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        start = [("w", fill), ("r", level), ("s", level), ("s", PAIR + " limit 1")]
+        done = [("s", "@drain"), ("s", "commit"), ("w", look), ("w", total)]
+        for decision in ("commit", "rollback"):
+            for name, first in changes.items():
+                for way, second in (("every", every), ("some", some), ("joined", joined)):
+                    yield f"bulk-update/{way}/{name}/{label}/{decision}", start + [
+                        ("r", first), ("s", "@wait " + second), ("r", decision)] + done
+                if name != "moved":
+                    yield f"bulk-update/first/{name}/{label}/{decision}", start + [
+                        ("r", every), ("s", "@wait " + first), ("r", decision)] + done
+        # Whoever committed before the statement began is seen, or refused.
+        for name, first in changes.items():
+            yield f"bulk-update/before/{name}/{label}", start + [("r", first), ("r", "commit"), ("s", some), ("s", "commit"),
+                ("w", look), ("w", total)]
+        # A key that refers to a row doesn't hold up a change of its other columns.
+        yield f"bulk-update/child/{label}", start + [("r", "insert into iso_child values(150)"), ("s", every), ("s", "commit"),
+            ("r", "commit"), ("w", look)]
+
 
 
 def temporaries():
@@ -1589,6 +1886,11 @@ exported = {"id": "00000001-00000001-1"}
 
 
 def run(conn, sql):
+    if sql.startswith("@keep "):
+        return list(transcript(conn, [parse(sql[6:], "kept"), sync]))
+    if sql.startswith("@key "):
+        # In one piece, since only that gets the shorter way through the server.
+        return list(transcript(conn, [together(bind([sql[5:].encode()], "kept"), portal, execute(), sync)]))
     if sql.startswith("@copy-begin "):
         copy_in(conn, sql[12:])
         return "copying"
@@ -1624,7 +1926,7 @@ def run(conn, sql):
             # definition came while it waited; rattleDB the usual error.
             rows.append("duplicate")
         elif r.error:
-            assert r.error["C"] in ("40001", "22012", "55P03", "23505", "23503", "40P01",
+            assert r.error["C"] in ("40001", "22012", "55P03", "23505", "23502", "23503", "40P01",
                                     "21000", "55000", "25006", "25P02", "23P01", "57014",
                                     "42501", "XX000", "42601", "42703", "42P01", "42701", "42P07", "23514",
                                     "2BP01", "0A000", "42704", "42P17", "25001"), (sql, r.error)
@@ -1666,10 +1968,14 @@ LEFTOVERS = ("drop view if exists iso_new_v, iso_new", "drop table if exists iso
 
 def play(connect, admin, steps, expected):
     """Run one schedule and return its results, which have to be `expected`."""
+    if any(n == "x" for n, _ in steps):
+        with connect("x") as other:
+            run(other, "drop table if exists iso_small, iso_new, iso_kept; drop type if exists iso_mood; "
+                       "create table iso_small(k int primary key, v int); insert into iso_small values (1,0)")
     run(admin, RESET)
     results = []
     with ExitStack() as stack:
-        sessions = {n: stack.enter_context(connect()) for n in sorted(set("rsw") | {n for n, _ in steps})}
+        sessions = {n: stack.enter_context(connect(n)) for n in sorted(set("rsw") | {n for n, _ in steps})}
         pool = stack.enter_context(ThreadPoolExecutor(3))
         waits = {}
         for i, (n, sql) in enumerate(steps):
@@ -1696,6 +2002,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--record", action="store_true")
+    parser.add_argument("--database", default="rattledb")
     parser.add_argument("--only", default="", help="schedules whose name starts with this")
     parser.add_argument("--part", default="1/1", help="I/N: every Nth schedule from the Ith on, to run N parts side by side")
     args = parser.parse_args()
@@ -1710,12 +2017,21 @@ def main():
     # Those of sequences go on from each other's values, so one part has them all.
     chosen = [s for i, s in enumerate(chosen) if (0 if s[0].startswith("seq/") else i) % parts == part - 1]
     actual, failed = {}, []
-    connect = lambda: pgclient.connect("127.0.0.1", args.port, timeout=3)
+    # Session x works in a database of its own.
+    other = args.database + "_x"
+    connect = lambda name="": pgclient.connect("127.0.0.1", args.port, database=other if name == "x" else args.database, timeout=3)
+    apart = any(n == "x" for _, steps in chosen for n, _ in steps)
     with connect() as admin:
+        if apart:
+            # DROP DATABASE waits for a checkpoint, which takes its time on a busy disk.
+            admin.sock.settimeout(300)
+            admin.timeout = 300
         version = admin.parameters["server_version"]
         if args.record and ("rattleDB" in version or not version.startswith("17.")):
             parser.error("record only on PostgreSQL 17")
         run(admin, SETUP)
+        if apart:
+            run(admin, f"create database {other}")
         try:
             for name, steps in chosen:
                 try:
@@ -1730,6 +2046,8 @@ def main():
                         admin.query(left)
         finally:
             run(admin, CLEAN)
+            if apart:
+                run(admin, f"drop database {other}")
     if failed:
         sys.exit(f"{len(failed)} schedules failed, {len(actual)} passed")
     if args.record:

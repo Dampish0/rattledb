@@ -1,6 +1,8 @@
 //! TLS 1.3 for PostgreSQL. No PSK, early data or client authentication.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -79,7 +81,9 @@ pub fn closed(raw: &TcpStream) -> io::Result<bool> {
 /// Ownership of a socket never changes at the PostgreSQL upgrade boundary.
 /// Keep the record buffers empty until TLS is actually negotiated.
 pub struct Stream {
+    /// It may be a Unix socket, which is read and written in the same way.
     raw: TcpStream,
+    local: bool,
     peer: Option<SocketAddr>,
     pub encrypted: bool,
     verification: Option<Verification>,
@@ -140,7 +144,7 @@ const GLIMPSE: u64 = 50;
 
 /// How many streams may look at a time: a quarter of the processors, but one
 /// at least.
-fn lookers() -> usize {
+pub fn lookers() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).checked_div(4).unwrap_or(1).max(1))
 }
@@ -150,13 +154,42 @@ fn lookers() -> usize {
 /// one stream saves by not sleeping, the others wait for. With fewer clients
 /// looking pays, even where they are more than the processors: on eight, it
 /// did at 32 clients and no longer at 64.
-fn crowded() -> bool { LIVELY.load(Ordering::Relaxed) > lookers().saturating_mul(16) }
+pub fn crowded() -> bool { lively() > lookers().saturating_mul(16) }
+
+/// How many clients keep sending: whose streams have had a message within the
+/// time that `quiet` waits.
+pub fn lively() -> usize { LIVELY.load(Ordering::Relaxed) }
 
 impl Stream {
     pub fn new(raw: TcpStream) -> Self {
-        Self { raw, peer:None, encrypted:false, verification:None, sni:None, suite:0, endpoint:None,
+        Self { raw, local:false, peer:None, encrypted:false, verification:None, sni:None, suite:0, endpoint:None,
             rx:None, tx:None, input:Vec::new(), pos:0, room:Vec::new(), output:Vec::new(),
             pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false, standing:None, missed:0, skips:0, lively:None }
+    }
+
+    /// The same over a Unix socket, which never needs TLS.
+    pub fn local(raw: UnixStream) -> Self {
+        let mut stream = Stream::new(TcpStream::from(OwnedFd::from(raw)));
+        stream.local = true;
+        stream
+    }
+
+    /// Whether the peer is at a Unix socket. It has no address and no port then.
+    pub fn is_local(&self) -> bool { self.local }
+
+    /// The number of the user at the other end of a Unix socket, as the system
+    /// noted it when the peer connected.
+    pub fn owner(&self) -> io::Result<u32> {
+        const SOL_SOCKET: u32 = 1;
+        const SO_PEERCRED: u32 = 17;
+        if !self.local { return Err(io::Error::from(io::ErrorKind::Unsupported)); }
+        // The process, the user and the group, four bytes each.
+        let (mut told, mut size) = ([0u8; 128], [128, 0, 0, 0]);
+        let answer = std::os::linux::getsockopt_peercred(self.raw.as_raw_fd().cast_unsigned(), SOL_SOCKET, SO_PEERCRED, &mut told, &mut size);
+        match told.get(4..8).and_then(|user| <[u8; 4]>::try_from(user).ok()) {
+            Some(user) if answer == 0 && size == [12, 0, 0, 0] => Ok(u32::from_le_bytes(user)),
+            _ => Err(io::Error::other("the system doesn't say who the peer is")),
+        }
     }
 
     /// Probe a queued connection without consuming a byte or changing
@@ -171,6 +204,20 @@ impl Stream {
     /// message. Only once it's settled whether the connection is encrypted:
     /// nothing sent before a handshake may count as part of the session.
     pub fn read_ahead(&mut self) { self.ahead = true; }
+
+    /// Whether nothing of the stream is in here but the socket itself, so that
+    /// others can read and write by a second handle of it.
+    pub fn lendable(&self) -> bool { !self.done && self.ahead && !self.failed && !self.eof && self.pos >= self.input.len() }
+
+    /// Others use the socket from now on, and don't want to wait for it, or no
+    /// longer do. All handles of a socket share this.
+    pub fn lend(&self, away: bool) -> io::Result<()> { self.raw.set_nonblocking(away) }
+
+    /// They have read this, and it is still to be answered.
+    pub fn put_back(&mut self, bytes: &[u8]) {
+        if self.pos >= self.input.len() { self.pos = 0; self.input.clear(); }
+        self.input.extend_from_slice(bytes);
+    }
 
     /// A second handle of the socket, only to watch with `closed` while the
     /// stream is in use elsewhere.
@@ -235,6 +282,8 @@ impl Stream {
     fn glimpse(&mut self) -> io::Result<bool> {
         if crowded() { return Ok(false); }
         if self.skips > 0 { self.skips = self.skips.saturating_sub(1); return Ok(false); }
+        // Most find that enough do, and needn't write what all of them share.
+        if LOOKING.load(Ordering::Relaxed) >= lookers() { return Ok(false); }
         if LOOKING.fetch_add(1,Ordering::Relaxed) >= lookers() {
             LOOKING.fetch_sub(1,Ordering::Relaxed);
             return Ok(false);
@@ -288,8 +337,20 @@ impl Stream {
         match self.peer { Some(p) => Ok(p), None => self.raw.peer_addr() }
     }
 
-    pub fn local_addr(&self) -> io::Result<SocketAddr> { self.raw.local_addr() }
-    pub fn set_nodelay(&self, yes: bool) -> io::Result<()> { self.raw.set_nodelay(yes) }
+    /// The peer's address and port as others are shown them: nothing and 0 for
+    /// a Unix socket.
+    pub fn peer_shown(&self) -> io::Result<(String, u16)> {
+        if self.local { return Ok((String::new(), 0)); }
+        self.peer_addr().map(|peer| (peer.ip().to_string(), peer.port()))
+    }
+
+    /// The same of this end.
+    pub fn own_shown(&self) -> io::Result<(String, u16)> {
+        if self.local { return Ok((String::new(), 0)); }
+        self.raw.local_addr().map(|own| (own.ip().to_string(), own.port()))
+    }
+
+    pub fn set_nodelay(&self, yes: bool) -> io::Result<()> { if self.local { Ok(()) } else { self.raw.set_nodelay(yes) } }
     pub fn set_read_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {
         self.standing = None;
         self.raw.set_read_timeout(d)

@@ -15,6 +15,15 @@ impl Engine {
     /// The error that the text `s` gives as a value of the type `name` spells,
     /// or `None` if it is one. A name of no type is an error of the call.
     pub(crate) fn input_error(&self,s: &str,name: &str) -> Result<Option<SqlError>,SqlError> {
+        // The vector types have no columns, but a text can be one.
+        let plain = name.trim().to_ascii_lowercase();
+        if let Some(wire) = vectors::wire_of(plain.strip_prefix("pg_catalog.").unwrap_or(&plain)) {
+            return match self.vector_value(wire,&Value::Text(s.to_string())) {
+                Ok(_) => Ok(None),
+                Err(e) if about_input(&e) => Ok(Some(e)),
+                Err(e) => Err(e),
+            };
+        }
         let missing = || SqlError::new("42704",format!("type \"{}\" does not exist",name));
         self.type_expression(name).map_err(|mut e| {
             // A syntax error points into the text of the type.

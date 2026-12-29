@@ -9,9 +9,17 @@
 use super::*;
 use by_column::{Cell, Loaded, Names, Test};
 use columns::{Column, Maker, Seed, Slots};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 /// The mate of a row that has none.
 const NOBODY: u32 = u32::MAX;
+
+/// Whether the statement is cancelled is asked after so many rows.
+const CHECK: usize = 4096;
+
+/// The kinds of so many different numbers are remembered; a power of 2.
+const REMEMBERED: usize = 1024;
 
 /// A list of numbers may have so many holes for each of them.
 const SPARSE: usize = 4;
@@ -81,18 +89,25 @@ pub(super) struct Mates<'s> {
     /// The columns of the mates that become arrays, with a cell for each
     /// mate and then one for the NULLs beside a row that has none.
     cells: Vec<(usize,Vec<Cell>)>,
+    /// For each mate, and for the NULLs of a row without one: 0 before some
+    /// thread looked at it, 1 if it doesn't pass, or the number of its key
+    /// and 2. Threads that look at the same time find the same.
+    kinds: Vec<AtomicU32>,
+    /// The keys by their numbers.
+    named: Mutex<(Seed,Names)>,
 }
 
-/// What one thread knows about the mates that it has met.
+/// What one thread needs to find the kinds of mates.
 #[derive(Default)]
 pub(super) struct Kinds {
     seed: Seed,
-    /// For each: 0 before it was looked at, 1 if it doesn't pass, or the
-    /// number of its key and 2.
-    list: Vec<u32>,
+    /// The keys that it has met, and their numbers among those of all threads.
     names: Names,
+    known: Vec<u32>,
     /// The numbers of the keys of the batch's rows, 0 where nobody asks.
     made: Vec<i64>,
+    /// The joined row of the last mate, to write the next one into.
+    row: Row,
 }
 
 impl Kinds {
@@ -111,7 +126,7 @@ impl<'s> Mates<'s> {
             // A NULL equals nothing.
             if let Some(number) = meeting.number(n) { list.push((number,n as u32)); }
         }
-        Ok(Numbers::of(list).map(|numbers| Mates { meeting,numbers,terms: Vec::new(),keys: Vec::new(),later: Vec::new(),cells: Vec::new() }))
+        Ok(Numbers::of(list).map(|numbers| Mates { meeting,numbers,terms: Vec::new(),keys: Vec::new(),later: Vec::new(),cells: Vec::new(),kinds: Vec::new(),named: Mutex::default() }))
     }
 
     /// Where the table's columns begin, and which one of a joined row has the number.
@@ -124,7 +139,11 @@ impl<'s> Mates<'s> {
     /// Whether some of what the query groups by is the mate's.
     pub fn groups(&self) -> bool { !self.keys.is_empty() }
 
-    fn theirs(&self, slot: usize) -> bool { slot.checked_sub(self.meeting.theirs).map_or(false,|n| n < self.meeting.width()) }
+    /// Whether the number that a row asks for says all that is needed of its mate.
+    pub fn simple(&self) -> bool { self.later.is_empty() && self.cells.is_empty() }
+
+    /// Whether a column of the joined row is the mate's.
+    pub fn theirs(&self, slot: usize) -> bool { slot.checked_sub(self.meeting.theirs).map_or(false,|n| n < self.meeting.width()) }
 
     /// Whether `b` reads nothing but the mate.
     fn owns(&self, b: &Bound, outer: &[Value], width: usize) -> bool {
@@ -156,7 +175,30 @@ impl<'s> Mates<'s> {
     }
 
     /// Gets their values. False if no array holds one of them.
-    pub fn fill(&mut self, engine: &Execution) -> Result<bool,SqlError> {
+    pub fn fill(&mut self, engine: &Execution, width: usize, outer: &[Value]) -> Result<bool,SqlError> {
+        if !self.terms.is_empty() || !self.keys.is_empty() {
+            let count = self.meeting.count().saturating_add(1);
+            engine.hold(count.saturating_mul(std::mem::size_of::<AtomicU32>()))?;
+            self.kinds.resize_with(count,AtomicU32::default);
+            // Columns can't fail, and reading them in the order of the rows
+            // takes less time than when the batches ask for them.
+            if self.terms.is_empty() && self.keys.iter().all(|b| by_column::slot(b,width).is_some()) {
+                let mut kinds = Kinds::default();
+                // Rows with the same number in the only column are of one kind.
+                let place = match self.keys.as_slice() { [b] => by_column::slot(b,width).and_then(|n| self.meeting.place(n)), _ => None };
+                let mut last = vec![(0i64,0u32); REMEMBERED];
+                for (n,slot) in self.kinds.iter().enumerate() {
+                    if n % CHECK == 0 { engine.engine.check_cancel()?; }
+                    let number = place.and_then(|at| self.meeting.cell(n,at)).and_then(hashing::whole);
+                    if let Some(x) = number {
+                        if let Some((_,kind)) = last.get(x as usize % REMEMBERED).filter(|l| l.0 == x && l.1 != 0) { slot.store(*kind,Ordering::Relaxed); continue; }
+                    }
+                    let Some(kind) = u32::try_from(n).ok().and_then(|n| self.kind(engine,n,width,outer,&mut kinds)) else { continue; };
+                    slot.store(kind,Ordering::Relaxed);
+                    if let Some(l) = number.and_then(|x| last.get_mut(x as usize % REMEMBERED)) { *l = (number.unwrap_or(0),kind); }
+                }
+            }
+        }
         if self.cells.is_empty() { return Ok(true); }
         let mut row = Vec::new();
         for n in 0..self.meeting.count() {
@@ -183,7 +225,6 @@ impl<'s> Mates<'s> {
         kinds.made.clear();
         if kindly {
             kinds.made.reserve(keep.len());
-            if kinds.list.is_empty() { kinds.list.resize(self.meeting.count().saturating_add(1),0); }
         }
         let nulls = self.meeting.count() as u32;
         // Whether both the mates and their kinds were found at once.
@@ -201,12 +242,12 @@ impl<'s> Mates<'s> {
                     joined.push(mate);
                     if !kindly { *k = mate != NOBODY; continue; }
                     if mate == NOBODY { *k = false; kinds.made.push(0); continue; }
-                    let mut kind = kinds.list.get(mate as usize).copied().unwrap_or(0);
+                    let mut kind = self.kinds.get(mate as usize).map_or(0,|k| k.load(Ordering::Relaxed));
                     if kind == 0 {
                         // An error belongs to a row that gets this far.
                         let Some(found) = self.kind(engine,mate,width,outer,kinds) else { return false; };
                         kind = found;
-                        if let Some(slot) = kinds.list.get_mut(mate as usize) { *slot = kind; }
+                        if let Some(slot) = self.kinds.get(mate as usize) { slot.store(kind,Ordering::Relaxed); }
                     }
                     *k = kind != 1;
                     kinds.made.push(i64::from(kind));
@@ -221,12 +262,12 @@ impl<'s> Mates<'s> {
         if kindly && !done {
             for (k,mate) in keep.iter_mut().zip(joined.iter()) {
                 if !*k { kinds.made.push(0); continue; }
-                let mut kind = kinds.list.get(*mate as usize).copied().unwrap_or(0);
+                let mut kind = self.kinds.get(*mate as usize).map_or(0,|k| k.load(Ordering::Relaxed));
                 if kind == 0 {
                     // An error belongs to a row that gets this far.
                     let Some(found) = self.kind(engine,*mate,width,outer,kinds) else { return false; };
                     kind = found;
-                    if let Some(slot) = kinds.list.get_mut(*mate as usize) { *slot = kind; }
+                    if let Some(slot) = self.kinds.get(*mate as usize) { slot.store(kind,Ordering::Relaxed); }
                 }
                 *k = kind != 1;
                 kinds.made.push(i64::from(kind));
@@ -240,16 +281,34 @@ impl<'s> Mates<'s> {
             let Some(column) = maker.done() else { return false; };
             from.with(*slot,column);
         }
-        by_column::every(&self.later,engine,from,keep)
+        by_column::sifted(&self.later,engine,from,keep)
     }
 
     fn kind(&self, engine: &Execution, mate: u32, width: usize, outer: &[Value], kinds: &mut Kinds) -> Option<u32> {
-        let mut row = self.joined(&[],mate,width);
-        row.extend_from_slice(outer);
-        for t in &self.terms { if !holds(engine,t,&row,&[]).ok()? { return Some(1); } }
+        let mut row = std::mem::take(&mut kinds.row);
+        let real = (mate as usize) < self.meeting.count();
+        if real && !row.is_empty() { self.meeting.put(mate as usize,&mut row); } else {
+            row = self.joined(&[],mate,width);
+            row.extend_from_slice(outer);
+        }
+        for t in &self.terms {
+            if !holds(engine,t,&row,&[]).ok()? {
+                if real { kinds.row = row; }
+                return Some(1);
+            }
+        }
         let mut key = Vec::new();
         for b in &self.keys { catalog::encode_key_part(&eval(engine,b,&row,&[]).ok()?,&mut key); }
-        u32::try_from(kinds.names.place(&kinds.seed,&key)).ok()?.checked_add(2)
+        // Nothing would write over the NULLs of a mate that isn't there.
+        if real { kinds.row = row; }
+        let own = kinds.names.place(&kinds.seed,&key);
+        if let Some(kind) = kinds.known.get(own) { return Some(*kind); }
+        let mut named = self.named.lock().ok()?;
+        let named = &mut *named;
+        let kind = u32::try_from(named.1.place(&named.0,&key)).ok()?.checked_add(2)?;
+        // A new key got the number after the last one.
+        if own == kinds.known.len() { kinds.known.push(kind); }
+        Some(kind)
     }
 
     /// The mate of a row of the table. None if it is joined to nothing.

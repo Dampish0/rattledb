@@ -51,6 +51,26 @@ impl Moments {
         Ok(())
     }
 
+    /// So many numbers, their sum, and that of the squares of their distances from the mean.
+    pub fn known(n: i64, sum: f64, squares: f64) -> Moments { Moments { n,x: sum,y: sum,xx: squares,yy: squares,xy: squares } }
+
+    /// `add_two` for the same number twice, which gives the same bits.
+    #[inline]
+    pub fn add_one(&mut self, x: f64) -> Result<(), SqlError> {
+        let n = self.n.saturating_add(1) as f64;
+        let sum = self.x + x;
+        let a = x * n - sum;
+        let more = a * a * (1.0 / (n * self.n as f64));
+        let (xx,xy,yy) = (self.xx + more,self.xy + more,self.yy + more);
+        // What isn't finite, and the first number, go the long way.
+        if self.n == 0 || !(sum.is_finite() && xx.is_finite() && xy.is_finite() && yy.is_finite()) { return self.add_two(x,x); }
+        self.n = self.n.saturating_add(1);
+        self.x = sum;
+        self.y += x;
+        (self.xx,self.xy,self.yy) = (xx,xy,yy);
+        Ok(())
+    }
+
     /// Parallel form of the corrected sum-of-products update.
     pub fn merge(&mut self, rhs: &Moments) -> Result<(),SqlError> {
         if rhs.n == 0 { return Ok(()); }
@@ -317,4 +337,21 @@ pub fn ordered(op: &str, items: &[Item], direct: Value, keys: &[SortKey]) -> Res
         "percent_rank" => Value::Float8(if n == 0 { 0.0 } else { less as f64 / n as f64 }),
         _ => Value::Float8((less as f64 + equal as f64 + 1.0) / (n as f64 + 1.0)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_number_like_the_same_twice() {
+        for list in [vec![0.1f64,2.5,-7e9,1e-300,3.0],vec![f64::NAN,1.0],vec![1.0,f64::INFINITY,2.0],vec![5.0],vec![1e200,-1e200,1.0]] {
+            let (mut one,mut two) = (Moments::default(),Moments::default());
+            for x in list {
+                assert!(one.add_one(x).is_ok() == two.add_two(x,x).is_ok());
+                for (a,b) in [(one.x,two.x),(one.y,two.y),(one.xx,two.xx),(one.xy,two.xy),(one.yy,two.yy)] { assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()); }
+                assert!(one.n == two.n);
+            }
+        }
+    }
 }

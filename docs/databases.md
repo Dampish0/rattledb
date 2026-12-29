@@ -159,10 +159,11 @@ does), `SET`/`RESET` (validated like `SET`; applied at login),
 `ALLOW_CONNECTIONS`, `CONNECTION LIMIT`, `IS_TEMPLATE`, `SET TABLESPACE
 pg_default` and `REFRESH COLLATION VERSION` (always "version has not
 changed"). `ALTER ROLE r IN DATABASE d SET ...` stores a role-in-database
-setting. Login applies database, then role, then role-in-database
-settings, then the settings in the startup packet ([auth.md](auth.md#settings-at-login)),
+setting, and `ALTER ROLE ALL [IN DATABASE d] SET ...` one for every role
+(superusers; with a database, its owner). Login applies the settings of
+every role, then database, then role, then role-in-database settings, then the settings in the startup packet ([auth.md](auth.md#settings-at-login)),
 so the most specific wins
-(PostgreSQL's startup > role in database > role > database > default).
+(PostgreSQL's startup > role in database > role > database > all > default).
 Each becomes the session's reset value: `RESET x`, `RESET ALL` and `SET x
 TO DEFAULT` return to it (`tests/e2e/cases/settings_precedence.sql`).
 
@@ -195,7 +196,10 @@ database gives `0A000 cross-database references are not implemented`,
 after the earlier statements of the same simple Query have run, as in
 PostgreSQL. The parser rejects a relation name (quoted in the message);
 the binder rejects a column reference (unquoted), each with PostgreSQL's
-position (`tests/e2e/cases/qualified_databases.sql`). DROP ROLE counts what the role owns or may use in every
+position (`tests/e2e/cases/qualified_databases.sql`). Definitions may name the
+current database too, before a function, a type or a relation, and so may the
+bodies of functions (`tests/e2e/cases/database_in_definitions.sql`); the
+stored text goes without it. DROP ROLE counts what the role owns or may use in every
 database (`2BP01`, DETAIL "N objects in database d").
 
 ## Server structure

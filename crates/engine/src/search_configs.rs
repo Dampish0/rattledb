@@ -128,25 +128,42 @@ fn alias(kind: u8) -> &'static str {
     fts::parser::TOKEN_TYPES.iter().find(|t| t.0 == kind).map_or("", |t| t.1)
 }
 
-/// The configurations that an expression names in a literal.
-fn named_in(e: &sql::Expr) -> Vec<String> {
-    let mut e = e.clone();
-    let mut pending = vec![&mut e];
-    let mut found = Vec::new();
+/// The literal that names a configuration in a call or cast, and its place.
+pub(super) fn configuration_at(e: &sql::Expr) -> Option<(&str, usize)> {
+    let named = match &e.kind {
+        ExprKind::Function { name, args, .. } if TAKERS.contains(&name.as_str()) && args.len() > 1 => args.first()?,
+        ExprKind::Cast { operand, type_name, .. } if type_name.name == "regconfig" => &**operand,
+        _ => return None,
+    };
+    match &named.kind {
+        ExprKind::String(s) => Some((s.as_str(), named.position)),
+        _ => None,
+    }
+}
+
+/// Visit the literals that name configurations in an expression.
+pub(super) fn configurations_in(e: &mut sql::Expr, visit: &mut dyn FnMut(&mut String, usize)) {
+    let mut pending = vec![e];
     while let Some(e) = pending.pop() {
-        match &e.kind {
-            ExprKind::Function { name, args, .. } if TAKERS.contains(&name.as_str()) && args.len() > 1 => {
-                if let Some(ExprKind::String(s)) = args.first().map(|a| &a.kind) { found.push(s.clone()); }
-            }
-            ExprKind::Cast { operand, type_name, .. } if type_name.name == "regconfig" => {
-                if let ExprKind::String(s) = &operand.kind { found.push(s.clone()); }
-            }
-            _ => {}
-        }
+        let named = match &mut e.kind {
+            ExprKind::Function { name, args, .. } if TAKERS.contains(&name.as_str()) && args.len() > 1 => args.first_mut(),
+            ExprKind::Cast { operand, type_name, .. } if type_name.name == "regconfig" => Some(&mut **operand),
+            _ => None,
+        };
+        if let Some(sql::Expr { kind: ExprKind::String(s), position, .. }) = named { visit(s, *position); }
         views::children(e, &mut pending, &mut Vec::new());
     }
+}
+
+/// The configurations that an expression names in a literal.
+fn named_in(e: &sql::Expr) -> Vec<String> {
+    let mut found = Vec::new();
+    configurations_in(&mut e.clone(), &mut |s, _| found.push(s.clone()));
     found
 }
+
+/// Whether the text of an expression names one.
+pub(super) fn names_configuration(text: &str) -> bool { !written_in(text).is_empty() }
 
 /// The same for the text of a view's query.
 fn written_in(text: &str) -> Vec<String> {
@@ -304,6 +321,71 @@ impl Engine {
             return Ok(self.regdictionary(text.parse().unwrap_or(0)));
         }
         Ok(self.regdictionary(self.dictionary_named(input)?.oid()))
+    }
+
+    /// The configuration that a stored expression means: by its OID, or in one
+    /// of an earlier version by its name. That was never tied to a schema, so
+    /// where the session's path doesn't reach it, the only one of the name counts.
+    fn configuration_meant(&self, input: &str) -> Res<u32> {
+        if let Ok(oid) = input.trim().parse::<u32>() { return Ok(oid); }
+        self.configuration_written(input).or_else(|e| {
+            let parts = name_parts(input);
+            let [name] = parts.as_slice() else { return Err(e); };
+            let mut named = self.objects.configurations.iter().filter(|(_, c)| c.name == *name).map(|(&oid, _)| oid);
+            match (named.next(), named.next()) {
+                (Some(oid), None) => Ok(oid),
+                _ => Err(e),
+            }
+        })
+    }
+
+    /// The value of a `regconfig` literal in a stored expression.
+    pub(super) fn kept_configuration(&self, input: &str) -> Res<Value> {
+        if input.trim() == "-" { return Ok(self.regconfig(0)); }
+        Ok(self.regconfig(self.configuration_meant(input)?))
+    }
+
+    /// What a stored expression keeps in place of a literal that names a user's
+    /// configuration: its OID, which no search path or new name changes.
+    pub(super) fn configuration_pin(&self, input: &str) -> Res<Option<String>> {
+        if input.trim() == "-" || input.trim().parse::<u32>().is_ok() { return Ok(None); }
+        let oid = self.configuration_written(input)?;
+        Ok(Config::of_oid(oid).is_none().then(|| oid.to_string()))
+    }
+
+    /// Give the configurations that a stored expression names their OIDs, as
+    /// one of an earlier version doesn't have them.
+    pub(super) fn pin_kept_configurations(&self, e: &mut sql::Expr) {
+        configurations_in(e, &mut |s, _| {
+            if let Ok(oid) = self.configuration_meant(s) {
+                if Config::of_oid(oid).is_none() { *s = oid.to_string(); }
+            }
+        });
+    }
+
+    /// The body of a routine with the names of the configurations that it
+    /// has the OIDs of.
+    pub(super) fn configurations_shown(&self, text: &str) -> String {
+        use sql::lexer::TokenKind;
+        if !text.contains("::regconfig") { return text.to_string(); }
+        let Ok(tokens) = sql::lexer::tokenize(text) else { return text.to_string(); };
+        let (mut out, mut at) = (String::new(), 0usize);
+        for (n, t) in tokens.iter().enumerate() {
+            let TokenKind::String(s) = &t.kind else { continue; };
+            let cast = matches!(tokens.get(n.saturating_add(2)).map(|t| &t.kind), Some(TokenKind::Word { text, .. }) if text == "regconfig");
+            if !cast || s.parse::<u32>().is_err() { continue; }
+            let Some(name) = self.configuration_shown(s) else { continue; };
+            out.push_str(text.get(at..t.start).unwrap_or(""));
+            out.push_str(&format!("'{}'", name.replace('\'', "''")));
+            at = t.end;
+        }
+        out.push_str(text.get(at..).unwrap_or(""));
+        out
+    }
+
+    /// The name that a stored literal's configuration has now.
+    pub(crate) fn configuration_shown(&self, input: &str) -> Option<String> {
+        self.configuration_meant(input).ok().map(|oid| self.configuration_label(oid))
     }
 
     /// The dictionary that a stored expression names. `unaccent` stays the
@@ -495,17 +577,22 @@ impl Engine {
             c.name, self.space_name(c.schema)))
     }
 
-    /// Stored expressions keep the name, which therefore can't change under them.
+    /// Expressions that an earlier version stored keep the name, which therefore
+    /// can't change under them.
     fn refuse_moving(&self, oid: u32) -> Res<()> {
-        if self.configuration_dependents(oid).is_empty() { return Ok(()); }
+        if self.configuration_uses(oid, true).is_empty() { return Ok(()); }
         Err(SqlError::new("0A000", "cannot rename or move a text search configuration that stored expressions name".to_string()))
     }
 
     /// The stored objects that name a configuration, oldest first.
-    pub(super) fn configuration_dependents(&self, oid: u32) -> Vec<Dependent> {
+    pub(super) fn configuration_dependents(&self, oid: u32) -> Vec<Dependent> { self.configuration_uses(oid, false) }
+
+    /// The stored objects that use a configuration, or only those that hold its name.
+    fn configuration_uses(&self, oid: u32, by_name: bool) -> Vec<Dependent> {
         let mut out: Vec<(u32, Dependent)> = Vec::new();
         let on = format!("text search configuration {}", self.configuration_label(oid));
-        let names = |list: Vec<String>| list.iter().any(|n| self.configuration_written(n).ok() == Some(oid));
+        let names = |list: Vec<String>| list.iter().any(|n| !(by_name && n.parse::<u32>().is_ok())
+            && self.configuration_meant(n).ok() == Some(oid));
         let uses = |e: &sql::Expr| names(named_in(e));
         let qualified = |schema: u32, name: &str| format!("{}.{}", quote(self.space_name(schema)), quote(name));
         let found = |line: String, drop: String, rank: u8| Dependent { line: format!("{line} depends on {on}"), drop, routine: None, rank };
