@@ -354,7 +354,7 @@ mod tests {
             now.insert((n / 60,1 + (n % 60) as u16),(u64::from(n),1,values));
         }
         let rows: Vec<RowEntry> = now.iter().map(|(t,r)| entry(*t,r.0,r.1,&r.2,0)).collect();
-        assert!(pages.merge(rows,&home).is_ok());
+        assert!(pages.merge(rows,&home,0).is_ok());
         pages.publish(&cache);
         let mut held: Vec<(Pages<RowEntry>,Model)> = Vec::new();
         let (mut version,mut number) = (1u64,0u32);
@@ -444,7 +444,7 @@ mod tests {
         let home = home("many",1 << 30);
         let rows: Vec<RowEntry> = (0..500u32).map(|n| entry((n,1),u64::from(n),1,&[Value::Int4(n as i32)],0)).collect();
         let mut pages: Pages<RowEntry> = Pages::default();
-        assert!(pages.merge(rows,&home).is_ok());
+        assert!(pages.merge(rows,&home,0).is_ok());
         let mut most = 0usize;
         for round in 1..200u32 {
             let values: Vec<(Tid,Value)> = (0..500u32).map(|n| ((n,1),Value::Int4((n * round) as i32))).collect();

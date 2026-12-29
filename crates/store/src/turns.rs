@@ -186,7 +186,7 @@ impl Txn {
         let view = latest.as_ref().unwrap_or(self);
         for (keys, gone) in turned.new.keys.iter().zip(&turned.gone).filter(|(k, _)| k.clash.0) {
             for (key, tid) in keys.alone_at(0)? {
-                let Some(owner) = view.view()?.key_tid(keys.index, key)? else { continue; };
+                let Some(owner) = view.sight(keys.index)?.ok_or_else(corrupt)?.key_tid(keys.index, key)? else { continue; };
                 if owner != tid && (!ordered || owner > tid || !gone.rows.has(owner)) { return Ok(false); }
             }
         }

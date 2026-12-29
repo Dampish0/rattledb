@@ -943,7 +943,7 @@ mod tests {
         let mut pages: Pages<RowEntry> = Pages::default();
         let mut now: BTreeMap<u32,RowEntry> = BTreeMap::new();
         for n in 0..20_000u32 { now.insert(n * 2,row(n * 2,1,["a","b","","long one"][n as usize % 4])); }
-        assert!(pages.merge(now.values().cloned().collect(),home).is_ok());
+        assert!(pages.merge(now.values().cloned().collect(),home,0).is_ok());
         pages.publish(&cache(home));
         (pages,now)
     }

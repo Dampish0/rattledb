@@ -127,8 +127,15 @@ instead of once per pair. Each leaf is logged as Insert records, or as one
 image when that is shorter. When keys arrive in rising order, the leaf at the
 right edge splits at 90 %, not in the middle, so such an index stays dense.
 `delete_run` is its inverse; a pair that isn't there is no error. Where a leaf
-gets or loses fewer than eight pairs of a run, both change it in place, pair by
-pair, instead of taking it apart.
+gets or loses only a few pairs of a run, both change it in place instead of
+taking it apart. The way down to the last leaf is kept as a copy of the inner
+pages on it, so the next leaf under the same parent takes no new descent.
+
+`insert_run_by` and `delete_run_by` do the same with more threads, each with a
+part of the run that has leaves of its own. Leaves that have no room for their pairs
+are left for the end, and split by the calling thread alone. `append` is called from several
+threads there, so the records of a run are in no fixed order in the log. Each
+leaf has its own, and redo needs no more than their order within a page.
 
 ## Pairs behind all others
 

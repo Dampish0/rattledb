@@ -5,7 +5,7 @@ use super::*;
 use store::{SnapshotGuard, Budget, Csn};
 
 /// How many edits are worth another thread when they are installed.
-const HELPED: usize = 5000;
+const HELPED: usize = 1000;
 
 /// Threads that help with so many edits. Most commits have a few and need
 /// none, so they don't look the parameters up either.

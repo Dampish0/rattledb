@@ -66,7 +66,11 @@ fn rows_that_went_come_back() {
     let before = case.stored();
     let mut tx = case.start(&root);
     erase(&case, &mut tx, &before, |n| n < 3000, true);
+    // It takes few bytes, but isn't late: a reader of the index alone wouldn't
+    // know that it has lost entries.
+    assert!(!tx.is_late());
     let half = case.read(&mut tx);
+    assert!(half.0.len() == 3000 && half.1.len() == 3000);
     let mark = tx.mark();
     erase(&case, &mut tx, &half, |n| n % 2 == 0, true);
     assert!(case.read(&mut tx).0.len() == 1500);

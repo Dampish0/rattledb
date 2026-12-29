@@ -188,6 +188,9 @@ impl ChangeBatch {
 
 #[derive(Clone)]
 struct Image {
+    /// So many more threads may help with the next edits. An image that others
+    /// can see has none.
+    helpers: usize,
     generation: u64,
     /// The last number given to a row or to a version of one.
     next: u64,
@@ -220,7 +223,7 @@ impl Image {
     fn empty(budget: &Budget, csn: Csn) -> Image {
         Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
             generation: csn, next: 0, cut: 0, bytes: 0,
-            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone(), live: None }
+            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone(), live: None, helpers: 0 }
     }
 
     /// Compare complete physical order at the same installer boundary.
@@ -362,7 +365,7 @@ impl Image {
                         row.1.1 = self.number()?;
                     }
                 }
-                let weight = self.rows.get_mut(rel).ok_or_else(corrupt)?.lay(&parts,self.next,&self.home)?;
+                let weight = self.rows.get_mut(rel).ok_or_else(corrupt)?.lay(&parts,self.next,&self.home,self.helpers)?;
                 self.charge(weight,limit)?;
             }
             Edit::Pair(rel,key,tid,add) => {
@@ -424,10 +427,26 @@ impl Image {
 
     /// Have the new entries of rows that got other keys instead of the old ones.
     fn turn(&mut self, turned: &crate::turns::Turned, limit: usize) -> Result<(),SqlError> {
+        let mut fresh = turned.new.fresh();
         for gone in &turned.gone {
             self.touch(gone.index);
+            // Many a leaf loses some and gets others, and is made once.
+            if gone.few() && self.indexes.get(&gone.index).map_or(false,|x| x.pairs.len() != 0) {
+                let mut come = Vec::with_capacity(gone.rows.count());
+                fresh.pairs.retain(|(index,parts)| {
+                    if *index != gone.index { return true; }
+                    for p in parts { come.extend_from_slice(&p.items); }
+                    false
+                });
+                let weight = come.iter().fold(0usize, |n,e: &PairEntry| n.saturating_add(e.weight()));
+                let pairs = &mut self.indexes.get_mut(&gone.index).ok_or_else(corrupt)?.pairs;
+                let old = pairs.swap(&gone.keys()?,&come,&self.home,self.helpers)?;
+                self.bytes = self.bytes.checked_sub(old).ok_or_else(corrupt)?;
+                self.charge(weight,limit)?;
+                continue;
+            }
             let pairs = &mut self.indexes.get_mut(&gone.index).ok_or_else(corrupt)?.pairs;
-            let weight = if gone.few() || self.home.cache.is_some() { pairs.cut(&gone.keys()?,&self.home)? } else {
+            let weight = if gone.few() || self.home.cache.is_some() { pairs.cut(&gone.keys()?,&self.home,self.helpers)? } else {
                 let left = gone.rows.thin_pairs(pairs,&self.home)?;
                 let (mut count,mut weight) = (0usize,0usize);
                 for part in &left {
@@ -440,7 +459,7 @@ impl Image {
             };
             self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
         }
-        self.lay(turned.new.rel,&mut turned.new.fresh(),limit)
+        self.lay(turned.new.rel,&mut fresh,limit)
     }
 
     /// Drop these rows, and what leads to them from the indexes.
@@ -486,13 +505,13 @@ impl Image {
                     row.1.1 = self.number()?;
                 }
             }
-            let weight = self.rows.get_mut(&rel).ok_or_else(corrupt)?.lay(&fresh.rows,self.next,&self.home)?;
+            let weight = self.rows.get_mut(&rel).ok_or_else(corrupt)?.lay(&fresh.rows,self.next,&self.home,self.helpers)?;
             self.charge(weight,limit)?;
         }
         for (index,parts) in &fresh.pairs {
             self.touch(*index);
             if !self.sizes.contains_key(index) { continue; }
-            let weight = self.indexes.get_mut(index).ok_or_else(corrupt)?.pairs.lay(parts,0,&self.home)?;
+            let weight = self.indexes.get_mut(index).ok_or_else(corrupt)?.pairs.lay(parts,0,&self.home,self.helpers)?;
             self.charge(weight,limit)?;
         }
         Ok(())
@@ -511,7 +530,7 @@ impl Image {
             }
         }
         let mut pages = Pages::default();
-        let mut weight = pages.lay(&new.rows,self.next,&self.home)?;
+        let mut weight = pages.lay(&new.rows,self.next,&self.home,self.helpers)?;
         for (tid,row) in &new.late {
             if let Some(row) = row { weight = weight.saturating_add(row.weight()); }
             if let Some(old) = pages.change(tid,row.clone(),&self.home)? { weight = weight.saturating_sub(old.weight()); }
@@ -593,13 +612,13 @@ impl Image {
         for (rel,mut tids) in std::mem::take(&mut gone.rows) {
             tids.sort_unstable();
             self.touch(rel);
-            let weight = self.rows.get_mut(&rel).ok_or_else(corrupt)?.cut(&tids,&self.home)?;
+            let weight = self.rows.get_mut(&rel).ok_or_else(corrupt)?.cut(&tids,&self.home,self.helpers)?;
             self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
         }
         for (rel,mut keys) in std::mem::take(&mut gone.pairs) {
             keys.sort_unstable();
             self.touch(rel);
-            let weight = self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.cut(&keys,&self.home)?;
+            let weight = self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.cut(&keys,&self.home,self.helpers)?;
             self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
         }
         Ok(())
@@ -610,14 +629,14 @@ impl Image {
             new.sort_by(|a,b| a.0.cmp(&b.0));
             let weight = new.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
             self.touch(rel);
-            self.rows.get_mut(&rel).ok_or_else(corrupt)?.merge(new,&self.home)?;
+            self.rows.get_mut(&rel).ok_or_else(corrupt)?.merge(new,&self.home,self.helpers)?;
             self.charge(weight,limit)?;
         }
         for (rel,mut new) in std::mem::take(pairs) {
             new.sort_by(|a,b| a.0.cmp(&b.0));
             let weight = new.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
             self.touch(rel);
-            self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.merge(new,&self.home)?;
+            self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.merge(new,&self.home,self.helpers)?;
             self.charge(weight,limit)?;
         }
         Ok(())
@@ -1432,7 +1451,9 @@ impl Txn {
             }
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
         }
+        image.helpers = self.helpers;
         image.apply_loads(&mut self.journal.edits,limit)?;
+        image.helpers = 0;
         // An index may have been built and dropped again.
         for (_,edit) in &self.journal.edits {
             if matches!(edit,Edit::Fill(..)) && !live(&edit.relation()) { image.remove(edit.relation()); }

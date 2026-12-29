@@ -251,8 +251,9 @@ single row. The statement goes row by row if
 - the transaction is SERIALIZABLE or has added rows before, to any table.
 
 If a SET column is in an index, the rows that get another key are one block with their
-old and new index entries if they are 5,000 or more, or one in 64 of the table's.
-Fewer are written one by one, which is as fast. For a unique index
+old and new index entries if they are 200 or more, or one in 64 of the table's.
+Fewer are written one by one, which is as fast. An index gets a new file if one in 32
+of its entries changes; otherwise its leaves change in place. For a unique index
 the block must be one that would also succeed row by row: all new keys differ,
 and each is free or was given up by a row that comes earlier in the scan. Nothing
 of the block is written otherwise, and the rows go in one after the other. So `SET id = id + 1`
