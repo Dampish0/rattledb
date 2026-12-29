@@ -1,0 +1,1029 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 4)
+-- setup
+DROP TABLE IF EXISTS bk, bk2, bkn, bku, bkf, bkp, bkpart, bkm, bklog, bkw CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+CREATE TABLE bk (id int PRIMARY KEY, a int, b int, name text, u int);
+--
+tag: CREATE TABLE
+
+=== #3 (line 6)
+CREATE INDEX bk_a ON bk (a);
+--
+tag: CREATE INDEX
+
+=== #4 (line 7)
+CREATE INDEX bk_ba ON bk (b DESC, a, name);
+--
+tag: CREATE INDEX
+
+=== #5 (line 8)
+CREATE UNIQUE INDEX bk_u ON bk (u) INCLUDE (b);
+--
+tag: CREATE INDEX
+
+=== #6 (line 9)
+INSERT INTO bk SELECT i, i * 7 % 5000, i % 100, 'Name ' || i, CASE WHEN i % 3 > 0 THEN i END FROM generate_series(1, 12000) i;
+--
+tag: INSERT 0 12000
+
+=== #7 (line 10)
+UPDATE bk SET a = a + 1;
+--
+tag: UPDATE 12000
+
+=== #8 (line 11)
+SELECT count(*), sum(a), min(a), max(a) FROM bk;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23)
+row: 12000 | 29724000 | 1 | 5000
+tag: SELECT 1
+
+=== #9 (line 12)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #10 (line 13)
+SELECT count(*), sum(id) FROM bk WHERE a = 78;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3 | 15033
+tag: SELECT 1
+
+=== #11 (line 14)
+SELECT id, a, b, name FROM bk WHERE b = 77 AND a BETWEEN 100 AND 400 ORDER BY a, id;
+--
+columns: id (int4 23) | a (int4 23) | b (int4 23) | name (text 25)
+row: 2877 | 140 | 77 | Name 2877
+row: 7877 | 140 | 77 | Name 7877
+row: 2177 | 240 | 77 | Name 2177
+row: 7177 | 240 | 77 | Name 7177
+row: 1477 | 340 | 77 | Name 1477
+row: 6477 | 340 | 77 | Name 6477
+row: 11477 | 340 | 77 | Name 11477
+tag: SELECT 7
+
+=== #12 (line 15)
+SELECT count(*), sum(a) FROM bk WHERE a >= 0;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 12000 | 29724000
+tag: SELECT 1
+
+=== #13 (line 16)
+SELECT count(*), sum(a) FROM bk WHERE b >= 0;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 12000 | 29724000
+tag: SELECT 1
+
+=== #14 (line 17)
+RESET enable_seqscan;
+--
+tag: RESET
+
+=== #15 (line 19)
+UPDATE bk SET a = CASE WHEN id % 4 = 0 THEN a WHEN id % 4 = 1 THEN NULL ELSE -a END, name = upper(name) WHERE id % 5 < 3;
+--
+tag: UPDATE 7200
+
+=== #16 (line 20)
+UPDATE bk SET a = coalesce(a, 7) WHERE a IS NULL OR a < 0;
+--
+tag: UPDATE 5400
+
+=== #17 (line 21)
+UPDATE bk SET a = NULL WHERE b < 5;
+--
+tag: UPDATE 600
+
+=== #18 (line 22)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #19 (line 23)
+SELECT count(*), sum(id) FROM bk WHERE a IS NULL;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 600 | 3583200
+tag: SELECT 1
+
+=== #20 (line 24)
+SELECT count(*), sum(id) FROM bk WHERE a = 7;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1682 | 10092396
+tag: SELECT 1
+
+=== #21 (line 25)
+SELECT count(*), sum(id), sum(a) FROM bk WHERE a < 0;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 3480 | 20880360 | -8621000
+tag: SELECT 1
+
+=== #22 (line 26)
+SELECT id, a, name FROM bk WHERE b = 3 AND a IS NULL ORDER BY id LIMIT 3;
+--
+columns: id (int4 23) | a (int4 23) | name (text 25)
+row: 3 | NULL | Name 3
+row: 103 | NULL | Name 103
+row: 203 | NULL | Name 203
+tag: SELECT 3
+
+=== #23 (line 27)
+SELECT id, a, name FROM bk WHERE b = 50 ORDER BY b DESC, a, name LIMIT 5;
+--
+columns: id (int4 23) | a (int4 23) | name (text 25)
+row: 2850 | -4951 | NAME 2850
+row: 7850 | -4951 | NAME 7850
+row: 3550 | -4851 | NAME 3550
+row: 8550 | -4851 | NAME 8550
+row: 4250 | -4751 | NAME 4250
+tag: SELECT 5
+
+=== #24 (line 28)
+RESET enable_seqscan;
+--
+tag: RESET
+
+=== #25 (line 30)
+TRUNCATE bk;
+--
+tag: TRUNCATE TABLE
+
+=== #26 (line 31)
+INSERT INTO bk SELECT i, i * 7 % 5000, i % 100, 'Name ' || i, CASE WHEN i % 3 > 0 THEN i END FROM generate_series(1, 12000) i;
+--
+tag: INSERT 0 12000
+
+=== #27 (line 32)
+UPDATE bk SET id = id + 1;
+--
+ERROR 23505 duplicate key value violates unique constraint "bk_pkey" [DETAIL: Key (id)=(2) already exists.]
+
+=== #28 (line 33)
+UPDATE bk SET id = id - 1;
+--
+tag: UPDATE 12000
+
+=== #29 (line 34)
+TRUNCATE bk;
+--
+tag: TRUNCATE TABLE
+
+=== #30 (line 35)
+INSERT INTO bk SELECT i, i * 7 % 5000, i % 100, 'Name ' || i, CASE WHEN i % 3 > 0 THEN i END FROM generate_series(1, 12000) i;
+--
+tag: INSERT 0 12000
+
+=== #31 (line 36)
+UPDATE bk SET id = id + 1 WHERE id > 5000;
+--
+ERROR 23505 duplicate key value violates unique constraint "bk_pkey" [DETAIL: Key (id)=(5002) already exists.]
+
+=== #32 (line 37)
+UPDATE bk SET u = u + 1;
+--
+ERROR 23505 duplicate key value violates unique constraint "bk_u" [DETAIL: Key (u)=(2) already exists.]
+
+=== #33 (line 38)
+UPDATE bk SET u = 100000 + id / 2;
+--
+ERROR 23505 duplicate key value violates unique constraint "bk_u" [DETAIL: Key (u)=(100001) already exists.]
+
+=== #34 (line 39)
+UPDATE bk SET u = 100000 + id / 2 WHERE id > 6000 AND id % 2 = 0 OR id = 9001;
+--
+ERROR 23505 duplicate key value violates unique constraint "bk_u" [DETAIL: Key (u)=(104500) already exists.]
+
+=== #35 (line 40)
+UPDATE bk SET u = 5;
+--
+ERROR 23505 duplicate key value violates unique constraint "bk_u" [DETAIL: Key (u)=(5) already exists.]
+
+=== #36 (line 41)
+UPDATE bk SET u = 5 WHERE id = 1 OR id > 11000 AND u IS NULL;
+--
+ERROR 23505 duplicate key value violates unique constraint "bk_u" [DETAIL: Key (u)=(5) already exists.]
+
+=== #37 (line 42)
+UPDATE bk SET u = id / 2 WHERE id > 4000;
+--
+ERROR 23505 duplicate key value violates unique constraint "bk_u" [DETAIL: Key (u)=(2000) already exists.]
+
+=== #38 (line 43)
+SELECT count(*), sum(id), min(id), max(id), count(u), sum(u) FROM bk;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23) | count (int8 20) | sum (int8 20)
+row: 12000 | 72006000 | 1 | 12000 | 8000 | 48000000
+tag: SELECT 1
+
+=== #39 (line 44)
+UPDATE bk SET id = id + 20000;
+--
+tag: UPDATE 12000
+
+=== #40 (line 45)
+UPDATE bk SET id = -id, u = u + 30000 WHERE id % 2 = 0;
+--
+tag: UPDATE 6000
+
+=== #41 (line 46)
+UPDATE bk SET u = NULL WHERE id < 0;
+--
+tag: UPDATE 6000
+
+=== #42 (line 47)
+SELECT count(*), sum(id), min(id), max(id), count(u), sum(u) FROM bk;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23) | count (int8 20) | sum (int8 20)
+row: 12000 | -6000 | -32000 | 31999 | 4000 | 24000000
+tag: SELECT 1
+
+=== #43 (line 48)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #44 (line 49)
+SELECT count(*), sum(id) FROM bk WHERE id > -100000;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 12000 | -6000
+tag: SELECT 1
+
+=== #45 (line 50)
+SELECT id, a, u, name FROM bk WHERE id IN (20000, 20001, 20003, -20002, 77) ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | u (int4 23) | name (text 25)
+row: -20002 | 14 | NULL | Name 2
+row: 20001 | 7 | 1 | Name 1
+row: 20003 | 21 | NULL | Name 3
+tag: SELECT 3
+
+=== #46 (line 51)
+SELECT id, u FROM bk WHERE u IN (1, 5, 30005, 11999) ORDER BY id;
+--
+columns: id (int4 23) | u (int4 23)
+row: 20001 | 1
+row: 20005 | 5
+row: 31999 | 11999
+tag: SELECT 3
+
+=== #47 (line 52)
+RESET enable_seqscan;
+--
+tag: RESET
+
+=== #48 (line 53)
+UPDATE bk SET id = abs(id) - 20000, u = CASE WHEN id % 3 = 0 THEN id END;
+--
+tag: UPDATE 12000
+
+=== #49 (line 54)
+SELECT count(*), sum(id), min(id), max(id), count(u), sum(u) FROM bk;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23) | count (int8 20) | sum (int8 20)
+row: 12000 | 72006000 | 1 | 12000 | 4000 | -6000
+tag: SELECT 1
+
+=== #50 (line 56)
+CREATE TABLE bku AS SELECT * FROM bk;
+--
+tag: SELECT 12000
+
+=== #51 (line 57)
+TRUNCATE bk;
+--
+tag: TRUNCATE TABLE
+
+=== #52 (line 58)
+INSERT INTO bk SELECT * FROM bku ORDER BY id;
+--
+tag: INSERT 0 12000
+
+=== #53 (line 59)
+DROP TABLE bku;
+--
+tag: DROP TABLE
+
+=== #54 (line 60)
+ALTER TABLE bk ADD CONSTRAINT bk_low CHECK (b < 1000);
+--
+tag: ALTER TABLE
+
+=== #55 (line 61)
+UPDATE bk SET id = id + 1, b = CASE WHEN id = 9000 THEN 2000 ELSE b END;
+--
+ERROR 23505 duplicate key value violates unique constraint "bk_pkey" [DETAIL: Key (id)=(2) already exists.]
+
+=== #56 (line 62)
+UPDATE bk SET id = id + 1, b = CASE WHEN id = 1 THEN 2000 ELSE b END;
+--
+ERROR 23514 new row for relation "bk" violates check constraint "bk_low"
+
+=== #57 (line 63)
+UPDATE bk SET a = a + 1, b = CASE WHEN id = 9000 THEN 2000 ELSE b END;
+--
+ERROR 23514 new row for relation "bk" violates check constraint "bk_low"
+
+=== #58 (line 64)
+UPDATE bk SET id = NULL WHERE id > 6000;
+--
+ERROR 23502 null value in column "id" of relation "bk" violates not-null constraint
+
+=== #59 (line 65)
+UPDATE bk SET a = 100 / (id - 7000);
+--
+ERROR 22012 division by zero
+
+=== #60 (line 66)
+UPDATE bk SET a = a + 2147480000;
+--
+ERROR 22003 integer out of range
+
+=== #61 (line 68)
+-- multi
+DO $$ BEGIN
+  UPDATE bk SET name = repeat(md5(id::text), 2) || CASE WHEN id = 8000 THEN (SELECT string_agg(md5(g::text), '') FROM generate_series(1, 400) g) ELSE '' END;
+EXCEPTION WHEN program_limit_exceeded THEN RAISE NOTICE 'too long';
+END $$;
+-- end
+--
+notice: NOTICE 00000 too long
+tag: DO
+
+=== #62 (line 73)
+SELECT count(*), sum(a), sum(b), max(length(name)) FROM bk;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | max (int4 23)
+row: 12000 | 29712000 | 594000 | 10
+tag: SELECT 1
+
+=== #63 (line 75)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #64 (line 76)
+UPDATE bk SET a = id;
+--
+tag: UPDATE 12000
+transaction status: T
+
+=== #65 (line 77)
+SAVEPOINT s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #66 (line 78)
+UPDATE bk SET a = -a, b = a % 7;
+--
+tag: UPDATE 12000
+transaction status: T
+
+=== #67 (line 79)
+SELECT count(*), sum(a), sum(b) FROM bk WHERE a < 0;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 12000 | -72006000 | 35997
+tag: SELECT 1
+transaction status: T
+
+=== #68 (line 80)
+UPDATE bk SET a = 5 WHERE id = 77;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #69 (line 81)
+DELETE FROM bk WHERE id BETWEEN 1000 AND 3000;
+--
+tag: DELETE 2001
+transaction status: T
+
+=== #70 (line 82)
+SELECT count(*), sum(a), sum(b) FROM bk WHERE a < 100;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 9999 | -68003918 | 29996
+tag: SELECT 1
+transaction status: T
+
+=== #71 (line 83)
+ROLLBACK TO s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #72 (line 84)
+SELECT count(*), sum(a), sum(b) FROM bk WHERE a < 100;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 99 | 4950 | 4950
+tag: SELECT 1
+transaction status: T
+
+=== #73 (line 85)
+INSERT INTO bk SELECT i, i, i % 10 FROM generate_series(20001, 23000) i;
+--
+tag: INSERT 0 3000
+transaction status: T
+
+=== #74 (line 86)
+UPDATE bk SET a = a + 1, b = b + 1;
+--
+tag: UPDATE 15000
+transaction status: T
+
+=== #75 (line 87)
+DELETE FROM bk WHERE id > 20000 AND id % 2 = 0;
+--
+tag: DELETE 1500
+transaction status: T
+
+=== #76 (line 88)
+UPDATE bk SET a = a + 1 WHERE id > 11000;
+--
+tag: UPDATE 2500
+transaction status: T
+
+=== #77 (line 89)
+SET LOCAL enable_seqscan = off;
+--
+tag: SET
+transaction status: T
+
+=== #78 (line 90)
+SELECT count(*), sum(a), sum(b) FROM bk WHERE a > 11000;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2501 | 43766501 | 59501
+tag: SELECT 1
+transaction status: T
+
+=== #79 (line 91)
+SELECT id, a, b FROM bk WHERE a = 11502 OR a = 22003 ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | b (int4 23)
+row: 11500 | 11502 | 1
+row: 22001 | 22003 | 2
+tag: SELECT 2
+transaction status: T
+
+=== #80 (line 92)
+COMMIT;
+--
+tag: COMMIT
+
+=== #81 (line 93)
+SELECT count(*), sum(id), sum(a), sum(b) FROM bk;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 13500 | 104256000 | 104272000 | 615000
+tag: SELECT 1
+
+=== #82 (line 94)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #83 (line 95)
+SELECT count(*), sum(id), sum(a), sum(b) FROM bk WHERE a > -100000000;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 13500 | 104256000 | 104272000 | 615000
+tag: SELECT 1
+
+=== #84 (line 96)
+SELECT count(*), sum(id), sum(a), sum(b) FROM bk WHERE id > -100000000;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 13500 | 104256000 | 104272000 | 615000
+tag: SELECT 1
+
+=== #85 (line 97)
+RESET enable_seqscan;
+--
+tag: RESET
+
+=== #86 (line 99)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #87 (line 100)
+DECLARE old CURSOR FOR SELECT id, a FROM bk WHERE id <= 5000 ORDER BY id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #88 (line 101)
+FETCH 2 FROM old;
+--
+columns: id (int4 23) | a (int4 23)
+row: 1 | 2
+row: 2 | 3
+tag: FETCH 2
+transaction status: T
+
+=== #89 (line 102)
+UPDATE bk SET a = a + 1000000;
+--
+tag: UPDATE 13500
+transaction status: T
+
+=== #90 (line 103)
+FETCH 2 FROM old;
+--
+columns: id (int4 23) | a (int4 23)
+row: 3 | 4
+row: 4 | 5
+tag: FETCH 2
+transaction status: T
+
+=== #91 (line 104)
+MOVE FORWARD ALL FROM old;
+--
+tag: MOVE 4996
+transaction status: T
+
+=== #92 (line 105)
+FETCH BACKWARD 1 FROM old;
+--
+columns: id (int4 23) | a (int4 23)
+row: 5000 | 5001
+tag: FETCH 1
+transaction status: T
+
+=== #93 (line 106)
+SELECT count(*) FROM bk WHERE a > 1000000;
+--
+columns: count (int8 20)
+row: 13500
+tag: SELECT 1
+transaction status: T
+
+=== #94 (line 107)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #95 (line 108)
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+--
+tag: BEGIN
+transaction status: T
+
+=== #96 (line 109)
+SELECT count(*) FROM bk WHERE a > 11000;
+--
+columns: count (int8 20)
+row: 2501
+tag: SELECT 1
+transaction status: T
+
+=== #97 (line 110)
+UPDATE bk SET a = a - 11000 WHERE a > 11000;
+--
+tag: UPDATE 2501
+transaction status: T
+
+=== #98 (line 111)
+SELECT count(*) FROM bk WHERE a > 11000;
+--
+columns: count (int8 20)
+row: 501
+tag: SELECT 1
+transaction status: T
+
+=== #99 (line 112)
+COMMIT;
+--
+tag: COMMIT
+
+=== #100 (line 113)
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+--
+tag: BEGIN
+transaction status: T
+
+=== #101 (line 114)
+UPDATE bk SET a = a + 1;
+--
+tag: UPDATE 13500
+transaction status: T
+
+=== #102 (line 115)
+SELECT count(*), sum(a) FROM bk;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 13500 | 76774500
+tag: SELECT 1
+transaction status: T
+
+=== #103 (line 116)
+COMMIT;
+--
+tag: COMMIT
+
+=== #104 (line 118)
+WITH new AS (UPDATE bk SET a = a + 1 RETURNING id, a) SELECT count(*), sum(a) FROM new;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 13500 | 76788000
+tag: SELECT 1
+
+=== #105 (line 119)
+CREATE TABLE bk2 (id int PRIMARY KEY, x int);
+--
+tag: CREATE TABLE
+
+=== #106 (line 120)
+INSERT INTO bk2 SELECT i, i * 3 FROM generate_series(1, 6000) i;
+--
+tag: INSERT 0 6000
+
+=== #107 (line 121)
+UPDATE bk SET a = x, u = -x FROM bk2 WHERE bk2.id = bk.id;
+--
+tag: UPDATE 6000
+
+=== #108 (line 122)
+SELECT count(*), sum(a), sum(u) FROM bk WHERE a = id * 3;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 6000 | 54009000 | -54009000
+tag: SELECT 1
+
+=== #109 (line 123)
+UPDATE bk SET a = (SELECT max(x) FROM bk2) + id;
+--
+tag: UPDATE 13500
+
+=== #110 (line 124)
+UPDATE bk SET a = (SELECT x FROM bk2 WHERE bk2.id = bk.b);
+--
+tag: UPDATE 13500
+
+=== #111 (line 125)
+SELECT count(*), count(a), sum(a) FROM bk;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20)
+row: 13500 | 13500 | 1845000
+tag: SELECT 1
+
+=== #112 (line 126)
+CREATE TABLE bklog (op text, n bigint, old bigint, new bigint);
+--
+tag: CREATE TABLE
+
+=== #113 (line 127)
+CREATE FUNCTION bk_note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO bklog SELECT TG_OP, count(*), (SELECT sum(id) FROM old_rows), sum(id) FROM new_rows; RETURN NULL; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #114 (line 128)
+CREATE TRIGGER bk_all AFTER UPDATE ON bk REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION bk_note();
+--
+tag: CREATE TRIGGER
+
+=== #115 (line 129)
+UPDATE bk SET id = -id;
+--
+tag: UPDATE 13500
+
+=== #116 (line 130)
+DROP TRIGGER bk_all ON bk;
+--
+tag: DROP TRIGGER
+
+=== #117 (line 131)
+CREATE FUNCTION bk_one() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.a + 1; IF NEW.id = 77 THEN RETURN NULL; END IF; RETURN NEW; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #118 (line 132)
+CREATE TRIGGER bk_each BEFORE UPDATE ON bk FOR EACH ROW EXECUTE FUNCTION bk_one();
+--
+tag: CREATE TRIGGER
+
+=== #119 (line 133)
+UPDATE bk SET id = -id, a = 1;
+--
+tag: UPDATE 13499
+
+=== #120 (line 134)
+UPDATE bk SET id = -id WHERE id < 0;
+--
+tag: UPDATE 0
+
+=== #121 (line 135)
+DROP TRIGGER bk_each ON bk;
+--
+tag: DROP TRIGGER
+
+=== #122 (line 136)
+SELECT * FROM bklog;
+--
+columns: op (text 25) | n (int8 20) | old (int8 20) | new (int8 20)
+row: UPDATE | 13500 | 104256000 | -104256000
+tag: SELECT 1
+
+=== #123 (line 137)
+SELECT count(*), sum(id), sum(a) FROM bk;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 13500 | 104255846 | 27232
+tag: SELECT 1
+
+=== #124 (line 139)
+CREATE TABLE bkf (id int PRIMARY KEY, p int REFERENCES bk2 ON UPDATE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #125 (line 140)
+CREATE INDEX bkf_p ON bkf (p);
+--
+tag: CREATE INDEX
+
+=== #126 (line 141)
+INSERT INTO bkf SELECT i, i % 6000 + 1 FROM generate_series(1, 8000) i;
+--
+tag: INSERT 0 8000
+
+=== #127 (line 142)
+UPDATE bkf SET p = p % 100 + 1;
+--
+tag: UPDATE 8000
+
+=== #128 (line 143)
+UPDATE bkf SET p = p + 6000 WHERE id > 5000;
+--
+ERROR 23503 insert or update on table "bkf" violates foreign key constraint "bkf_p_fkey"
+
+=== #129 (line 144)
+UPDATE bk2 SET id = id + 10000;
+--
+tag: UPDATE 6000
+
+=== #130 (line 145)
+SELECT count(*), sum(p), min(p) FROM bkf;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23)
+row: 8000 | 80404000 | 10001
+tag: SELECT 1
+
+=== #131 (line 146)
+UPDATE bk2 SET x = x + 1;
+--
+tag: UPDATE 6000
+
+=== #132 (line 148)
+CREATE TABLE bkn (id int, k int, UNIQUE NULLS NOT DISTINCT (k));
+--
+tag: CREATE TABLE
+
+=== #133 (line 149)
+INSERT INTO bkn SELECT i, i FROM generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #134 (line 150)
+UPDATE bkn SET k = nullif(k, 1500) + 5000;
+--
+tag: UPDATE 3000
+
+=== #135 (line 151)
+UPDATE bkn SET k = NULL WHERE id < 1000;
+--
+ERROR 23505 duplicate key value violates unique constraint "bkn_k_key" [DETAIL: Key (k)=(null) already exists.]
+
+=== #136 (line 152)
+UPDATE bkn SET k = NULL WHERE id = 1500;
+--
+tag: UPDATE 1
+
+=== #137 (line 153)
+CREATE INDEX ON bkn ((k + 1)) WHERE id > 2000;
+--
+tag: CREATE INDEX
+
+=== #138 (line 154)
+UPDATE bkn SET k = k + 5000;
+--
+tag: UPDATE 3000
+
+=== #139 (line 155)
+SELECT count(*), count(k), sum(k) FROM bkn;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20)
+row: 3000 | 2999 | 34490000
+tag: SELECT 1
+
+=== #140 (line 156)
+CREATE TABLE bkp (id int UNIQUE DEFERRABLE);
+--
+tag: CREATE TABLE
+
+=== #141 (line 157)
+INSERT INTO bkp SELECT i FROM generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #142 (line 158)
+UPDATE bkp SET id = id + 1;
+--
+tag: UPDATE 3000
+
+=== #143 (line 159)
+SELECT count(*), sum(id) FROM bkp;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 4504500
+tag: SELECT 1
+
+=== #144 (line 161)
+CREATE TABLE bkm (k numeric UNIQUE, f float8, t text);
+--
+tag: CREATE TABLE
+
+=== #145 (line 162)
+CREATE INDEX ON bkm (f);
+--
+tag: CREATE INDEX
+
+=== #146 (line 163)
+INSERT INTO bkm SELECT i, CASE WHEN i % 2 = 0 THEN '-0'::float8 ELSE 'NaN' END, 'T' || i FROM generate_series(1, 4000) i;
+--
+tag: INSERT 0 4000
+
+=== #147 (line 164)
+UPDATE bkm SET k = k * 1.00, f = abs(f);
+--
+tag: UPDATE 4000
+
+=== #148 (line 165)
+SELECT k, f, t FROM bkm ORDER BY k LIMIT 3;
+--
+columns: k (numeric 1700) | f (float8 701) | t (text 25)
+row: 1.00 | NaN | T1
+row: 2.00 | 0 | T2
+row: 3.00 | NaN | T3
+tag: SELECT 3
+
+=== #149 (line 166)
+ALTER TABLE bkm ADD COLUMN v int DEFAULT 9, ADD COLUMN w int;
+--
+tag: ALTER TABLE
+
+=== #150 (line 167)
+CREATE INDEX bkm_v ON bkm (v, w, t);
+--
+tag: CREATE INDEX
+
+=== #151 (line 168)
+INSERT INTO bkm (k, v) SELECT i, i FROM generate_series(4001, 6000) i;
+--
+tag: INSERT 0 2000
+
+=== #152 (line 169)
+UPDATE bkm SET w = k;
+--
+tag: UPDATE 6000
+
+=== #153 (line 170)
+UPDATE bkm SET v = v + 1, t = lower(t) WHERE k > 100;
+--
+tag: UPDATE 5900
+
+=== #154 (line 171)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #155 (line 172)
+SELECT count(*), sum(k), sum(w) FROM bkm WHERE v = 10;
+--
+columns: count (int8 20) | sum (numeric 1700) | sum (int8 20)
+row: 3900 | 7996950.00 | 7996950
+tag: SELECT 1
+
+=== #156 (line 173)
+SELECT k, v, w, t FROM bkm WHERE v = 9 AND w < 4;
+--
+columns: k (numeric 1700) | v (int4 23) | w (int4 23) | t (text 25)
+row: 1.00 | 9 | 1 | T1
+row: 2.00 | 9 | 2 | T2
+row: 3.00 | 9 | 3 | T3
+tag: SELECT 3
+
+=== #157 (line 174)
+SELECT count(*) FROM bkm WHERE k = 77.0;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #158 (line 175)
+SELECT count(*) FROM bkm WHERE f = 0;
+--
+columns: count (int8 20)
+row: 2000
+tag: SELECT 1
+
+=== #159 (line 176)
+RESET enable_seqscan;
+--
+tag: RESET
+
+=== #160 (line 178)
+CREATE TABLE bkpart (id int, a int) PARTITION BY RANGE (id);
+--
+tag: CREATE TABLE
+
+=== #161 (line 179)
+CREATE TABLE bkpart1 PARTITION OF bkpart FOR VALUES FROM (0) TO (3000);
+--
+tag: CREATE TABLE
+
+=== #162 (line 180)
+CREATE TABLE bkpart2 PARTITION OF bkpart FOR VALUES FROM (3000) TO (90000);
+--
+tag: CREATE TABLE
+
+=== #163 (line 181)
+CREATE INDEX ON bkpart (a);
+--
+tag: CREATE INDEX
+
+=== #164 (line 182)
+INSERT INTO bkpart SELECT i, i FROM generate_series(1, 6000) i;
+--
+tag: INSERT 0 6000
+
+=== #165 (line 183)
+UPDATE bkpart SET a = a + 1;
+--
+tag: UPDATE 6000
+
+=== #166 (line 184)
+UPDATE bkpart SET id = id + 1000, a = a + 1;
+--
+tag: UPDATE 6000
+
+=== #167 (line 185)
+UPDATE bkpart2 SET a = -a;
+--
+tag: UPDATE 4001
+
+=== #168 (line 186)
+SELECT tableoid::regclass, count(*), sum(id), sum(a) FROM bkpart GROUP BY 1 ORDER BY 1;
+--
+columns: tableoid (? 2205) | count (int8 20) | sum (int8 20) | sum (int8 20)
+row: bkpart1 | 1999 | 3998000 | 2002998
+row: bkpart2 | 4001 | 20005000 | -16012002
+tag: SELECT 2
+
+=== #169 (line 188)
+-- multi
+DO $$ BEGIN
+  FOR r IN 1..3 LOOP
+    BEGIN
+      UPDATE bkn SET k = k + 100000 * r;
+      IF r = 2 THEN RAISE unique_violation; END IF;
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+  END LOOP;
+END $$;
+-- end
+--
+tag: DO
+
+=== #170 (line 198)
+SELECT count(*), sum(k), max(k) FROM bkn;
+--
+columns: count (int8 20) | sum (int8 20) | max (int4 23)
+row: 3000 | 1234090000 | 413000
+tag: SELECT 1
+
+=== #171 (line 199)
+DROP TABLE bk, bk2, bkn, bkf, bkp, bkpart, bkm, bklog CASCADE;
+--
+tag: DROP TABLE
+
+=== #172 (line 200)
+DROP FUNCTION bk_note, bk_one;
+--
+tag: DROP FUNCTION

@@ -189,7 +189,7 @@ indexes hold the lease for about 0.1 s.
 Rows that a transaction removes together leave the store page by page and leaf
 by leaf (`removals.rs`), with one record for each page.
 
-An UPDATE that changes many rows but none of their keys ([dml](dml.md#many-rows)) is one
+An UPDATE that changes many rows ([dml](dml.md#many-rows)) is one
 edit: the new rows by address, encoded once (`Txn::renew_rows`, `renewals.rs`). The
 transaction's own view and the snapshot image take it leaf by leaf. A table of
 which a large share changes gets a new file at COMMIT (`relay.rs`), and those
@@ -202,6 +202,14 @@ old bytes of each row, as for single ones, and of a page first those of the rows
 that left it: undo goes backwards, and finds room for them only when the others
 are as short as before. PREPARE TRANSACTION spells the edit
 out row by row, so its format is the same as before.
+
+If the UPDATE sets a column of an index, the edit also has that index's old entries, as
+the addresses of the rows, and the new ones, sorted (`turns.rs`). A row whose key stays
+the same has neither. The transaction's own view and the image lose the old entries leaf by leaf, as for a
+DELETE, and take the new ones in their order, as for an INSERT. If the table keeps its file,
+an index of which one entry in 128 changes, and at least 1,000, gets a new file of its own
+at COMMIT; what others commit to the index while it is made is put into it under the
+lease. Otherwise the store's index is changed in the order of its keys.
 
 A DELETE of a large part of a table is one edit as well (`Txn::erase_rows`,
 `erasures.rs`). It has the addresses of the rows, a bitmap of them, and the image that

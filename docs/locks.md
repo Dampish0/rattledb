@@ -226,7 +226,8 @@ holds for UPDATE, DELETE, MERGE, ON CONFLICT and the changes of foreign keys
 and triggers alike. A row that it hasn't changed keeps its address, as other
 transactions may have it locked or go by it. One that it has changed keeps it if
 the page has room. If some don't, or if there are new rows, all indexes that the
-changes name get new files. What others commit to the table while the files are
+changes name get new files. If a large UPDATE changes fewer rows of the table than that,
+but at least 1,000 and one in 128 entries of an index, only that index gets a new file. What others commit to the table while the files are
 made is put into them once the transaction has the installer. If it doesn't
 fit, the transaction gives the installer back and makes the files again, twice
 at most; the third time it keeps the installer meanwhile. Changes go in one by
@@ -342,8 +343,8 @@ NOTHING too. A row proposed twice raises `21000`.
 
 A READ COMMITTED write set may use a quarter of `RATTLEDB_SNAPSHOT_BYTES`, or
 three quarters of it if it gives a table a new file. An UPDATE of all rows takes
-about 900 bytes of that for a row of 50 bytes in a table with two indexes, one of
-them on the changed column. An index takes 64 bytes for each row and twice its
+less than 400 bytes of that for a row of 50 bytes in a table with two indexes, one of
+them on the changed column, and about 900 if it has to go row by row. An index takes 64 bytes for each row and twice its
 keys; the first rows show how long those are, so one that has no room is
 known before all rows are read.
 All private sets share one pool of that budget, separate from the

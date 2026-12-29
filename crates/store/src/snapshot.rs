@@ -59,8 +59,8 @@ struct Index {
 pub enum Edit {
     Row(u32, Option<Tid>, Option<(Tid,Arc<Vec<u8>>)>),
     Pair(u32, Vec<u8>, Tid, bool),
-    /// New versions of many rows, whose places and keys stay. Only private
-    /// sets hold this.
+    /// New versions of many rows, whose places stay, and what the indexes lose
+    /// and get if it changes keys. Only private sets hold this.
     Renew(u32, Arc<crate::Renewal>),
     /// Many rows go, with their entries in all indexes. Only private sets hold this.
     Erase(u32, Arc<crate::Erasure>),
@@ -96,7 +96,7 @@ impl Edit {
     pub(crate) fn count(&self) -> usize {
         match self {
             Edit::Fill(_,_,keys) | Edit::Refill(_,keys) => keys.len(),
-            Edit::Renew(_,new) => new.count(),
+            Edit::Renew(_,new) => new.edits(),
             Edit::Erase(_,gone) => gone.edits(),
             Edit::Block(_,new) => new.count(),
             Edit::Bulk(_,new) => new.edits(),
@@ -330,6 +330,7 @@ impl Image {
                 let (old,weight) = self.rows.get_mut(rel).ok_or_else(corrupt)?.renew_all(new.parts(),first,self.next,&self.home)?;
                 self.bytes = self.bytes.checked_sub(old).ok_or_else(corrupt)?;
                 self.charge(weight,limit)?;
+                if let Some(turned) = new.turned() { self.turn(turned,limit)?; }
             }
             Edit::Erase(rel,gone) => self.erase(*rel,gone,limit)?,
             Edit::Bulk(rel,new) => self.lay(*rel,&mut new.fresh(),limit)?,
@@ -399,6 +400,27 @@ impl Image {
             Edit::Load(..) | Edit::Relay(..) => return Err(corrupt()),
         }
         Ok(())
+    }
+
+    /// Have the new entries of rows that got other keys instead of the old ones.
+    fn turn(&mut self, turned: &crate::turns::Turned, limit: usize) -> Result<(),SqlError> {
+        for gone in &turned.gone {
+            self.touch(gone.index);
+            let pairs = &mut self.indexes.get_mut(&gone.index).ok_or_else(corrupt)?.pairs;
+            let weight = if gone.few() || self.home.cache.is_some() { pairs.cut(&gone.keys()?,&self.home)? } else {
+                let left = gone.rows.thin_pairs(pairs,&self.home)?;
+                let (mut count,mut weight) = (0usize,0usize);
+                for part in &left {
+                    count = count.saturating_add(part.count);
+                    weight = weight.saturating_add(part.weight);
+                }
+                if count != gone.rows.count() { return Err(corrupt()); }
+                pairs.rejoin(left,&self.home)?;
+                weight
+            };
+            self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
+        }
+        self.lay(turned.new.rel,&mut turned.new.fresh(),limit)
     }
 
     /// Drop these rows, and what leads to them from the indexes.
@@ -1088,6 +1110,8 @@ impl SnapshotGuard {
     pub(crate) fn cut(&self) -> u64 { self.0.image.cut }
 
     pub(crate) fn pages(&self, rel: u32) -> Option<&crate::leaves::Pages<crate::leaves::RowEntry>> { self.0.image.rows.get(&rel) }
+
+    pub(crate) fn spec(&self, index: u32) -> Option<Arc<Spec>> { self.0.image.indexes.get(&index).map(|i| i.spec.clone()) }
 
     pub(crate) fn entries(&self, index: u32) -> Option<&Pages<PairEntry>> { self.0.image.indexes.get(&index).map(|i| &i.pairs) }
 

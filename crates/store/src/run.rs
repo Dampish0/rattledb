@@ -38,6 +38,8 @@ pub struct Moved {
     each: BTreeMap<(u32, Tid), Tid>,
     /// Rows that went in together, in the order of their names.
     pub(crate) runs: Vec<Together>,
+    /// Indexes that have a new file with all that the set does to them.
+    pub(crate) laid: std::collections::BTreeSet<u32>,
 }
 
 #[derive(Clone)]

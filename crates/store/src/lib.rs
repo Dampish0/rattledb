@@ -32,6 +32,8 @@ pub use erasures::{Erasure, Keyed, Wanted};
 mod renew;
 mod renewals;
 pub use renewals::{Packed, Renewal};
+mod turns;
+pub use turns::Turning;
 mod renewing;
 mod remake;
 pub use remake::{Block, Patch, Raw, Rewritten};
@@ -98,6 +100,8 @@ mod erasures_tests;
 mod bulk_tests;
 #[cfg(test)]
 mod renewals_tests;
+#[cfg(test)]
+mod turns_tests;
 #[cfg(test)]
 mod remake_tests;
 #[cfg(test)]

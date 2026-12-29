@@ -40,9 +40,7 @@ impl Events {
         for x in &table.indexes {
             if x.extra.access.is_some() || x.extra.predicate.is_some() || !x.extra.expressions.is_empty() || x.extra.invalid
                 || x.unique() != x.spec.unique { return Ok(None); }
-            // A row from before ADD COLUMN lacks the values that this gave it.
-            let missing = |i: usize| i.checked_sub(table.grown()).and_then(|n| table.settings.filled.get(n)).cloned().unwrap_or(Value::Null);
-            keys.push((x.oid,x.keys.iter().map(|&i| (i,missing(i))).collect()));
+            keys.push((x.oid,x.keys.iter().map(|&i| (i,missing(table,i))).collect()));
             if x.unique() { unique.push(x.oid); }
         }
         Ok(Some(Erasing { table,filter,reads,keys: Keys { rel: table.oid,all: keys,unique } }))
@@ -153,34 +151,45 @@ impl<'a> Erasing<'a> {
     pub fn keys(self) -> Keys { self.keys }
 }
 
+/// What a row from before ADD COLUMN has in that column.
+pub(super) fn missing(table: &Table, column: usize) -> Value {
+    column.checked_sub(table.grown()).and_then(|n| table.settings.filled.get(n)).cloned().unwrap_or(Value::Null)
+}
+
 impl Keys {
     /// Lock the keys of these rows, too: whoever wants one waits until this
     /// transaction ends.
     pub fn lock(self, db: &Engine, tids: Vec<Tid>, helpers: usize) -> Result<Arc<Erasure>,SqlError> {
         let crew = parallel::Crew::hired(helpers,db.settings.whole("max_parallel_workers"));
         let gone = db.tx()?.erasure(self.rel,tids,self.all,crew.size())?;
-        let (mut waits,mut had) = (0usize,BTreeSet::new());
-        loop {
-            db.check_cancel()?;
-            let claim = if waits < PATIENCE { db.tx()?.claim_keys(&gone,&self.unique,&had)? } else { Claim::Singly };
-            waits = waits.saturating_add(1);
-            match claim {
-                Claim::Done => return Ok(gone),
-                Claim::Busy(all) => if let Some(key) = all.into_iter().next() {
-                    db.tx()?.lock_key(&key)?;
-                    had.insert(key);
-                },
-                Claim::Singly => {
-                    let all: Vec<Resource> = db.tx()?.keys_apart(&gone,&self.unique)?;
-                    let mut next = 0usize;
-                    while next < all.len() {
-                        db.check_cancel()?;
-                        next = db.tx()?.lock_free_keys(&all,next)?;
-                        if let Some(busy) = all.get(next) { db.tx()?.lock_key(busy)?; }
-                        next = next.saturating_add(1);
-                    }
-                    return Ok(gone);
+        give_up(db,&gone,&self.unique)?;
+        Ok(gone)
+    }
+}
+
+/// Lock the keys that these rows have in the indexes `unique`.
+pub(super) fn give_up(db: &Engine, gone: &Arc<Erasure>, unique: &[u32]) -> Result<(),SqlError> {
+    let (mut waits,mut had) = (0usize,BTreeSet::new());
+    loop {
+        db.check_cancel()?;
+        let claim = if waits < PATIENCE { db.tx()?.claim_keys(gone,unique,&had)? } else { Claim::Singly };
+        waits = waits.saturating_add(1);
+        match claim {
+            Claim::Done => return Ok(()),
+            Claim::Busy(all) => if let Some(key) = all.into_iter().next() {
+                db.tx()?.lock_key(&key)?;
+                had.insert(key);
+            },
+            Claim::Singly => {
+                let all: Vec<Resource> = db.tx()?.keys_apart(gone,unique)?;
+                let mut next = 0usize;
+                while next < all.len() {
+                    db.check_cancel()?;
+                    next = db.tx()?.lock_free_keys(&all,next)?;
+                    if let Some(busy) = all.get(next) { db.tx()?.lock_key(busy)?; }
+                    next = next.saturating_add(1);
                 }
+                return Ok(());
             }
         }
     }

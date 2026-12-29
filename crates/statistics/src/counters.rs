@@ -344,11 +344,14 @@ impl Counters {
     }
 
     /// `updated` for rows that all stay on their pages and in their indexes.
-    pub fn updated_many(&self, table: u32, rows: i64) {
+    pub fn updated_many(&self, table: u32, rows: i64) { self.updated_some(table, rows, 0); }
+
+    /// The same if so many of them have other keys in an index.
+    pub fn updated_some(&self, table: u32, rows: i64, changed: i64) {
         self.pend(|p| {
             let t = p.tables.entry(table).or_default();
             add(&mut t.upd, rows);
-            add(&mut t.hot, rows);
+            add(&mut t.hot, rows.saturating_sub(changed));
             add(&mut p.changes.entry(table).or_default().upd, rows);
         });
     }

@@ -232,7 +232,7 @@ A bare star includes joined inputs. Use target_alias.* for only the target.
 
 ### Many rows
 
-An UPDATE that changes no key, in a table of 64 rows or more, makes the new rows in
+An UPDATE in a table of 64 rows or more makes the new rows in
 several threads, by the rules for [parallel scans](parallel.md#when), locks them
 together and writes them as one block (`trigger/renewal.rs`). For a row that
 somebody else has, it waits, and computes that row anew from what it has become, as for a
@@ -243,11 +243,21 @@ single row. The statement goes row by row if
 - the table is temporary, partitioned, inherited or behind a view, or it has a
   row trigger, a row level security policy, a generated column, or a
   column of a domain or a user-defined type;
-- a SET column is in an index or a foreign key, or an index of the table is
-  partial, over an expression or not a B-tree;
+- a SET column is in a foreign key on either side, among the INCLUDE columns of an index or
+  in the key of a deferrable constraint, or an index of the table is partial, over an
+  expression or not a B-tree;
 - an unfinished statement around it, such as one that called a function with
   this UPDATE, may still come to the table's rows;
 - the transaction is SERIALIZABLE or has added rows before, to any table.
+
+If a SET column is in an index, the rows that get another key are one block with their
+old and new index entries if they are 5,000 or more, or one in 64 of the table's.
+Fewer are written one by one, which is as fast. For a unique index
+the block must be one that would also succeed row by row: all new keys differ,
+and each is free or was given up by a row that comes earlier in the scan. Nothing
+of the block is written otherwise, and the rows go in one after the other. So `SET id = id + 1`
+raises `23505` at the first row that meets a key still in use, as in PostgreSQL, and
+an UPDATE that meets a key of an open transaction waits at the same row.
 
 A DELETE of 1,000 rows or more, and at least one in 64 of the table's, finds them in
 several threads, too. It locks the rows together, then their keys, and takes them away

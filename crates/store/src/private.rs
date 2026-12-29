@@ -1223,6 +1223,7 @@ impl Txn {
                             Some(id) => out.record_tuple(*rel, id),
                             None => out.record_rel_all(*rel),
                         }
+                        for index in new.turned_indexes() { out.record_index_all(index); }
                     },
                     Edit::Erase(rel,gone) => {
                         for tid in gone.tids() {
@@ -1286,8 +1287,9 @@ impl Txn {
         writer.journal.limit = self.journal.limit;
         writer.private.kept = self.private.kept.clone();
         if self.private.reserved.get() != 0 { writer.log_oids(self.private.reserved.get())?; }
-        let laid = writer.lay_files()?;
+        let (laid,indexes) = writer.lay_files()?;
         let mut moved = crate::run::Moved::default();
+        moved.laid = indexes;
         let mut marks = marks.iter_mut().peekable();
         let (log,edits) = (&self.private.log,&self.private.edits);
         let mut n = 0usize;

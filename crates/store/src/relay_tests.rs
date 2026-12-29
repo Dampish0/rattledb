@@ -28,7 +28,9 @@ pub(crate) struct Case { pub db: Store, pub rel: u32, pub index: u32, pub csn: s
 pub(crate) type Content = (Vec<(Tid, Vec<Value>)>, Vec<(Vec<u8>, Tid)>);
 
 impl Case {
-    pub fn new(dir: &str) -> Case {
+    pub fn new(dir: &str) -> Case { Case::sized(dir, ROWS) }
+
+    pub fn sized(dir: &str, rows: i32) -> Case {
         let db = open(dir);
         let mut tx = ok(db.begin());
         let rel = ok(tx.create_relation());
@@ -36,7 +38,7 @@ impl Case {
         let index = ok(tx.create_relation());
         ok(tx.catalog_put(index, b"index"));
         let mut pairs = Vec::new();
-        for n in 0..ROWS { pairs.push((vec![Value::Int4(n)], ok(tx.insert(rel, &row(n, 40))))); }
+        for n in 0..rows { pairs.push((vec![Value::Int4(n)], ok(tx.insert(rel, &row(n, 40))))); }
         ok(tx.fill_index(index, spec(), &pairs, || Ok(())));
         ok(tx.commit());
         Case { db, rel, index, csn: std::cell::Cell::new(0) }
