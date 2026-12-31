@@ -1,12 +1,5 @@
 <p align="center">
-  <img src="docs/assets/rattledb-logo.png" alt="rattleDB logo: a banded snake coiled around a database" width="180">
-</p>
-
-<h1 align="center">rattleDB</h1>
-
-<p align="center">
-  A PostgreSQL-compatible database server, written from scratch in
-  <a href="https://github.com/anthropics/rattle">Rattle</a> and proved memory safe.
+  <img src="docs/assets/banner.svg" alt="rattleDB: the PostgreSQL-compatible database, proved memory safe. 99.6 times as fast as PostgreSQL in 15 analytic queries, 9.4 times the new connections, 2.1 times the reads by key, and 99.97% of the tests of four ORMs pass." width="100%">
 </p>
 
 <p align="center">
@@ -18,9 +11,9 @@
 </p>
 
 <p align="center">
+  <a href="#speed">Speed</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#compatibility">Compatibility</a> ·
-  <a href="#speed">Speed</a> ·
   <a href="#features">Features</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#roadmap">Roadmap</a> ·
@@ -30,17 +23,59 @@
 
 ---
 
-rattleDB speaks the PostgreSQL wire protocol and SQL dialect, so existing drivers, ORMs and tools such as `psql` connect to it unchanged. It isn't a fork or an extension. The parser, storage engine, write-ahead log, replication and TLS are all new code.
+**Keep your drivers, your ORM and your SQL. Change the server.** rattleDB speaks the PostgreSQL wire protocol and SQL dialect, so `psql`, existing drivers and tools connect to it unchanged. It isn't a fork or an extension: the parser, storage engine, write-ahead log, replication and TLS are all new code.
 
-- **Proved memory safe.** The build links the server only after the whole program, standard library included, is proved free of undefined behavior. [What the proofs cover](#what-the-proofs-cover)
-- **Measured against PostgreSQL.** Tests replay results recorded from a real PostgreSQL 17 server, and the test suites of Django, Rails, Prisma and SQLAlchemy run on both. [Results](#compatibility)
-- **A complete server.** Transactions up to `SERIALIZABLE`, crash recovery, streaming replication, point-in-time recovery, roles and row-level security. [Features](#features)
-- **One static binary.** It has no dependencies, not even libc.
+<table>
+<tr>
+<td width="50%" valign="top"><b>Proved memory safe</b><br>The build links the server only after the whole program, standard library included, is proved free of undefined behavior. <a href="#what-the-proofs-cover">What the proofs cover</a></td>
+<td width="50%" valign="top"><b>Transactions and analytics in one</b><br>Rows on disk for transactions, packed columns in memory for large queries, with no second copy to load or keep in step. <a href="docs/columns.md">How it works</a></td>
+</tr>
+<tr>
+<td valign="top"><b>Measured against PostgreSQL</b><br>Tests replay results recorded from a real PostgreSQL 17 server, and the test suites of Django, Rails, Prisma and SQLAlchemy run on both. <a href="#compatibility">Results</a></td>
+<td valign="top"><b>A complete server</b><br>Transactions up to <code>SERIALIZABLE</code>, crash recovery, streaming replication, point-in-time recovery, roles and row-level security. <a href="#features">Features</a></td>
+</tr>
+</table>
+
+## Speed
+
+rattleDB 0.6.0-alpha beside PostgreSQL 17.12 and [pgrust](https://github.com/malisper/pgrust) 0.4-beta, one at a time on the same 8-core cloud machine. [Method and all figures](docs/performance.md)
+
+### Analytic queries in milliseconds
+
+Fifteen queries over 4,000,000 rows, straight on the table that takes the writes. The geometric mean is **99.6 times** as fast as PostgreSQL and **6.4 times** as fast as pgrust's columnar tables.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/analytics-dark.svg">
+  <img src="docs/assets/analytics-light.svg" alt="Time of 15 analytic queries. rattleDB takes 0.4 to 351 ms and is 10 to 497 times as fast as PostgreSQL." width="100%">
+</picture>
+
+### More reads and writes with many clients
+
+`pgbench` with 5,000,000 accounts and prepared statements. Every commit is synced to disk.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/throughput-dark.svg">
+  <img src="docs/assets/throughput-light.svg" alt="Reads and transactions per second. With 64 clients rattleDB does 187,191 reads per second and PostgreSQL 91,156; 8,578 transactions per second and PostgreSQL 6,067." width="100%">
+</picture>
+
+### Less waiting in daily work
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/everyday-dark.svg">
+  <img src="docs/assets/everyday-light.svg" alt="New connections, transaction latency, updates, index builds, loads and crash recovery: rattleDB is ahead of PostgreSQL and pgrust in all six." width="100%">
+</picture>
+
+### Where it isn't faster
+
+- **One client that writes to disk:** PostgreSQL does 256 transactions per second, rattleDB 194. With 16 clients all three are about equal.
+- **Tables larger than memory:** over the first five minutes after a cold start, 0.7.0-alpha does 1,476 reads by key per second, PostgreSQL 448 and pgrust 573. The gain comes only as memory fills, so at first the three are close. The [M4 milestone](#roadmap) works on this next.
+- **Analytic queries on tables that don't fit in memory:** the figures above need the [memory for row images](docs/operations.md) to hold the table.
+- **One of the fifteen queries:** pgrust's columnar tables answer the filter on two columns faster.
+
+## Quick start
 
 > [!WARNING]
 > **rattleDB is alpha software.** Use it for evaluation and testing, and don't store data you can't afford to lose. On-disk formats may still change between releases, and native TLS has not had an independent security review.
-
-## Quick start
 
 Download the server and the client from the [latest release](https://github.com/Dampish0/rattledb/releases). Both are static binaries for x86-64 Linux and also run in WSL 2.
 
@@ -129,24 +164,6 @@ All four ran on a build of 0.5.0-alpha.
 | Wire protocol transcripts | 1,483 of 1,483 |
 
 The corpus is the project's own selection, not PostgreSQL's full regression suite. Crash, replication, backup and index-fuzzing suites run alongside these before each merge. The [compatibility report](docs/compat.md) lists the known differences.
-
-## Speed
-
-rattleDB 0.6.0-alpha beside PostgreSQL 17.12 and [pgrust](https://github.com/malisper/pgrust) 0.4-beta, one at a time on the same 8-core cloud machine. [Method and all figures](docs/performance.md)
-
-| | PostgreSQL | pgrust | rattleDB |
-|---|---:|---:|---:|
-| Reads by primary key per second, 64 clients, prepared | 91,156 | 114,639 | **187,191** |
-| `pgbench` transactions per second on disk, 64 clients, prepared | 6,067 | 5,768 | **8,578** |
-| The same with 1 client | **256** | 181 | 194 |
-| 99 of 100 of those transactions take at most, 64 clients | 41 to 52 ms | 43 to 45 ms | **12 to 18 ms** |
-| New connections per second, 16 clients | 1,247 | 2,287 | **11,684** |
-| 15 analytic queries over 4,000,000 rows in memory, the middle one | 245 ms | 52 ms | **2.6 ms** |
-| `UPDATE` of all 1,000,000 rows to a constant | 8.6 s | 8.7 s | **1.4 s** |
-| `CREATE INDEX` on 5,000,000 integers | 1.4 s | 1.2 s | **0.5 s** |
-| Reads by primary key per second, table larger than memory, five minutes from a cold start, 0.7.0-alpha | 448 | 573 | **1,476** |
-
-PostgreSQL is still ahead with one client that writes to disk. With all files in memory, 16 and 64 clients that write get about the same from all three. Tables larger than memory gain only once memory has filled: in the first minutes after a start the three are close. The [M4 milestone](#roadmap) works on this next.
 
 ## Features
 
