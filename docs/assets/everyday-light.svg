@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 342" width="960" height="342" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Connections, latency, updates, index builds, loads and crash recovery</title>
+<rect x="0.0" y="6.0" width="14.0" height="14.0" rx="3" fill="#8a96a3"/>
+<text x="21.0" y="18.0" font-size="16" fill="#59636e" font-weight="400" text-anchor="start" >PostgreSQL 17</text>
+<rect x="158.8" y="6.0" width="14.0" height="14.0" rx="3" fill="#c3cad1"/>
+<text x="179.8" y="18.0" font-size="16" fill="#59636e" font-weight="400" text-anchor="start" >pgrust 0.4</text>
+<rect x="291.8" y="6.0" width="14.0" height="14.0" rx="3" fill="#0a9c8d"/>
+<text x="312.8" y="18.0" font-size="16" fill="#1f2328" font-weight="600" text-anchor="start" >rattleDB</text>
+<text x="0.0" y="66.0" font-size="17" fill="#1f2328" font-weight="600" text-anchor="start" >New connections per second</text>
+<text x="0.0" y="86.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="start" >more is better</text>
+<rect x="0.0" y="100.0" width="21.9" height="20.0" rx="3" fill="#8a96a3"/>
+<text x="29.9" y="115.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >1,247</text>
+<rect x="0.0" y="128.0" width="40.1" height="20.0" rx="3" fill="#c3cad1"/>
+<text x="48.1" y="143.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >2,287</text>
+<rect x="0.0" y="156.0" width="205.0" height="20.0" rx="3" fill="#0a9c8d"/>
+<text x="213.0" y="171.5" font-size="15" fill="#0a9c8d" font-weight="700" text-anchor="start" >11,684</text>
+<text x="330.0" y="66.0" font-size="17" fill="#1f2328" font-weight="600" text-anchor="start" >p99 of a transaction</text>
+<text x="330.0" y="86.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="start" >64 clients, less is better</text>
+<rect x="330.0" y="100.0" width="205.0" height="20.0" rx="3" fill="#8a96a3"/>
+<text x="543.0" y="115.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >41–52 ms</text>
+<rect x="330.0" y="128.0" width="192.7" height="20.0" rx="3" fill="#c3cad1"/>
+<text x="530.7" y="143.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >43–45 ms</text>
+<rect x="330.0" y="156.0" width="65.2" height="20.0" rx="3" fill="#0a9c8d"/>
+<text x="403.2" y="171.5" font-size="15" fill="#0a9c8d" font-weight="700" text-anchor="start" >12–18 ms</text>
+<text x="660.0" y="66.0" font-size="17" fill="#1f2328" font-weight="600" text-anchor="start" >UPDATE of 1,000,000 rows</text>
+<text x="660.0" y="86.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="start" >less is better</text>
+<rect x="660.0" y="100.0" width="202.9" height="20.0" rx="3" fill="#8a96a3"/>
+<text x="870.9" y="115.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >8.7 s</text>
+<rect x="660.0" y="128.0" width="205.0" height="20.0" rx="3" fill="#c3cad1"/>
+<text x="873.0" y="143.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >8.7 s</text>
+<rect x="660.0" y="156.0" width="33.5" height="20.0" rx="3" fill="#0a9c8d"/>
+<text x="701.5" y="171.5" font-size="15" fill="#0a9c8d" font-weight="700" text-anchor="start" >1.4 s</text>
+<text x="0.0" y="222.0" font-size="17" fill="#1f2328" font-weight="600" text-anchor="start" >CREATE INDEX, 5,000,000 rows</text>
+<text x="0.0" y="242.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="start" >less is better</text>
+<rect x="0.0" y="256.0" width="205.0" height="20.0" rx="3" fill="#8a96a3"/>
+<text x="213.0" y="271.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >1.4 s</text>
+<rect x="0.0" y="284.0" width="173.7" height="20.0" rx="3" fill="#c3cad1"/>
+<text x="181.7" y="299.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >1.2 s</text>
+<rect x="0.0" y="312.0" width="71.8" height="20.0" rx="3" fill="#0a9c8d"/>
+<text x="79.8" y="327.5" font-size="15" fill="#0a9c8d" font-weight="700" text-anchor="start" >0.5 s</text>
+<text x="330.0" y="222.0" font-size="17" fill="#1f2328" font-weight="600" text-anchor="start" >COPY of 5,000,000 rows in</text>
+<text x="330.0" y="242.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="start" >less is better</text>
+<rect x="330.0" y="256.0" width="205.0" height="20.0" rx="3" fill="#8a96a3"/>
+<text x="543.0" y="271.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >11.2 s</text>
+<rect x="330.0" y="284.0" width="190.4" height="20.0" rx="3" fill="#c3cad1"/>
+<text x="528.4" y="299.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >10.4 s</text>
+<rect x="330.0" y="312.0" width="84.2" height="20.0" rx="3" fill="#0a9c8d"/>
+<text x="422.2" y="327.5" font-size="15" fill="#0a9c8d" font-weight="700" text-anchor="start" >4.6 s</text>
+<text x="660.0" y="222.0" font-size="17" fill="#1f2328" font-weight="600" text-anchor="start" >Ready again after a crash</text>
+<text x="660.0" y="242.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="start" >less is better</text>
+<rect x="660.0" y="256.0" width="196.7" height="20.0" rx="3" fill="#8a96a3"/>
+<text x="864.7" y="271.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >5.2–6.7 s</text>
+<rect x="660.0" y="284.0" width="205.0" height="20.0" rx="3" fill="#c3cad1"/>
+<text x="873.0" y="299.5" font-size="15" fill="#59636e" font-weight="400" text-anchor="start" >6.1–6.3 s</text>
+<rect x="660.0" y="312.0" width="90.9" height="20.0" rx="3" fill="#0a9c8d"/>
+<text x="758.9" y="327.5" font-size="15" fill="#0a9c8d" font-weight="700" text-anchor="start" >2.7–2.8 s</text>
+</svg>

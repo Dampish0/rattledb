@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 533" width="960" height="533" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Time of 15 analytic queries over 4,000,000 rows, logarithmic scale</title>
+<rect x="0.0" y="6.0" width="14.0" height="14.0" rx="3" fill="#8a96a3"/>
+<text x="21.0" y="18.0" font-size="16" fill="#59636e" font-weight="400" text-anchor="start" >PostgreSQL 17</text>
+<rect x="158.8" y="6.0" width="14.0" height="14.0" rx="3" fill="#c3cad1"/>
+<text x="179.8" y="18.0" font-size="16" fill="#59636e" font-weight="400" text-anchor="start" >pgrust 0.4</text>
+<rect x="291.8" y="6.0" width="14.0" height="14.0" rx="3" fill="#e3a008"/>
+<text x="312.8" y="18.0" font-size="16" fill="#59636e" font-weight="400" text-anchor="start" >pgrust, columnar</text>
+<rect x="476.4" y="6.0" width="14.0" height="14.0" rx="3" fill="#0a9c8d"/>
+<text x="497.4" y="18.0" font-size="16" fill="#1f2328" font-weight="600" text-anchor="start" >rattleDB</text>
+<line x1="341.8" y1="60.0" x2="341.8" y2="501.0" stroke="#d1d9e0" />
+<text x="341.8" y="523.0" font-size="15" fill="#59636e" font-weight="400" text-anchor="middle" >1 ms</text>
+<line x1="479.2" y1="60.0" x2="479.2" y2="501.0" stroke="#d1d9e0" />
+<text x="479.2" y="523.0" font-size="15" fill="#59636e" font-weight="400" text-anchor="middle" >10 ms</text>
+<line x1="616.6" y1="60.0" x2="616.6" y2="501.0" stroke="#d1d9e0" />
+<text x="616.6" y="523.0" font-size="15" fill="#59636e" font-weight="400" text-anchor="middle" >100 ms</text>
+<line x1="754.0" y1="60.0" x2="754.0" y2="501.0" stroke="#d1d9e0" />
+<text x="754.0" y="523.0" font-size="15" fill="#59636e" font-weight="400" text-anchor="middle" >1 s</text>
+<text x="270.0" y="50.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="start" >Time for each query, logarithmic: further left is faster</text>
+<text x="960.0" y="50.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="end" >vs PostgreSQL</text>
+<text x="0.0" y="83.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >COUNT(DISTINCT)</text>
+<line x1="391.3" y1="78.0" x2="761.6" y2="78.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="761.6" cy="78" r="6" fill="#8a96a3"/>
+<circle cx="581.5" cy="78" r="6" fill="#c3cad1"/>
+<circle cx="557.6" cy="78" r="6" fill="#e3a008"/>
+<circle cx="391.3" cy="78" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="84.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >497×</text>
+<text x="0.0" y="112.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Whole-table sum, average</text>
+<line x1="296.8" y1="107.0" x2="652.0" y2="107.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="652.0" cy="107" r="6" fill="#8a96a3"/>
+<circle cx="536.2" cy="107" r="6" fill="#c3cad1"/>
+<circle cx="497.6" cy="107" r="6" fill="#e3a008"/>
+<circle cx="296.8" cy="107" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="113.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >385×</text>
+<text x="0.0" y="141.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >LIKE '%77%'</text>
+<line x1="291.5" y1="136.0" x2="631.8" y2="136.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="631.8" cy="136" r="6" fill="#8a96a3"/>
+<circle cx="563.4" cy="136" r="6" fill="#c3cad1"/>
+<circle cx="348.6" cy="136" r="6" fill="#e3a008"/>
+<circle cx="291.5" cy="136" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="142.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >300×</text>
+<text x="0.0" y="170.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Group by text, top 10</text>
+<line x1="340.6" y1="165.0" x2="669.3" y2="165.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="669.3" cy="165" r="6" fill="#8a96a3"/>
+<circle cx="624.4" cy="165" r="6" fill="#c3cad1"/>
+<circle cx="439.0" cy="165" r="6" fill="#e3a008"/>
+<circle cx="340.6" cy="165" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="171.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >247×</text>
+<text x="0.0" y="199.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Top 10 of 50,000 groups</text>
+<line x1="446.1" y1="194.0" x2="731.8" y2="194.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="731.8" cy="194" r="6" fill="#8a96a3"/>
+<circle cx="642.4" cy="194" r="6" fill="#c3cad1"/>
+<circle cx="614.3" cy="194" r="6" fill="#e3a008"/>
+<circle cx="446.1" cy="194" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="200.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >120×</text>
+<text x="0.0" y="228.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Filter on two columns</text>
+<line x1="364.8" y1="223.0" x2="642.0" y2="223.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="642.0" cy="223" r="6" fill="#8a96a3"/>
+<circle cx="540.4" cy="223" r="6" fill="#c3cad1"/>
+<circle cx="341.8" cy="223" r="6" fill="#e3a008"/>
+<circle cx="364.8" cy="223" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="229.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >104×</text>
+<text x="0.0" y="257.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Grouped by month</text>
+<line x1="436.0" y1="252.0" x2="709.6" y2="252.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="709.6" cy="252" r="6" fill="#8a96a3"/>
+<circle cx="634.5" cy="252" r="6" fill="#c3cad1"/>
+<circle cx="612.2" cy="252" r="6" fill="#e3a008"/>
+<circle cx="436.0" cy="252" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="258.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >98×</text>
+<text x="0.0" y="286.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Group by, 40 values</text>
+<line x1="408.6" y1="281.0" x2="679.1" y2="281.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="679.1" cy="281" r="6" fill="#8a96a3"/>
+<circle cx="577.3" cy="281" r="6" fill="#c3cad1"/>
+<circle cx="542.9" cy="281" r="6" fill="#e3a008"/>
+<circle cx="408.6" cy="281" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="287.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >93×</text>
+<text x="0.0" y="315.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >ORDER BY, LIMIT 20</text>
+<line x1="398.6" y1="310.0" x2="659.4" y2="310.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="659.4" cy="310" r="6" fill="#8a96a3"/>
+<circle cx="543.1" cy="310" r="6" fill="#c3cad1"/>
+<circle cx="469.2" cy="310" r="6" fill="#e3a008"/>
+<circle cx="398.6" cy="310" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="316.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >79×</text>
+<text x="0.0" y="344.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Join, grouped</text>
+<line x1="482.1" y1="339.0" x2="737.4" y2="339.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="737.4" cy="339" r="6" fill="#8a96a3"/>
+<circle cx="598.4" cy="339" r="6" fill="#c3cad1"/>
+<circle cx="560.1" cy="339" r="6" fill="#e3a008"/>
+<circle cx="482.1" cy="339" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="345.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >72×</text>
+<text x="0.0" y="373.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Min, max, deviation</text>
+<line x1="388.6" y1="368.0" x2="642.7" y2="368.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="642.7" cy="368" r="6" fill="#8a96a3"/>
+<circle cx="520.9" cy="368" r="6" fill="#c3cad1"/>
+<circle cx="456.6" cy="368" r="6" fill="#e3a008"/>
+<circle cx="388.6" cy="368" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="374.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >71×</text>
+<text x="0.0" y="402.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Date range by day</text>
+<line x1="426.0" y1="397.0" x2="670.1" y2="397.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="670.1" cy="397" r="6" fill="#8a96a3"/>
+<circle cx="540.6" cy="397" r="6" fill="#c3cad1"/>
+<circle cx="509.5" cy="397" r="6" fill="#e3a008"/>
+<circle cx="426.0" cy="397" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="403.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >60×</text>
+<text x="0.0" y="431.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >NOT EXISTS</text>
+<line x1="386.7" y1="426.0" x2="622.8" y2="426.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="622.8" cy="426" r="6" fill="#8a96a3"/>
+<circle cx="521.8" cy="426" r="6" fill="#c3cad1"/>
+<circle cx="444.2" cy="426" r="6" fill="#e3a008"/>
+<circle cx="386.7" cy="426" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="432.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >52×</text>
+<text x="0.0" y="460.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Median</text>
+<line x1="562.2" y1="455.0" x2="790.8" y2="455.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="790.8" cy="455" r="6" fill="#8a96a3"/>
+<circle cx="758.8" cy="455" r="6" fill="#c3cad1"/>
+<circle cx="753.1" cy="455" r="6" fill="#e3a008"/>
+<circle cx="562.2" cy="455" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="461.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >46×</text>
+<text x="0.0" y="489.0" font-size="16" fill="#1f2328" font-weight="400" text-anchor="start" >Rows ranked per customer, first 3</text>
+<line x1="691.5" y1="484.0" x2="828.3" y2="484.0" stroke="#0a9c8d" stroke-width="5" stroke-opacity="0.18" stroke-linecap="round"/>
+<circle cx="828.3" cy="484" r="6" fill="#8a96a3"/>
+<circle cx="802.0" cy="484" r="6" fill="#c3cad1"/>
+<circle cx="820.1" cy="484" r="6" fill="#e3a008"/>
+<circle cx="691.5" cy="484" r="8" fill="#0a9c8d"/>
+<text x="960.0" y="490.0" font-size="17" fill="#0a9c8d" font-weight="700" text-anchor="end" >10×</text>
+</svg>
